@@ -1,7 +1,0 @@
-{
-  "donor": "www.microsoft.com:443",
-  "jsonl_path": "tools\\dpi_adversary\\data_after\\wire_traces.jsonl",
-  "matched_local_flows": 45,
-  "public_benign_flows": 0,
-  "timestamp": "2026-12-18T18:15:22+10:00"
-}

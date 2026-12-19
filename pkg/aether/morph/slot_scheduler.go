@@ -17,7 +17,7 @@ import "time"
 const (
 	// DefaultBalancedScheduleWindow limits schedule-driven pacing in ProfileBalanced
 	// strictly to the initial connection classification window so steady-state bulk
-	// downloads remain at full 300+ MB/s wire speed with 0ms added delay.
+	// downloads remain at full steady-state wire speed with 0ms added delay.
 	DefaultBalancedScheduleWindow = 1500 * time.Millisecond
 
 	// DefaultBalancedScheduleMaxSlots caps the number of early scheduled slots in ProfileBalanced.

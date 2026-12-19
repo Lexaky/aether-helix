@@ -85,11 +85,11 @@ type DatagramFlow struct {
 	flowID   uint32
 	dupSmall atomic.Bool
 
-	mu       sync.Mutex
-	queue    []dgramPacket
-	closed   bool
-	notifyCh chan struct{}
-	closedCh chan struct{}
+	mu        sync.Mutex
+	queue     []dgramPacket
+	closed    bool
+	notifyCh  chan struct{}
+	closedCh  chan struct{}
 	closeOnce sync.Once
 }
 

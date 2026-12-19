@@ -24,12 +24,12 @@ import (
 type KEMPolicyMask uint32
 
 const (
-	KEMBitMLKEM768          KEMPolicyMask = 1 << 0
-	KEMBitMLKEM1024         KEMPolicyMask = 1 << 1
-	KEMBitHQC128            KEMPolicyMask = 1 << 2
+	KEMBitMLKEM768           KEMPolicyMask = 1 << 0
+	KEMBitMLKEM1024          KEMPolicyMask = 1 << 1
+	KEMBitHQC128             KEMPolicyMask = 1 << 2
 	KEMBitHybrid768MLKEM1024 KEMPolicyMask = 1 << 3
-	KEMBitHybrid768HQC128   KEMPolicyMask = 1 << 4
-	KEMBitCompactOuterPQEKM KEMPolicyMask = 1 << 5
+	KEMBitHybrid768HQC128    KEMPolicyMask = 1 << 4
+	KEMBitCompactOuterPQEKM  KEMPolicyMask = 1 << 5
 
 	// DefaultKEMPolicyMask reflects all built-in constant-time stdlib suites in Helix v8.1.
 	DefaultKEMPolicyMask = KEMBitMLKEM768 | KEMBitMLKEM1024 | KEMBitHybrid768MLKEM1024
@@ -107,11 +107,16 @@ func CombineTranscriptBoundXWing(in TranscriptBoundCombinerInput) (master, c2sKe
 	return master, c2sKey, s2cKey, confirm, nil
 }
 
-// SealAnonymousAKEMIdentity produces a key-private (sender-anonymous) masked UserID and
-// 16-byte authentication tag following Auerbach et al. (IACR ePrint 2026/1926, Asiacrypt 2026):
-//   - Mask is derived purely from fresh ephemeral-static DH + client nonce + serverStaticPub.
-//   - Tag commits to (userSecret, ephemSS, maskedUID, ephemPub, serverStaticPub, context) so
-//     compromise of any other user's credentials leaks zero information about this userID.
+// SealAnonymousAKEMIdentity produces a sender-masked 8-byte UserID and 16-byte MAC tag
+// inspired by Anonymous AKEM (Auerbach et al., IACR ePrint 2026/1926):
+//   - Wire construction: XOR stream mask derived from fresh ephemeral-static X25519 DH +
+//     client nonce + serverStaticPub, authenticated by a separate Encrypt-then-MAC tag
+//     bound to userSecret.
+//   - Security boundary (explicitly documented in docs/spec/THREAT_MODEL.md):
+//     Protects sender identity against an active network attacker and compromise of any
+//     other user's credentials (Phase 0). Because the mask uses classical X25519(e_c, spub)
+//     without a PQ KEM, historical maskedUIDs are NOT protected against server static key
+//     (sk_s) compromise or a future CRQC (unlike session payloads, which ARE PQ-protected).
 func SealAnonymousAKEMIdentity(
 	userID [8]byte,
 	userSecret []byte,

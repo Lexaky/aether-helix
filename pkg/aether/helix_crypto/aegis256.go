@@ -35,18 +35,20 @@ func NewStatelessAEAD(key []byte) (cipher.AEAD, error) {
 	return chacha20poly1305.NewX(key)
 }
 
-func computeStatelessCommit(key [32]byte, nonce, aad []byte) [StatelessCMTSize]byte {
+func computeStatelessCommit(key [32]byte, nonce, aad, aeadTag []byte) [StatelessCMTSize]byte {
 	h := blake3.New(32, key[:])
-	_, _ = h.Write([]byte("helix-cmt4-stateless-v71"))
+	_, _ = h.Write([]byte("helix-cmt4-stateless-v81"))
 	_, _ = h.Write(nonce)
 	_, _ = h.Write(aad)
+	_, _ = h.Write(aeadTag)
 	var out [StatelessCMTSize]byte
 	copy(out[:], h.Sum(nil))
 	return out
 }
 
 // SealStatelessPacket encrypts a stateless multipath packet using a fresh 192-bit random nonce,
-// constant-time XChaCha20-Poly1305, and a 256-bit CMT-4 key commitment tag:
+// constant-time XChaCha20-Poly1305, and a 256-bit Bellare-Hoang CTX/CMT-4 commitment over
+// (key, nonce, aad, poly1305Tag):
 // Wire: [24B nonce][32B CMT-4][ciphertext || 16B Poly1305 tag].
 func SealStatelessPacket(key [32]byte, plaintext, aad []byte) ([]byte, error) {
 	aead, err := chacha20poly1305.NewX(key[:])
@@ -58,12 +60,15 @@ func SealStatelessPacket(key [32]byte, plaintext, aad []byte) ([]byte, error) {
 	if _, err := rand.Read(out[:StatelessNonceSize]); err != nil {
 		return nil, err
 	}
-	cmt := computeStatelessCommit(key, out[:StatelessNonceSize], aad)
+	out = aead.Seal(out, out[:StatelessNonceSize], plaintext, aad)
+	aeadTag := out[len(out)-StatelessTagSize:]
+	cmt := computeStatelessCommit(key, out[:StatelessNonceSize], aad, aeadTag)
 	copy(out[StatelessNonceSize:hdrLen], cmt[:])
-	return aead.Seal(out, out[:StatelessNonceSize], plaintext, aad), nil
+	return out, nil
 }
 
-// OpenStatelessPacket verifies the 256-bit CMT-4 commitment and decrypts a stateless multipath packet.
+// OpenStatelessPacket verifies the 256-bit Bellare-Hoang CTX/CMT-4 commitment (binding key,
+// nonce, aad, and Poly1305 tag) before decrypting a stateless multipath packet.
 func OpenStatelessPacket(key [32]byte, wire, aad []byte) ([]byte, error) {
 	hdrLen := StatelessNonceSize + StatelessCMTSize
 	if len(wire) < hdrLen+StatelessTagSize {
@@ -71,7 +76,8 @@ func OpenStatelessPacket(key [32]byte, wire, aad []byte) ([]byte, error) {
 	}
 	nonce := wire[:StatelessNonceSize]
 	gotCMT := wire[StatelessNonceSize:hdrLen]
-	wantCMT := computeStatelessCommit(key, nonce, aad)
+	aeadTag := wire[len(wire)-StatelessTagSize:]
+	wantCMT := computeStatelessCommit(key, nonce, aad, aeadTag)
 	if subtle.ConstantTimeCompare(gotCMT, wantCMT[:]) != 1 {
 		return nil, errors.New("helix stateless aead: key commitment mismatch")
 	}

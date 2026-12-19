@@ -13,15 +13,14 @@ import (
 // Helix v8.1 P1.4b: HTTP/2 Native Website-Fingerprinting Defense
 //   (Cebere, Kumar, Chatel, Lueks, Rossow — arXiv:2609.05119 / ACM CCS 2026)
 //
-// Adapts FRONT/Tamaraw-style WF countermeasures strictly onto standard HTTP/2
+// Adapts FRONT/Tamaraw-inspired HTTP/2 shaping strictly onto standard HTTP/2
 // primitives so Cloudflare / Nginx / Fastly CDNs see 100% compliant browser H2:
-//   1. Non-uniform early-burst `packet-up` POST chunking ([4 KiB .. 48 KiB])
-//      breaking uniform-chunk fingerprint spikes during initial page fetches.
-//   2. Stream-down sub-chunk framing & controlled Flush pacing ([1.2..14 KiB])
-//      emulating natural HTTP/2 multiplexed resource interleaving & WINDOW_UPDATE
-//      cadence without non-standard extensions.
-//   3. Variable-length benign HTTP/2 response/request headers (`X-Edge-Pad`,
-//      `X-Trace-Pad`) within strict BWO cap to equalize early header/DATA lengths.
+//   1. Non-uniform early-burst `packet-up` POST chunking ([4 KiB .. 28 KiB])
+//      during the initial EarlyBursts window, reverting to maxChunk afterwards.
+//   2. Stream-down sub-chunk framing & controlled Flush pacing ([1400 B .. 12 KiB])
+//      during the early window without non-standard HTTP/2 extensions.
+//   3. Variable-length benign HTTP/2 response header (`X-Edge-Pad`) to vary early
+//      response header lengths within standard CDN limits.
 // =============================================================================
 
 // H2WFConfig configures HTTP/2 native WF-shaping on Helix-XHTTP streams.

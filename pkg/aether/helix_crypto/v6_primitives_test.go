@@ -748,25 +748,7 @@ func TestMEMP22PendingPQRxBounded(t *testing.T) {
 func TestCODEP001LegacyHandshakeEKMAndCTXEnforcement(t *testing.T) {
 	const psk = "code-p0-01-ekm-ctx-enforce-psk"
 	ekm := bytes.Repeat([]byte{0xA7}, 32)
-	ekmOther := bytes.Repeat([]byte{0x5B}, 32)
 
-	// 1. Default server MUST reject HLX6 (DisableV6StreamHS=true) fail-closed with ErrLegacyHandshakeDisabled!
-	{
-		c1, s1 := loopbackPair(t)
-		srvErr := make(chan error, 1)
-		go func() {
-			_, err := ServerHandshake(&mockEKMConn{ReadWriteCloser: s1, ekm: ekm}, psk, nil, Options{})
-			srvErr <- err
-			_ = s1.Close()
-		}()
-		_, _ = ClientHandshake(c1, psk, Options{DisableV6StreamHS: true})
-		_ = c1.Close()
-		if err := <-srvErr; !errors.Is(err, ErrLegacyHandshakeDisabled) {
-			t.Fatalf("CODE-P0-01: expected ErrLegacyHandshakeDisabled on HLX6, got %v", err)
-		}
-	}
-
-	// 2. Craft raw HLX5 and HLR5 headers: MUST be rejected fail-closed even when AllowLegacyV5=true if EKM is present!
 	buildLegacyPrefix := func(magic string) []byte {
 		pskKey := derivePSKKey(psk)
 		var nonce [32]byte
@@ -782,65 +764,38 @@ func TestCODEP001LegacyHandshakeEKMAndCTXEnforcement(t *testing.T) {
 		xorBytes(wire[32:47], pre[:], mask)
 		return wire
 	}
-	for _, magic := range []string{magicV5, magicResV5} {
-		for _, allowLegacy := range []bool{false, true} {
-			c2, s2 := loopbackPair(t)
-			go func() {
-				_, _ = c2.Write(buildLegacyPrefix(magic))
-				_ = c2.Close()
-			}()
-			dummyLookup := func([16]byte) ([32]byte, bool) { return [32]byte{1}, true }
-			_, _, _, err := ServerHandshakeOrResume(
-				&mockEKMConn{ReadWriteCloser: s2, ekm: ekm},
-				psk, nil, dummyLookup,
-				Options{AllowLegacyV5: allowLegacy},
-			)
-			_ = s2.Close()
-			if !errors.Is(err, ErrLegacyHandshakeDisabled) {
-				t.Fatalf("CODE-P0-01: magic=%s allowLegacy=%v with EKM returned %v, want ErrLegacyHandshakeDisabled",
-					magic, allowLegacy, err)
-			}
+	// Every retired legacy handshake magic (HLX5/HLR5/HLX6/HLX8/HLC8) MUST be rejected fail-closed!
+	for _, magic := range []string{magicV5, magicResV5, magicV51, magicV7XWing, magicV7Compact} {
+		c2, s2 := loopbackPair(t)
+		go func() {
+			_, _ = c2.Write(buildLegacyPrefix(magic))
+			_ = c2.Close()
+		}()
+		dummyLookup := func([16]byte) ([32]byte, bool) { return [32]byte{1}, true }
+		_, _, _, err := ServerHandshakeOrResume(
+			&mockEKMConn{ReadWriteCloser: s2, ekm: ekm},
+			psk, nil, dummyLookup,
+			Options{},
+		)
+		_ = s2.Close()
+		if !errors.Is(err, ErrLegacyHandshakeDisabled) {
+			t.Fatalf("legacy magic=%s returned %v, want ErrLegacyHandshakeDisabled", magic, err)
 		}
 	}
-
-	// 3. Even under explicit AllowLegacyV5=true, HLX6 MUST enforce EKM binding (mismatched EKM fails, matching succeeds).
+	// HLX7 Classic McEliece PDK MUST remain rejected with ErrPDKDisabled.
 	{
 		c3, s3 := loopbackPair(t)
-		srvErr := make(chan error, 1)
 		go func() {
-			_, err := ServerHandshake(&mockEKMConn{ReadWriteCloser: s3, ekm: ekm}, psk, nil, Options{AllowLegacyV5: true})
-			srvErr <- err
-			_ = s3.Close()
+			_, _ = c3.Write(buildLegacyPrefix(magicV6))
+			_ = c3.Close()
 		}()
-		if _, err := ClientHandshake(&mockEKMConn{ReadWriteCloser: c3, ekm: ekmOther}, psk, Options{DisableV6StreamHS: true}); err == nil {
-			t.Fatal("CODE-P0-01: HLX6 accepted mismatched EKM!")
+		_, err := ServerHandshake(&mockEKMConn{ReadWriteCloser: s3, ekm: ekm}, psk, nil, Options{})
+		_ = s3.Close()
+		if !errors.Is(err, ErrPDKDisabled) {
+			t.Fatalf("retired HLX7 returned %v, want ErrPDKDisabled", err)
 		}
-		if err := <-srvErr; err == nil {
-			t.Fatal("CODE-P0-01: server accepted mismatched EKM on HLX6!")
-		}
-		_ = c3.Close()
 	}
-	{
-		c4, s4 := loopbackPair(t)
-		srvCh := make(chan *Stream, 1)
-		go func() {
-			st, err := ServerHandshake(&mockEKMConn{ReadWriteCloser: s4, ekm: ekm}, psk, nil, Options{AllowLegacyV5: true})
-			if err == nil {
-				srvCh <- st
-			}
-		}()
-		cs, err := ClientHandshake(&mockEKMConn{ReadWriteCloser: c4, ekm: ekm}, psk, Options{DisableV6StreamHS: true})
-		if err != nil || !cs.Info().ChannelBound {
-			t.Fatalf("HLX6 with matching EKM failed: err=%v bound=%v", err, cs != nil && cs.Info().ChannelBound)
-		}
-		ss := <-srvCh
-		if !ss.Info().ChannelBound || ss.useLegacyCTX {
-			t.Fatalf("HLX6 server expected ChannelBound=true and 256-bit CTX, got bound=%v legacyCTX=%v", ss.Info().ChannelBound, ss.useLegacyCTX)
-		}
-		_ = cs.Close()
-		_ = ss.Close()
-	}
-	t.Log("PASS CODE-P0-01: HLX5/HLX6/HLR5 fail-closed by default; EKM & 256-bit CTX strictly enforced across all paths!")
+	t.Log("PASS: all retired legacy handshakes (HLX5/HLR5/HLX6/HLX7/HLX8/HLC8) rejected fail-closed; only canonical HLX9/HLC9/HLR6 active")
 }
 
 func TestCODEP101TxSeqMaxSeqPerEpochRatchetBoundary(t *testing.T) {

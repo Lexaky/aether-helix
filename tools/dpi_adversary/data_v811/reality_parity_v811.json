@@ -1,0 +1,17 @@
+{
+  "alps_codepoint": 17613,
+  "auth_ja4s": "t130200_1301_a56c5b993250",
+  "auth_server_hello_len": 122,
+  "chrome_version": 133,
+  "distinct_os_profiles": true,
+  "donor": "github.com:443",
+  "fallback_ja4s": "t130200_1301_a56c5b993250",
+  "fallback_server_hello_len": 122,
+  "has_x25519_mlkem768": true,
+  "ja4s_match": true,
+  "local_tls_alerts": 0,
+  "server_hello_len_diff": 0,
+  "sni": "github.com",
+  "windows_ja4t_clean": true,
+  "zero_parse_splice_passed": true
+}

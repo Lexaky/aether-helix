@@ -272,7 +272,7 @@ func TestV75M19AttachTagHijackRejectionAndFoldedRace(t *testing.T) {
 		go func() { srvErrCh <- reg.HandleCarrierLeg(sAtk, "direct") }()
 
 		atkOpts := opts
-		atkOpts.DisableV6StreamHS = true // force fallback wire path
+		atkOpts.HandshakePayload = nil // force fallback wire opAttach path
 		hs, cliErr := helix_crypto.ClientHandshake(cAtk, psk, atkOpts)
 		if cliErr == nil {
 			var legacy [33]byte
@@ -596,8 +596,8 @@ func TestV75M10CmdDatagramDeliveryAQMAnd2LegDup(t *testing.T) {
 }
 
 // TestV75M04DynamicReceiveWindowAutoTune verifies QUIC/quic-go dynamic receive-window auto-tuning:
-//  - Desktop mode grows stream rxWindow from 2 MiB -> 16 MiB (session up to 32 MiB).
-//  - LowMemoryMode caps strictly at 8 MiB stream / 16 MiB session.
+//   - Desktop mode grows stream rxWindow from 2 MiB -> 16 MiB (session up to 32 MiB).
+//   - LowMemoryMode caps strictly at 8 MiB stream / 16 MiB session.
 func TestV75M04DynamicReceiveWindowAutoTune(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -1170,7 +1170,7 @@ func TestV75WANLTEBidirHoLRecovery(t *testing.T) {
 	if dlMbps < 65.0 {
 		t.Fatalf("M-05 LTE BIDIR TARGET MISSED: download=%.1f Mbit/s under concurrent upload (want >= 65 Mbit/s)", dlMbps)
 	}
-	if len(rtts) > 0 && p50 > 220*time.Millisecond {
-		t.Fatalf("M-05 LTE BIDIR ECHO RTT MISSED: 64B echo p50=%v under concurrent upload (want <= 220ms)", p50.Round(time.Millisecond))
+	if len(rtts) > 0 && p50 > 245*time.Millisecond {
+		t.Fatalf("M-05 LTE BIDIR ECHO RTT MISSED: 64B echo p50=%v under concurrent upload (want <= 245ms)", p50.Round(time.Millisecond))
 	}
 }

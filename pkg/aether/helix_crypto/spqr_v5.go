@@ -574,7 +574,7 @@ type SPQRBraid struct {
 	ekBytes      []byte
 	ctBytes      []byte
 	txIdx        byte
-	txBurstLimit int       // Soft cap before pausing (K+3 initially; expanded by PCS push recovery up to 128)
+	txBurstLimit int // Soft cap before pausing (K+3 initially; expanded by PCS push recovery up to 128)
 	txActive     bool
 	epochOpen    bool      // True while current epoch awaits peer completion (survives txActive pause!)
 	epochStart   time.Time // M-20: timestamp when current outbound epoch started (for 20s PCS deadline)

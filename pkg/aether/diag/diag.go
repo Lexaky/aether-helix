@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -259,8 +260,48 @@ func percentile(vals []float64, p float64) float64 {
 	return float64(int(cp[idx]*10)) / 10.0
 }
 
+var (
+	reSecretKV  = regexp.MustCompile(`(?i)\b(psk|sec|secret|token|password|key)=([^\s&;,]+)`)
+	reAetherURI = regexp.MustCompile(`aether://[^\s"']+`)
+	reHex64     = regexp.MustCompile(`\b[0-9a-fA-F]{64}\b`)
+)
+
+// RedactSecrets masks PSKs, per-user secrets, aether:// URIs, and 256-bit hex secrets
+// before persisting diagnostic events or exporting bundles.
+func RedactSecrets(s string) string {
+	if s == "" {
+		return s
+	}
+	s = reAetherURI.ReplaceAllString(s, "aether://<redacted>")
+	s = reSecretKV.ReplaceAllString(s, "${1}=<redacted>")
+	s = reHex64.ReplaceAllString(s, "<redacted-hex64>")
+	return s
+}
+
+func redactDetailMap(in map[string]any) map[string]any {
+	if len(in) == 0 {
+		return in
+	}
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		kl := strings.ToLower(k)
+		if strings.Contains(kl, "psk") || strings.Contains(kl, "secret") || strings.Contains(kl, "token") || strings.Contains(kl, "password") || kl == "uri" {
+			out[k] = "<redacted>"
+			continue
+		}
+		if sv, ok := v.(string); ok {
+			out[k] = RedactSecrets(sv)
+		} else {
+			out[k] = v
+		}
+	}
+	return out
+}
+
 // Record stores an Event, updates carrier aggregates, and appends it to the JSONL file.
 func (r *Recorder) Record(ev Event) {
+	ev.Error = RedactSecrets(ev.Error)
+	ev.Detail = redactDetailMap(ev.Detail)
 	now := time.Now()
 	if ev.TS == "" {
 		ev.TS = now.Format("2006-01-02T15:04:05.000Z07:00")

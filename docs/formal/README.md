@@ -1,42 +1,43 @@
-# Aether-Helix v7.6 Formal Verification Suite
+# Aether-Helix Formal Verification Suite
 
-This directory contains machine-checkable symbolic security models of the **Aether-Helix v7.6** protocol stack (plus archived v7.5 baseline models) across three complementary formal verification tools:
+This directory contains symbolic Dolev-Yao security models for core cryptographic sub-protocols of **Aether-Helix**.
 
-| File | Tool | Verification Role & Status |
+> **Scope & Limitations (Important):**
+> Symbolic models verify idealized cryptographic message flows (key schedule, authentication, forward secrecy, post-compromise security, and cross-user isolation). They do **not** verify Go implementation bugs, wire framing parsers, replay-cache eviction, side-channel resistance, or traffic-analysis resistance. See [../spec/THREAT_MODEL.md](../spec/THREAT_MODEL.md) for explicit trust boundaries and known limitations (including classical `sk_s` dependence of historical `maskedUID` privacy).
+
+## Models Verified in CI (`.github/workflows/formal-verify.yml`)
+
+| File | Tool | Scope & Verified Properties |
 | :--- | :--- | :--- |
-| [helix_v76_reality.vp](helix_v76_reality.vp) | **Verifpal 1.6.9** | Outer Reality ECDH-bound SID, `AuthedCert`, `ClientFinished`, and PQ EKM under active attacker + 2 concurrent sessions + phase[1] CRQC (`PUBKEY[weak from phase 1]`) — **VERIFIED PASS `c0a0a0` (3/3 queries, 727 ms)** |
-| [helix_v76_handshake.vp](helix_v76_handshake.vp) | **Verifpal 1.6.9** | Canonical `HLX9` X-Wing Combiner (`PQLint` ePrint 2026/3182), 256-bit CMT-4 confirmation, Conflux `attachTag`, and phase[1] CRQC + `leaks psk, sk_s` — **VERIFIED PASS `c0c0c0a0a0a0a0` (7/7 queries, 1.53 s)** |
-| [helix_v76_spqr.vp](helix_v76_spqr.vp) | **Verifpal 1.6.9** | `SPQR v2` Post-Compromise Security & chained `epochMAC` after full epoch-0 state compromise (`leaks k_c2s_0, master_0, res_0`) — **VERIFIED PASS `c0c0c0c0a0a0` (6/6 queries, 29 ms)** |
-| [helix_v80_multiuser.vp](helix_v80_multiuser.vp) | **Verifpal 1.6.9** | v8.0 Phase A/B/D O(1) Per-User Masked-UserID Cross-User Isolation (User B leaked in Phase 0) + Zero-Trust Bridge / CDN E2E `HLX9` under phase[1] CRQC — **VERIFIED PASS `c0c0c0a0a0` (5/5 queries, 7.87 s)** |
-| [helix_v76.pv](helix_v76.pv) | **ProVerif** | Unbounded-session applied pi-calculus proofs of canonical `HLX9` / `HLC9-Compact`, PQ gating (`QuantumBreak`), injective agreement, Forward Secrecy (`phase 1`), KCI resistance, Conflux `attachTag`, and Reality `AuthedCert` |
-| [helix_v76.spthy](helix_v76.spthy) | **Tamarin Prover** | Stateful multiset-rewriting proofs covering `HLX9`/`HLC9`, mutable `SPQR v2` epoch braid & `epochMAC` chaining (`epoch i` → `epoch i+2` PCS), `ReplayCache` (`Once`), Conflux multi-leg attachment, and Reality `key_share`-bound SID |
+| [helix_v76_reality.vp](helix_v76_reality.vp) | **Verifpal 1.6.9** | Outer Reality ECDH-bound SessionID, `AuthedCert`, `ClientFinished`, PQ EKM under active attacker + 2 concurrent sessions + phase[1] CRQC (`3` queries) |
+| [helix_v76_handshake.vp](helix_v76_handshake.vp) | **Verifpal 1.6.9** | Canonical `HLX9` length-prefixed X-Wing combiner, 256-bit CMT-4 confirm, Conflux `attachTag`, phase[1] CRQC + `leaks psk, sk_s` (`7` queries) |
+| [helix_v76_spqr.vp](helix_v76_spqr.vp) | **Verifpal 1.6.9** | `SPQR v2` Post-Compromise Security & chained `epochMAC` after epoch-0 key compromise (`6` queries) |
+| [helix_v80_multiuser.vp](helix_v80_multiuser.vp) | **Verifpal 1.6.9** | Per-user O(1) masked-UserID cross-user isolation (User B compromised in Phase 0) + E2E `HLX9` over ZTB/CDN under phase[1] CRQC (`5` queries) |
+| [helix_v81_akem_privacy.vp](helix_v81_akem_privacy.vp) | **Verifpal 1.6.9** | Phase-0 sender-anonymity of `uid_a` and injective auth under active attacker + User B compromise; idealized `AEAD_ENC` abstraction of Go's XOR+EtM mask (`3` queries; historical `uid_a` anonymity does not survive `sk_s`/CRQC leak) |
+| [helix_v81_akem_manifest.vp](helix_v81_akem_manifest.vp) | **Verifpal 1.6.9** | Transcript-bound combiner + E2E Ed25519 Signed Manifest + Stork UDP migration nonce/key binding under Phase 1 CRQC + `leaks sk_s, sec_a` (`6` queries) |
+| [helix_v76.pv](helix_v76.pv) | **ProVerif** | Unbounded-session applied pi-calculus model of canonical `HLX9`/`HLC9`, PQ gating, injective agreement, Forward Secrecy, KCI resistance, and Reality `AuthedCert` |
 
----
+## Additional Reference Model (Not Yet Automated in CI)
 
-## Helix v7.6 Protocol Updates Modeled
-
-1. **Canonical X-Wing Combiner (`HLX9` / `HLC9`, `PQLint` ePrint 2026/3182):**
-   - Replaces legacy unframed concatenation with unambiguous length-prefixed `blake3KeyedLenPrefixed` explicitly binding `(ssPQ, ssEE, ssES, ctPQ, ekPQ, cliPubX, srvPubX, spub, cb, th)` for `HLX9` and `(cb, ssEE, ssES, cliPubX, srvPubX, spub, th)` for `HLC9`.
-   - Zero-secret rejection (`ErrZeroSharedSecret`) and `defer wipe` on all intermediate key buffers (`k32`, `plainBody`, `srvBody`).
-2. **Native Quantum HNDL Adversary in Verifpal 1.6.9:**
-   - Every classical X25519 key (`sk_s`, `e_c_outer`, `e_s_outer`, `cli_x`, `srv_x`) is annotated `PUBKEY[weak from phase 1](...)`, giving the adversary a phase-1 CRQC discrete-log oracle alongside `leaks psk, sk_s`, while native `KEM_ENCAP`/`KEM_DECAP` (FIPS 203 ML-KEM / agile PQ KEM) preserves confidentiality of all accepted session keys and payloads.
-3. **CI Automation (`.github/workflows/formal-verify.yml`):**
-   - Runs `verifpal verify --fail-on-attack --result-code` on all three v7.6 Verifpal models and `proverif docs/formal/helix_v76.pv` automatically on every PR touching `docs/formal/`, `pkg/aether/helix_crypto/`, or `pkg/aether/reality/`.
-
----
+| File | Tool | Notes |
+| :--- | :--- | :--- |
+| [helix_v76.spthy](helix_v76.spthy) | **Tamarin Prover** | Stateful multiset-rewriting model (`SPQR v2`, `ReplayCache` `Once`, Conflux attach); run locally with `tamarin-prover --prove docs/formal/helix_v76.spthy` (not run in GitHub Actions yet) |
 
 ## Running Locally
 
 ```bash
-# 1. Verifpal 1.6.9 (all 16 queries across 3 models, ~2.3s total)
+# All 6 Verifpal 1.6.9 models (matches .github/workflows/formal-verify.yml)
 verifpal verify --fail-on-attack --result-code \
   docs/formal/helix_v76_reality.vp \
   docs/formal/helix_v76_handshake.vp \
-  docs/formal/helix_v76_spqr.vp
+  docs/formal/helix_v76_spqr.vp \
+  docs/formal/helix_v80_multiuser.vp \
+  docs/formal/helix_v81_akem_privacy.vp \
+  docs/formal/helix_v81_akem_manifest.vp
 
-# 2. ProVerif (unbounded sessions)
+# ProVerif unbounded-session proof
 proverif docs/formal/helix_v76.pv
 
-# 3. Tamarin Prover (stateful SPQR v2 + ReplayCache Once)
+# Tamarin Prover (local)
 tamarin-prover --prove docs/formal/helix_v76.spthy
 ```

@@ -1,73 +1,93 @@
 # Aether-Helix v8.1 (`proto-lab`)
 
-Исследовательский и практический крипто-транспортный стек **Aether-Helix v8.1** (плюс стенд эмпирического сравнения анти-DPI протоколов, лаборатория эволюционного обхода DPI **CircumVolve** и автоматический ML-аудитор трафика).
+Исследовательский и личный крипто-транспортный стек обхода сигнатурного DPI и активного пробинга (**Reality TLS 1.3 + постквантовое криптоядро `HLX9`/`HLC9`/`HLR6` + мультиплексор `Conflux` + CDN `Helix-XHTTP` + `UDP-Sidecar`**) с клиентами для Windows TUI и Android VPN.
+
+> **Статус и ограничения (прочитайте до использования):**
+> - Проект **не проходил независимый внешний криптографический аудит** и не предназначен для пользователей из групп высокого риска.
+> - **Anti-ML невидимость НЕ доказана:** на 400 строго сопоставленных живых потоках v8.1.1 выделенные ML-классификаторы (`RandomForest`, `HistGBDT`, `MLP`, `1D-CNN`, `LOWO`) по-прежнему отличают трафик Helix от прямого HTTP/2 с **ROC-AUC = 1.0** (см. раздел ниже и [docs/spec/THREAT_MODEL.md](docs/spec/THREAT_MODEL.md)). Эмпирически подтверждена именно **Tier-1 маскировка Reality TLS 1.3** (`JA4S`, `0B ServerHello diff`, zero-parse fallback splice, `0` локальных TLS-алертов).
+> - Лицензия: [MIT](LICENSE).
 
 ---
 
-## Архитектура Aether-Helix v8.1
+## Документация и спецификация
 
-| Слой | Реализация | Назначение |
+- **[docs/spec/WIRE_FORMAT.md](docs/spec/WIRE_FORMAT.md)** — байтовый формат `HLX9` / `HLC9` / `HLR6`, фрейминг `H14`, Bellare-Hoang `CTX` (`CMT-4`), `SPQR v2`, Conflux `opAttachV2` / `CmdManifest`.
+- **[docs/spec/THREAT_MODEL.md](docs/spec/THREAT_MODEL.md)** — модель угроз, границы доверия и явный список ограничений (включая зависимость исторической анонимности `maskedUID` от `sk_s` / CRQC).
+- **[docs/spec/test_vectors.json](docs/spec/test_vectors.json)** — детерминированные hex-тест-векторы (10 групп, автоматически проверяются `TestSpecGoldenVectors` в CI).
+- **[docs/spec/OPERATIONS.md](docs/spec/OPERATIONS.md)** — развёртывание `systemd`, `users.json`, ротация ключей, Caddy/Nginx/Cloudflare CDN для `XHTTP`.
+- **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** — воспроизводимые замеры рукопожатий, пропускной способности и BWO (`tools/bench/run_benchmarks.ps1`).
+- **[docs/formal/README.md](docs/formal/README.md)** — символьные модели Verifpal 1.6.9, ProVerif и Tamarin.
+
+---
+
+## Архитектура ядра
+
+| Слой | Пакет | Что реально реализовано |
 | :--- | :--- | :--- |
-| **Внешняя маскировка (Reality v8.1)** | `pkg/aether/reality` | Chrome 133 `uTLS`, Zero-Parse Fallback Splice на живого донора, `ECDH-bound SessionID` (**O(1) masked-UserID**), `SetMultipathTCP(false)`, авто-эскалация `tlsrec_soft (≥24B)` + авто-ротация SNI, `TLSident`-паритет, MTC/PQC-cert readiness |
-| **Криптоядро (`HLX9.1` + `SPQR v2` + `Manifest`)** | `pkg/aether/helix_crypto` | **Transcript-Bound Downgrade-Resilient Multi-KEM Combiner** (`arXiv:2609.21273`, 0B оверхеда), **Anonymous AKEM** (`ePrint 2026/1926`), X-Wing (`X25519 EE+ES` + Kemeleon FIPS 203 `ML-KEM-768`), 256-бит **Bellare-Hoang `CTX`** (CMT-4), PQ-рэтчет **`SPQR v2`**, **Signed Server Statement** (`Ed25519`, anti-rollback `Epoch`, `ePrint 2026/2924`) |
-| **Анти-ML шейпинг (`Morph v8.1`)** | `pkg/aether/morph` | **Per-Donor Traffic Profiling (`CenShaper`)**, **NetGuise Early-Window Budgeted Morph** (`arXiv:2610.27456`, 0ms в `Balanced`), **Anti-Local-Order** против CPU 1D-CNN (`arXiv:2611.19864`), **Causal Mobile Camouflage** (`adaptive`, ≤12% BWO, `arXiv:2609.25787`), **Schedule-Driven Slot Shaping** (`obfsgen`) |
-| **Мультиплексор (`Conflux + UniProxy`)** | `pkg/aether/conflux` | **UniProxy Unified Cross-Flow Scheduler** (`ACM CoNEXT 2026 Best Paper`, изоляция коротких/интерактивных потоков от bulk-очередей), `BBRv3`, `0-HoL`, автотюнинг окна (8/16 MiB), `cmdDATAGRAM`, `CmdManifest (0x0E)` & `CmdUDPMigrate (0x0F)` |
-| **Per-User O(1) учётные записи** | `pkg/aether/users` | Lock-free `UserStore` (`users.json`), независимые 256-бит ключи, лимиты `MaxConns`, `fsnotify` / `SIGHUP` hot-reload, мгновенный `KickUser`, CLI `aether-server user <add\|revoke\|enable\|delete\|list\|uri>` |
-| **Failover, Signed Manifest & ZTB v2** | `pkg/aether/core/failover.go`, `pkg/aether/ztb` | Event-driven Lazy Observatory (`CUSUM + BOCPD`), каскад `Stage 1 (Direct) → Stage 2 (CDN) → Stage 3 (RU-Bridge)`, **автообновление пула и SNI через Signed Server Statement**, **Helix-ZTB v2** Zero-Trust мост |
-| **Нативный UDP: SW-RLNC + Olympus + Stork** | `pkg/aether/udpsidecar` | Stateless LWO/CPS UDP-Sidecar + **Hybrid Crossover Block/SW-RLNC с Early Eviction** (`arXiv:2610.28097`, `2610.35649`) + **Olympus Modular RL-CC** (`6→16→3` MLP 652B + Safety Shield, `arXiv:2612.14711`) + **Stork 1-RTT Direct-UDP Migration** со Stage 2/3 (`arXiv:2610.06179`) |
-| **CDN-транспорт (`Helix-XHTTP + H2WF`)** | `pkg/aether/xhttp_carrier` | Split-HTTP (`packet-up` + `stream-down` + `xmux` + Split-Path + `DialIP`) + **HTTP/2 Native WF-Shaping** (`arXiv:2609.05119`, FRONT early chunking + `X-Edge-Pad`), сквозной E2E `HLX9` и O(1) per-user auth |
-| **DPI-лаборатория и ML-аудит** | `tools/dpi_adversary`, `tools/rlcc_train` | **CircumVolve** LLM-эволютор обходов (`ACM CCS 2026`, поддержка DeepSeek API через `DEEPSEEK_API_KEY`), **`NetLexicon`** токенизатор (`arXiv:2609.37672`), **Session-Disjoint Local-Order 1D-CNN** (`arXiv:2611.19864`, `2611.06290`), оффлайн-тренер **Olympus RL-CC** |
-| **Клиенты и маршрутизация** | `cmd/aether-pc`, `cmd/aether-android-core`, `android/` | Windows TUI (`WinTun` + Split Tunneling), Android APK v8.1.0 (`sing-tun` user-space `gVisor`, Quick Tile, Split Tunneling, профиль `adaptive`) |
+| **Внешняя маскировка (`Reality`)** | `pkg/aether/reality` | Chrome 133 `uTLS` (`ALPS 17613`, `X25519MLKEM768`), ECDH-bound `SessionID` (вкл. O(1) masked-`UserID`), Zero-Parse Fallback Splice на живого донора, `SetMultipathTCP(false)`, ротация пула из 28 проверенных SNI, экспорт RFC 5705 `EKM` |
+| **Криптоядро (`HLX9` / `HLC9` / `HLR6`)** | `pkg/aether/helix_crypto` | Только канонические рукопожатия (`HLX5/HLR5/HLX6/HLX7/HLX8/HLC8` отключены fail-closed): X-Wing (`X25519 EE+ES` + Kemeleon FIPS 203 `ML-KEM-768`), `HLC9` (строго при `outerPQ && len(cb) >= 32`), 0-RTT `HLR6` с одноразовыми преключами N1 и 4-слотным `resSecretRing`, 256-бит Bellare-Hoang `CTX` (`CMT-4`), фоновый PQ-PCS рэтчет `SPQR v2`, Ed25519 Signed Server Manifest |
+| **Мультиплексор (`Conflux`)** | `pkg/aether/conflux` | Многопутевой мультиплексор потоков, скоринг очередей интерактивных/bulk-потоков (эвристика по мотивам UniProxy), `BBRv3`-подобный пейсинг, `opAttachV2` + `opAttachExpired (0xA5)`, `CmdManifest (0x0E)`, `CmdUDPMigrate (0x0F)`, `cmdDATAGRAM` |
+| **Эвристический шейпинг (`Morph`)** | `pkg/aether/morph` | Компактные эвристики раннего окна и бюджетного паддинга (`balanced` `+11.4%` BWO, `adaptive` `+12.5%` BWO). **Не является доказанной защитой от ML-DPI** |
+| **Per-User O(1) аккаунты** | `pkg/aether/users` | Lock-free `UserStore` (`users.json`, mode `0600`), независимые 256-бит ключи, `MaxConns`, `fsnotify`/`SIGHUP` hot-reload, мгновенный `KickUser`, CLI `aether-server user <add\|revoke\|enable\|delete\|list\|uri>` |
+| **Failover & ZTB v2** | `pkg/aether/core`, `pkg/aether/ztb` | Каскад `Direct → CDN XHTTP → RU-Bridge`, обновление пула/SNI через подписанный манифест, Zero-Trust мост |
+| **CDN-транспорт (`Helix-XHTTP`)** | `pkg/aether/xhttp_carrier` | Split-HTTP (`packet-up` POST + `stream-down` GET + `xmux` + `DialIP`) поверх стандартного HTTP/2 + ранняя эвристика чанкинга `H2WF` (`X-Edge-Pad`), сквозной E2E `HLX9` |
+| **UDP-Sidecar** | `pkg/aether/udpsidecar` | Stateless UDP-транспорт, блочно-скользящий FEC (`SW-RLNC`), компактный 6→16→3 MLP-контроллер (`rlcc.go`, оффлайн-обучение в `tools/rlcc_train/train_olympus.py`), 1-RTT миграция на прямой UDP |
+| **Клиенты** | `cmd/aether-pc`, `cmd/aether-android-core`, `android/` | Windows TUI (`WinTun` + Split Tunneling), Android APK (`sing-tun` gVisor, Quick Tile, Split Tunneling) |
 
 ---
 
-## Формальная верификация (`docs/formal/`)
+## Честные результаты DPI / ML-аудита (v8.1.1)
 
-Все **6 моделей Verifpal 1.6.9** проходят верификацию (**`30/30` запросов PASS**, включая квантового CRQC-противника `phase[1]` и компрометацию ключей):
-- `docs/formal/helix_v76_reality.vp` — `c0a0a0` (3/3 PASS)
-- `docs/formal/helix_v76_handshake.vp` — `c0c0c0a0a0a0a0` (7/7 PASS)
-- `docs/formal/helix_v76_spqr.vp` — `c0c0c0c0a0a0` (6/6 PASS)
-- `docs/formal/helix_v80_multiuser.vp` — `c0c0c0a0a0` (5/5 PASS: cross-user isolation + ZTB/CDN E2E `HLX9`)
-- `docs/formal/helix_v81_akem_privacy.vp` — `c0a0a0` (3/3 PASS: Anonymous AKEM `ePrint 2026/1926` sender anonymity + injective auth)
-- `docs/formal/helix_v81_akem_manifest.vp` — `c0c0c0a0a0a0` (6/6 PASS: Transcript-Bound Combiner `2609.21273` + E2E Signed Manifest `2026/2924` + Stork UDP migration `2610.06179` under Phase 1 CRQC + HNDL)
+Собран воспроизводимый стенд ([v811_matched.go](tools/dpi_adversary/capture/v811_matched.go), [eval_v811_matched.py](tools/dpi_adversary/eval_v811_matched.py)): по **100 строго сопоставленных потоков** (`25 × web_html`, `25 × json_api`, `25 × bulk_download`, `25 × interactive` с одинаковыми RNG-сидами и идентичным Chrome-133 + HTTP/2 клиентом) + **48 живых потоков публичного HTTPS** ([v811_honest_dpi_report.json](tools/dpi_adversary/data_v811/v811_honest_dpi_report.json)).
 
-Также в `docs/formal/` доступны модели для **ProVerif** (`helix_v76.pv`) и **Tamarin Prover** (`helix_v76.spthy`).
+### Tier 1 — Паритет TLS 1.3 рукопожатия Reality и active probing: **PASS**
+
+Проверено против живого донора `github.com:443` ([reality_parity_v811.json](tools/dpi_adversary/data_v811/reality_parity_v811.json)):
+- `Chrome 133+ uTLS`, `ALPS 17613`, `X25519MLKEM768` (`0x11ec`): **PASS**
+- `JA4S` авторизованного клиента vs fallback-пробера: **`t130200_1301_a56c5b993250 == t130200_1301_a56c5b993250`** (**PASS**)
+- Разница длины `ServerHello`: **`0 B`** (`122 B == 122 B`, **PASS**)
+- Zero-parse fallback splice: **PASS**, локальных TLS-алертов: **`0`**, статическая проверка Windows `JA4T`: **PASS**
+
+### Tier 2 — Пост-рукопожатная ML-неотличимость: **FAIL (не заявляется)**
+
+| Профиль | BWO vs H2 | Held-out RF AUC (A) | Held-out 1D-CNN AUC (A) | LOWO RF AUC (4 нагрузки) | WeFDE `s2c[0]` MI | Итог |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `helix_v811_balanced` | `+11.4%` | `1.0000` (TPR@1%=100%) | `1.0000` | `1.0 / 1.0 / 1.0 / 1.0` | `1.0036 bit` | **FAIL** |
+| `helix_v811_adaptive` | `+12.5%` | `1.0000` (TPR@1%=100%) | `1.0000` | `1.0 / 1.0 / 1.0 / 1.0` | `1.0036 bit` | **FAIL** |
+| `helix_v811_daita_max` | `+188.6%` | `1.0000` (TPR@1%=100%) | `1.0000` | `1.0 / 1.0 / 1.0 / 1.0` | `1.0036 bit` | **FAIL** |
+
+Скрипт гейта [tools/ci_stealth_gate.py](tools/ci_stealth_gate.py) проверяет Tier 1 строго (`exit 0` при соблюдении паритета) и честно падает с `exit 1`, если передать `--require-anti-ml`.
 
 ---
 
-## Быстрая сборка, тесты и лаборатория
+## CI и формальная верификация
+
+- **[.github/workflows/go-ci.yml](.github/workflows/go-ci.yml)**: `go vet`, сборка всех 3 продакшн-бинарей (Linux server, Windows PC, Android arm64 core), `go test -race`, 4 fuzz smoke-теста (`FuzzHelixFrameDecode`, `FuzzSPQRShardDecode`, `FuzzParseClientHello`, `FuzzVerifySessionID`), `govulncheck`, статическая проверка `JA4T`.
+- **[.github/workflows/formal-verify.yml](.github/workflows/formal-verify.yml)**: запускает все **6 моделей Verifpal 1.6.9** (`30/30` символьных запросов) и **ProVerif** (`helix_v76.pv`). Ограничения символьных моделей (включая идеализацию фрейминга и классическую зависимость `maskedUID` от `sk_s`) явно описаны в [docs/formal/README.md](docs/formal/README.md) и [docs/spec/THREAT_MODEL.md](docs/spec/THREAT_MODEL.md).
+
+---
+
+## Сборка и проверка
 
 ```powershell
-# Полный прогон тестов с race detector
-go test -race -p=1 ./pkg/aether/... ./cmd/...
+# Полный прогон тестов с race detector (включая golden тест-векторы спецификации)
+go test -race -p=1 ./pkg/... ./cmd/...
 
-# Сборка компактных slim-бинарников (без quic-go/pion/wazero)
+# Сборка продакшн-бинарников
 $env:CGO_ENABLED='0'; $env:GOOS='linux'; $env:GOARCH='amd64'
-go build -tags aether_slim -trimpath -ldflags="-s -w" -o dist/aether-server-linux ./cmd/aether-server
+go build -trimpath -ldflags="-s -w" -o dist/aether-server-linux ./cmd/aether-server
 
 $env:GOOS='windows'; $env:GOARCH='amd64'
-go build -tags aether_slim -trimpath -ldflags="-s -w" -o dist/aether-pc.exe ./cmd/aether-pc
+go build -trimpath -ldflags="-s -w" -o dist/aether-pc.exe ./cmd/aether-pc
 
-# Сборка Android APK (arm64-v8a + armeabi-v7a, gVisor TUN)
+# Android APK (автопоиск JAVA_HOME / ANDROID_HOME)
 powershell -ExecutionPolicy Bypass -File android/build_apk.ps1
 
-# Запуск эволюционной лаборатории обхода DPI CircumVolve (через DeepSeek API)
-$env:DEEPSEEK_API_KEY="<your-key>"
-python tools/dpi_adversary/circumvolve.py --generations 4 --model deepseek-chat
+# Воспроизводимые бенчмарки
+powershell -ExecutionPolicy Bypass -File tools/bench/run_benchmarks.ps1
 
-# Переобучение весов Olympus RL-CC (экспорт в pkg/aether/udpsidecar/rlcc_weights.go)
-python tools/rlcc_train/train_olympus.py --iters 160
+# Tier-1 Reality паритет и честный ML-отчёт
+python tools/ci_stealth_gate.py
 ```
 
-### Управление пользователями на сервере
-
-```bash
-# Добавить пользователя и получить персональную aether:// ссылку
-aether-server user add -users-file /etc/aether/users.json -name alice -public-ip <SERVER_IP> -identity-key /var/lib/aether/server_identity.key
-
-# Отозвать пользователя (живой сервер мгновенно кикает активные сессии через fsnotify / SIGHUP)
-aether-server user revoke -users-file /etc/aether/users.json -name alice
-
-# Список пользователей
-aether-server user list -users-file /etc/aether/users.json
-```
+Подробная инструкция по развёртыванию сервера, управлению пользователями и настройке CDN XHTTP — в [docs/spec/OPERATIONS.md](docs/spec/OPERATIONS.md).

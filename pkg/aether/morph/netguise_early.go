@@ -10,7 +10,7 @@ import (
 //   1. NetGuise Budgeted Early-Window Adversarial Morpher (arXiv:2610.27456)
 //      Target-conditioned padding strictly over the first N_early records under
 //      hard MTU, cumulative byte-overhead, and latency budgets (0ms in Balanced,
-//      zero overhead after early window -> preserves 300+ MB/s bulk throughput!).
+//      zero overhead after early window -> preserves steady-state bulk throughput).
 //   2. Anti-Local-Order Countermeasure (arXiv:2611.19864 "Local Order Matters")
 //      Tracks directional run-lengths and local 2-gram directional entropy H2
 //      across the last 16 frames; triggers bidirectional micro-chaff / stream

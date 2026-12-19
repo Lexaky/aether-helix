@@ -1,13 +1,16 @@
 // =============================================================================
 // Aether-Helix v8.1 — Verifpal 1.6.9 Model 6/6:
-//   Anonymous Authenticated KEM (AKEM) Key-Privacy Under Single-User Compromise
-//   (Auerbach, Riepel, Rösler et al., IACR ePrint 2026/1926, Asiacrypt 2026)
+//   Anonymous AKEM-Inspired Masked-UserID Privacy Under Peer Compromise
+//   (Inspired by Auerbach, Riepel, Rösler et al., IACR ePrint 2026/1926)
 //
-// Proves under an active network attacker + full compromise of malicious User B
-// (leaks uid_b, sec_b):
-//   1. Alice's identity uid_a remains strictly confidential (sender-anonymous!).
-//   2. Compromising User B never enables spoofing or replaying Alice's session
-//      confirmation (injective authentication over server challenge srv_nonce!).
+// Scope & Modeling Caveats (read docs/spec/THREAT_MODEL.md):
+//   - In Go (pkg/aether/helix_crypto/downgrade_combiner.go), masked_uid is computed via
+//     XOR with BLAKE3-derived mask_c followed by Encrypt-then-MAC (akem_tag); Verifpal
+//     approximates this IND-CPA + EtM primitive as AEAD_ENC(mask_c, ...) + MAC(...).
+//   - Proves Phase-0 confidentiality of Alice's uid_a and injective auth under an active
+//     network attacker + compromise of User B (leaks uid_b, sec_b).
+//   - LIMITATION: Does NOT claim historical uid_a anonymity under server static key sk_s
+//     compromise or a Phase-1 CRQC, because mask_c depends on classical X25519(e_c, spub).
 //
 // Run: verifpal verify --fail-on-attack docs/formal/helix_v81_akem_privacy.vp
 // =============================================================================

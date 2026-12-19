@@ -11,10 +11,45 @@ $BuildDir = Join-Path $Root "build"
 $AppDir = Join-Path $Root "app"
 $LibsJni = Join-Path $AppDir "libs_jni"
 
-$JdkBin = "A:\jdk-21.0.11.10-hotspot\bin"
-$SdkDir = "C:\Users\lesha\AppData\Local\Android\Sdk"
-$BuildTools = Join-Path $SdkDir "build-tools\35.0.1"
-$AndroidJar = Join-Path $SdkDir "platforms\android-35\android.jar"
+# Auto-detect JDK (prefer JAVA_HOME, then javac on PATH, then common Windows locations)
+$JdkHome = $env:JAVA_HOME
+if (-not $JdkHome -or -not (Test-Path (Join-Path $JdkHome "bin\javac.exe"))) {
+    $javacCmd = Get-Command javac -ErrorAction SilentlyContinue
+    if ($javacCmd) {
+        $JdkHome = Split-Path -Parent (Split-Path -Parent $javacCmd.Source)
+    } else {
+        $candidates = @(
+            (Get-ChildItem -Path "C:\Program Files\Eclipse Adoptium","C:\Program Files\Java","A:\" -Directory -Filter "*jdk*" -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -ExpandProperty FullName)
+        )
+        foreach ($cand in $candidates) {
+            if ($cand -and (Test-Path (Join-Path $cand "bin\javac.exe"))) {
+                $JdkHome = $cand
+                break
+            }
+        }
+    }
+}
+if (-not $JdkHome -or -not (Test-Path (Join-Path $JdkHome "bin\javac.exe"))) {
+    throw "JDK not found. Set JAVA_HOME or ensure javac is on PATH."
+}
+$JdkBin = Join-Path $JdkHome "bin"
+
+# Auto-detect Android SDK (prefer ANDROID_HOME / ANDROID_SDK_ROOT, then LOCALAPPDATA)
+$SdkDir = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } elseif ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT } else { Join-Path $env:LOCALAPPDATA "Android\Sdk" }
+if (-not (Test-Path $SdkDir)) {
+    throw "Android SDK not found at '$SdkDir'. Set ANDROID_HOME or ANDROID_SDK_ROOT."
+}
+$BuildToolsRoot = Join-Path $SdkDir "build-tools"
+$BuildTools = Get-ChildItem -Path $BuildToolsRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
+if (-not $BuildTools) {
+    throw "No Android SDK build-tools found under '$BuildToolsRoot'."
+}
+$PlatformsRoot = Join-Path $SdkDir "platforms"
+$PlatformDir = Get-ChildItem -Path $PlatformsRoot -Directory -Filter "android-*" -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
+if (-not $PlatformDir) {
+    throw "No Android SDK platforms found under '$PlatformsRoot'."
+}
+$AndroidJar = Join-Path $PlatformDir "android.jar"
 
 $Javac = Join-Path $JdkBin "javac.exe"
 $Keytool = Join-Path $JdkBin "keytool.exe"
@@ -23,7 +58,7 @@ $D8 = Join-Path $BuildTools "d8.bat"
 $Zipalign = Join-Path $BuildTools "zipalign.exe"
 $Apksigner = Join-Path $BuildTools "apksigner.bat"
 
-$env:JAVA_HOME = "A:\jdk-21.0.11.10-hotspot"
+$env:JAVA_HOME = $JdkHome
 $env:PATH = "$JdkBin;$env:PATH"
 
 if (-not $SkipGoBuild) {

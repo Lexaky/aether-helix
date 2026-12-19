@@ -260,7 +260,7 @@ func TestV76TLSidentEndToEndDonorByteParity(t *testing.T) {
 	}
 
 	runProbe := func(addr string, wire []byte, halfClose bool) []byte {
-		c, err := netutil.NewNoMPTCPDialer(2 * time.Second).DialContext(t.Context(), "tcp", addr)
+		c, err := netutil.NewNoMPTCPDialer(2*time.Second).DialContext(t.Context(), "tcp", addr)
 		if err != nil {
 			t.Fatalf("dial %s: %v", addr, err)
 		}

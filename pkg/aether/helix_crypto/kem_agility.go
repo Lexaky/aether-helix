@@ -31,11 +31,11 @@ import (
 type KEMSuiteID byte
 
 const (
-	KEMSuiteDefault                KEMSuiteID = 0x00 // Resolves to KEMSuiteMLKEM768
-	KEMSuiteMLKEM768               KEMSuiteID = 0x01 // FIPS 203 ML-KEM-768 (EK=1184, CT=1088, SS=32)
-	KEMSuiteMLKEM1024              KEMSuiteID = 0x02 // FIPS 203 ML-KEM-1024 (EK=1568, CT=1568, SS=32)
-	KEMSuiteHQC128                 KEMSuiteID = 0x03 // FIPS 207 HQC-128 code-based backup slot (EK=2249, CT=4481, SS=32)
-	KEMSuiteHybridMLKEM768HQC128   KEMSuiteID = 0x04 // Hybrid ML-KEM-768 + HQC-128
+	KEMSuiteDefault                 KEMSuiteID = 0x00 // Resolves to KEMSuiteMLKEM768
+	KEMSuiteMLKEM768                KEMSuiteID = 0x01 // FIPS 203 ML-KEM-768 (EK=1184, CT=1088, SS=32)
+	KEMSuiteMLKEM1024               KEMSuiteID = 0x02 // FIPS 203 ML-KEM-1024 (EK=1568, CT=1568, SS=32)
+	KEMSuiteHQC128                  KEMSuiteID = 0x03 // FIPS 207 HQC-128 code-based backup slot (EK=2249, CT=4481, SS=32)
+	KEMSuiteHybridMLKEM768HQC128    KEMSuiteID = 0x04 // Hybrid ML-KEM-768 + HQC-128
 	KEMSuiteHybridMLKEM768MLKEM1024 KEMSuiteID = 0x05 // Built-in Dual-Lattice Hybrid ML-KEM-768 + ML-KEM-1024
 
 	// Standardized NIST FIPS 207 HQC-128 wire sizes (Round 4 / FIPS 207 draft).

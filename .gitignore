@@ -24,6 +24,8 @@ android/app/libs_jni/
 *.key
 *.key.tls
 *.key.rsa
+*.rsa
+*.tls
 *.pem
 users.json
 aether-users.json

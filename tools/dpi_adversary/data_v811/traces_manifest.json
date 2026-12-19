@@ -1,0 +1,20 @@
+{
+  "benign_matched_h2": 100,
+  "benign_public_https": 0,
+  "donor": "github.com:443",
+  "ephemeral_keys_cleaned": true,
+  "flows_per_workload": 25,
+  "helix_v811_adaptive": 100,
+  "helix_v811_balanced": 100,
+  "helix_v811_daita_max": 100,
+  "inner_protocol": "chrome133_tls13_http2_identical",
+  "matched_workloads": [
+    "web_html",
+    "json_api",
+    "bulk_download",
+    "interactive"
+  ],
+  "sni": "github.com",
+  "timestamp_utc": "2026-12-19T15:14:57Z",
+  "version": "v8.1.1"
+}

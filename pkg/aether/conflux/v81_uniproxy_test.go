@@ -6,9 +6,9 @@ import (
 )
 
 // TestUniProxyCrossFlowIsolation verifies ACM CoNEXT 2026 Best Paper ("UniProxy"):
-//   1. When Leg 1 (lowest RTT) is loaded with bulk queue / inflight nearing its cap,
-//      interactive/short flows stay isolated on the low-queue leg while bulk frames spill
-//      onto Leg 2 with free BDP headroom — eliminating cross-flow bufferbloat!
+//  1. When Leg 1 (lowest RTT) is loaded with bulk queue / inflight nearing its cap,
+//     interactive/short flows stay isolated on the low-queue leg while bulk frames spill
+//     onto Leg 2 with free BDP headroom — eliminating cross-flow bufferbloat!
 func TestUniProxyCrossFlowIsolation(t *testing.T) {
 	now := time.Now()
 	// Leg 1: fast primary (20ms base RTT), currently loaded with 350 KiB bulk queue + standing queue

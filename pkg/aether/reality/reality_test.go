@@ -1609,7 +1609,7 @@ func TestRealityDesyncTLSRecSoftAndHighRTTSniffPromotion(t *testing.T) {
 		copy(r[5:], b)
 		return r
 	}
-	f1 := makeRec(payload[:30])    // < 71B
+	f1 := makeRec(payload[:30]) // < 71B
 	f2 := makeRec(payload[30:100])
 	f3 := makeRec(payload[100:400])
 	f4 := makeRec(payload[400:])
@@ -2535,7 +2535,7 @@ func TestM02DonorPoolZeroRotationsOn100x0x16FINAndWarmRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	rl := NewListenerWithOptions(rlRawLn, cert, psk, "", nil, ListenerOptions{
-		DonorPool:             pool,
+		DonorPool:              pool,
 		MaxConcurrentFallbacks: 64,
 		FallbackIdleTimeout:    250 * time.Millisecond,
 		FallbackMaxLifetime:    800 * time.Millisecond,
@@ -2629,9 +2629,9 @@ func TestM06IsOuterPQConnDifferentiatesPQVsClassical(t *testing.T) {
 	const sni = "pq-attest.example"
 
 	for _, tc := range []struct {
-		name      string
-		curves    []tls.CurveID
-		wantPQ    bool
+		name   string
+		curves []tls.CurveID
+		wantPQ bool
 	}{
 		{"PQ-X25519MLKEM768", []tls.CurveID{tls.X25519MLKEM768}, true},
 		{"Classical-X25519", []tls.CurveID{tls.X25519}, false},

@@ -39,6 +39,14 @@ func main() {
 		if err := runHLC8QuickCapture(*outDir); err != nil {
 			log.Fatalf("hlc8 quick capture failed: %v", err)
 		}
+	case "v811_matched":
+		if err := runV811MatchedCapture(*outDir); err != nil {
+			log.Fatalf("v811_matched capture failed: %v", err)
+		}
+	case "parity":
+		if err := runV811ParityOnly(*outDir); err != nil {
+			log.Fatalf("parity check failed: %v", err)
+		}
 	case "all":
 		if err := runHandshakeForensics(*outDir); err != nil {
 			log.Fatalf("handshake forensics failed: %v", err)

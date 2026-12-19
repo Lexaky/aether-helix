@@ -1,0 +1,51 @@
+# Aether-Helix Threat Model & Known Limitations
+
+This document states **explicitly** what Aether-Helix is designed to defend against, what is empirically or symbolically verified, and **what is NOT guaranteed**.
+
+---
+
+## 1. Adversary Model
+
+We consider three distinct adversaries:
+
+1. **Passive & Active Signature-DPI / Censor (e.g., TSPU / GFW middlebox):**
+   - Inspects plaintext TLS `ClientHello` / `ServerHello`, SNI, ALPN, `JA4`/`JA4S`, `JA4T` TCP options, and packet lengths.
+   - Performs active probing (replaying captured `ClientHello`s, sending malformed TLS records, or initiating clean HTTPS probes to the server IP:443).
+   - Attempts MITM or downgrade attacks against the handshake.
+2. **Harvest-Now, Decrypt-Later (HNDL) Cryptanalytically Relevant Quantum Computer (CRQC):**
+   - Records encrypted traffic today and breaks classical elliptic-curve discrete logarithms (`X25519`) in the future (`phase[1]`), potentially also obtaining long-term server static keys (`sk_s`) or PSKs after the session ends.
+3. **Dedicated Offline / Flow-Level ML Traffic Classifier:**
+   - Captures full post-handshake TLS 0x17 record length and inter-arrival timing sequences and trains supervised classifiers (`RandomForest`, `HistGBDT`, `MLP`, `1D-CNN`) to separate proxy flows from raw HTTP/2 flows.
+
+---
+
+## 2. Security Claims & Verification Status
+
+| Property | Status | Evidence & Mechanism |
+| :--- | :--- | :--- |
+| **Traffic Confidentiality (Classical + HNDL CRQC)** | **Designed & Symbolically Modeled** | `HLX9` canonical length-prefixed X-Wing combiner (`X25519 EE+ES` + FIPS 203 `ML-KEM-768`), `HLC9` strictly gated on `outerPQ && len(cb) >= 32`, `SPQR v2` background PQ-PCS ratchet. Modeled in Verifpal (`docs/formal/`). |
+| **Downgrade & Legacy Rejection** | **Enforced Fail-Closed** | Legacy handshakes (`HLX5`, `HLR5`, `HLX6`, `HLX7`, `HLX8`, `HLC8`) are unconditionally rejected (`ErrLegacyHandshakeDisabled` / `ErrPDKDisabled`). Strict explicit server static key (`RequireExplicitServerKey`) enabled by default on server. |
+| **Per-Frame Key Commitment (`CMT-4`)** | **Implemented & Tested** | 256-bit Bellare-Hoang `CTX` over `(K_ctx, AAD, nonce_tail, aeadTag)` on every stream frame and stateless packet; sticky `rxBroken` latch on any error. |
+| **Active-Probing & TLS Handshake Parity (Tier 1)** | **Empirically Verified PASS** | `tools/dpi_adversary/data_v811/reality_parity_v811.json`: Chrome 133 `uTLS` (`ALPS 17613`, `X25519MLKEM768`), exact `JA4S` match (`t130200_1301_a56c5b993250`), `0B` `ServerHello` diff, zero-parse fallback splice to live donor (`github.com:443`), `0` local TLS alerts, static Windows `JA4T` hygiene check in CI. |
+| **Multi-User Isolation & Instant Revocation** | **Implemented & Symbolically Modeled** | Independent 256-bit per-user secrets (`users.json`), lock-free O(1) lookup, `fsnotify`/`SIGHUP` hot-reload, active session kick. Modeled in `helix_v80_multiuser.vp`. |
+| **Post-Handshake ML Indistinguishability (Tier 2)** | **NOT ACHIEVED (Empirically Falsified)** | `tools/dpi_adversary/data_v811/v811_honest_dpi_report.json`: on 400 strictly matched Chrome-133+H2 flows (identical workloads & seeds), `RandomForest`, `HistGBDT`, `MLP`, `1D-CNN`, `LOWO`, and session-disjoint `Local-Order CNN` all achieve **ROC-AUC = 1.0000** (`100% TPR @ 1% FPR`) against `balanced` (`+11.4%` BWO), `adaptive` (`+12.5%` BWO), and `daita-max` (`+188.6%` BWO). |
+
+---
+
+## 3. Explicit Limitations & Non-Goals
+
+1. **Not Resistant to Dedicated ML Flow Classifiers:**
+   - Because Helix encapsulates tunneled connections inside a 53-byte-overhead AEAD stream (minimum ~70B TLS record vs ~26–62B HTTP/2 control frames) plus an inner handshake burst, supervised ML classifiers reliably separate Helix from raw HTTP/2.
+   - The `balanced` and `adaptive` shaping profiles should be treated as **best-effort heuristic obfuscation against simple rule-based DPI**, NOT formal traffic-analysis indistinguishability. `daita-max` incurs `+188.6%` bandwidth overhead without reducing ML AUC below `1.0` and is not recommended for normal use.
+2. **Historical `UserID` Anonymity Under `sk_s` Compromise or CRQC:**
+   - In both Reality `SessionID` masking and `SealAnonymousAKEMIdentity` (`pkg/aether/helix_crypto/downgrade_combiner.go`), the 8-byte `UserID` mask is derived from classical `X25519(e_c, spub)`.
+   - Compromising another user's credentials (Phase 0) does **not** deanonymize honest users. However, **compromising the server's static private key `sk_s` or breaking X25519 with a CRQC deanonymizes historical recorded `maskedUID` values** (though tunneled payloads remain confidential via `ML-KEM-768`).
+3. **No Independent Third-Party Cryptographic Audit:**
+   - While underlying primitives come from Go's standard library and `golang.org/x/crypto` / `blake3`, the protocol composition, wire framing, and state machine have **not** undergone an external cryptographic audit.
+   - **Do NOT deploy Aether-Helix for users facing life-safety or high-risk targeted nation-state surveillance.** Use mature, externally audited systems for high-risk threat models.
+4. **Server-Side `users.json` Secret Storage:**
+   - `users.json` stores 256-bit per-user secrets on disk (written with mode `0600`). Because the protocol uses symmetric keyed authentication (`BLAKE3`), read compromise of `users.json` allows impersonating users until secrets are rotated/revoked. Protect `users.json` and `server_identity.key` with strict OS permissions (`0600`, root/service user only) and full-disk encryption where appropriate.
+5. **Strict IP/ASN Allowlists ("Whitelists"):**
+   - Direct connections to a non-whitelisted foreign VPS IP cannot traverse a hard IP allowlist. Operating under strict allowlists requires either an allowed CDN domain over `Helix-XHTTP` or an allowed domestic bridge (`pkg/aether/ztb`).
+6. **Symbolic Verification Boundaries:**
+   - The 6 Verifpal models and ProVerif/Tamarin specs verify idealized Dolev-Yao abstractions. They do not prove memory safety, side-channel absence, parser termination (covered separately by Go fuzzing in CI), or equivalence between Go code and `.vp` abstractions.

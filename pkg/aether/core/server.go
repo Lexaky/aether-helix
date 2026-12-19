@@ -67,8 +67,9 @@ type ServerConfig struct {
 	DisableLegacyPSK         bool               // When true and UserStore has users, reject legacy single-PSK auth
 	ServerStaticSeed         []byte             // Independent 32-byte server static X25519 seed (AUD-08; generated if nil)
 	AllowedShortIDs          [][8]byte          // Optional per-user allowed 8-byte Reality ShortIDs (empty allows default [8]byte{})
-	IdentityKeyPath          string             // Optional file path (mode 0600) to persist ServerStaticSeed
-	RequireExplicitServerKey bool               // Strict AUD-08 mode
+	IdentityKeyPath           string             // Optional file path (mode 0600) to persist ServerStaticSeed
+	RequireExplicitServerKey  bool               // Strict server static key enforcement (default true when seed is present)
+	AllowPSKServerKeyFallback bool               // Opt-in test-only escape hatch allowing PSK-derived server key fallback
 	SNI                      string             // Certificate CommonName/SAN (defaults to RealityDonor host)
 	RealityDonor             string             // Real TLS 1.3 donor host:port for unauthenticated probers
 	DonorAuto                bool               // Enable automatic nearby TLS 1.3+H2 donor selection
@@ -455,10 +456,10 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 		legacyPSK = ""
 	}
 
-	// AUD-10: Classic McEliece /api/v1/pdk endpoint permanently removed (HLX8 X-Wing stdlib ML-KEM-768 only).
+	// Strict explicit server identity key enforcement by default (never silently fall back to PSK derivation).
 	helixOpts := helix_crypto.Options{
 		ServerStaticSeed:         seed,
-		RequireExplicitServerKey: cfg.RequireExplicitServerKey,
+		RequireExplicitServerKey: !cfg.AllowPSKServerKeyFallback,
 		StealthProfile:           cfg.StealthProfile,
 		EnableScheduleDriven:     cfg.StealthProfile == StealthDAITAMax,
 	}

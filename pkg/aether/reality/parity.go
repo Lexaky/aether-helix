@@ -151,8 +151,11 @@ type captureConn struct {
 	written []byte
 }
 
-func (c *captureConn) Read(_ []byte) (int, error)         { return 0, io.EOF }
-func (c *captureConn) Write(p []byte) (int, error)        { c.written = append(c.written, p...); return len(p), nil }
+func (c *captureConn) Read(_ []byte) (int, error) { return 0, io.EOF }
+func (c *captureConn) Write(p []byte) (int, error) {
+	c.written = append(c.written, p...)
+	return len(p), nil
+}
 func (c *captureConn) Close() error                       { return nil }
 func (c *captureConn) LocalAddr() net.Addr                { return &net.TCPAddr{} }
 func (c *captureConn) RemoteAddr() net.Addr               { return &net.TCPAddr{} }
@@ -329,13 +332,13 @@ type probeObservedRecord struct {
 // (including post-ClientFinished NewSessionTicket records) without altering wire bytes.
 type probeWireTapConn struct {
 	net.Conn
-	mu             sync.Mutex
-	clientWrites   int
-	chSentAt       time.Time
-	firstRespMs    float64
-	postCF         atomic.Bool
-	rxBuf          []byte
-	records        []probeObservedRecord
+	mu           sync.Mutex
+	clientWrites int
+	chSentAt     time.Time
+	firstRespMs  float64
+	postCF       atomic.Bool
+	rxBuf        []byte
+	records      []probeObservedRecord
 }
 
 func (c *probeWireTapConn) Write(p []byte) (int, error) {
@@ -388,10 +391,10 @@ func (c *probeWireTapConn) Read(p []byte) (int, error) {
 }
 
 type probeTicketCounterCache struct {
-	mu           sync.Mutex
-	inFlightCnt  int
-	postCFCnt    int
-	tap          *probeWireTapConn
+	mu          sync.Mutex
+	inFlightCnt int
+	postCFCnt   int
+	tap         *probeWireTapConn
 }
 
 func (c *probeTicketCounterCache) Get(_ string) (*utls.ClientSessionState, bool) { return nil, false }

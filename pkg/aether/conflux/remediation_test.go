@@ -125,7 +125,7 @@ func TestMEMP01ZombieStreamResurrectionAndTombstoneBounds(t *testing.T) {
 	}
 
 	// Deliver late cmdDATA, cmdFIN, cmdSYN, cmdRST for BOTH evicted (<=floor) and recent closed IDs.
-	for _, id := range []uint32{1, floor, uint32((maxClosedStreamTombstones + 50)*2 + 1)} {
+	for _, id := range []uint32{1, floor, uint32((maxClosedStreamTombstones+50)*2 + 1)} {
 		pay, pb := allocPooledPayload(1024)
 		srvSess.deliverFramePerStream(muxFrame{cmd: cmdDATA, streamID: id, streamSeq: 5, seq: 999999, payload: pay, pb: pb})
 		srvSess.deliverFramePerStream(muxFrame{cmd: cmdFIN, streamID: id, streamSeq: 6, seq: 999999})

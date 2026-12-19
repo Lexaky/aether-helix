@@ -21,11 +21,11 @@ const (
 	McElieceM        = 12
 	McElieceN        = 3488
 	McElieceT        = 64
-	McElieceMT       = McElieceM * McElieceT          // 768
-	McElieceK        = McElieceN - McElieceMT         // 2720
-	McElieceRowBytes = McElieceK / 8                  // 340
-	McEliecePKSize   = McElieceMT * McElieceRowBytes  // 261,120
-	McElieceCTSize   = McElieceMT / 8                 // 96
+	McElieceMT       = McElieceM * McElieceT         // 768
+	McElieceK        = McElieceN - McElieceMT        // 2720
+	McElieceRowBytes = McElieceK / 8                 // 340
+	McEliecePKSize   = McElieceMT * McElieceRowBytes // 261,120
+	McElieceCTSize   = McElieceMT / 8                // 96
 	McElieceSSSize   = 32
 )
 

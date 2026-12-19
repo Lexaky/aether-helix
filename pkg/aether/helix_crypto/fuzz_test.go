@@ -22,7 +22,7 @@ func FuzzHelixFrameDecode(f *testing.F) {
 	// Build valid wire seeds (data frame, cover frame, SPQR-bearing frame, ratchet frame)
 	makeValidWire := func(cipherID byte, doRatchet bool) []byte {
 		var buf bytes.Buffer
-		st, err := newStream(&nopWriteCloser{&buf}, true, cipherID, false, txKey, rxKey, resSec, Options{
+		st, err := newStream(&nopWriteCloser{&buf}, true, cipherID, txKey, rxKey, resSec, Options{
 			DisableCellQuantize: true,
 		}, HandshakeInfo{})
 		if err != nil {
@@ -57,7 +57,7 @@ func FuzzHelixFrameDecode(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		for _, cid := range []byte{cipherAES256GCM, cipherChaCha20Poly1305} {
-			st, err := newStream(&nopReadCloser{bytes.NewReader(data)}, false, cid, false, txKey, rxKey, resSec, Options{
+			st, err := newStream(&nopReadCloser{bytes.NewReader(data)}, false, cid, txKey, rxKey, resSec, Options{
 				DisableCellQuantize: true,
 			}, HandshakeInfo{})
 			if err != nil {

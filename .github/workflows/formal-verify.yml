@@ -1,4 +1,4 @@
-name: Formal Verification (Aether-Helix v7.6)
+name: Formal Verification (Aether-Helix Verifpal + ProVerif)
 
 on:
   push:
@@ -6,20 +6,24 @@ on:
       - 'docs/formal/**'
       - 'pkg/aether/helix_crypto/**'
       - 'pkg/aether/reality/**'
+      - 'pkg/aether/users/**'
       - '.github/workflows/formal-verify.yml'
   pull_request:
     paths:
       - 'docs/formal/**'
       - 'pkg/aether/helix_crypto/**'
       - 'pkg/aether/reality/**'
+      - 'pkg/aether/users/**'
+      - '.github/workflows/formal-verify.yml'
   workflow_dispatch:
 
 jobs:
   verifpal:
-    name: Verifpal 1.6.9 Symbolic Proof (v7.6 Models)
+    name: Verifpal 1.6.9 Symbolic Proof (All 6 Models)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - name: Install Verifpal 1.6.9 (Linux amd64)
         run: |
           curl -fsSL -o verifpal.zip https://github.com/symbolicsoft/verifpal/releases/download/v1.6.9/verifpal_1.6.9_linux_amd64.zip
@@ -28,22 +32,28 @@ jobs:
           unzip -o verifpal.zip -d /tmp/verifpal
           chmod +x /tmp/verifpal/verifpal
           /tmp/verifpal/verifpal --version
-      - name: Verify Helix v7.6 Verifpal Models (2 concurrent sessions + CRQC HNDL)
+
+      - name: Verify All 6 Aether-Helix Verifpal Models
         run: |
           /tmp/verifpal/verifpal verify --fail-on-attack --result-code \
             docs/formal/helix_v76_reality.vp \
             docs/formal/helix_v76_handshake.vp \
-            docs/formal/helix_v76_spqr.vp
+            docs/formal/helix_v76_spqr.vp \
+            docs/formal/helix_v80_multiuser.vp \
+            docs/formal/helix_v81_akem_privacy.vp \
+            docs/formal/helix_v81_akem_manifest.vp
 
   proverif:
     name: ProVerif Unbounded Proof (helix_v76.pv)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - name: Install ProVerif
         run: |
           sudo apt-get update
           sudo apt-get install -y proverif
+
       - name: Verify Helix v7.6 ProVerif Model
         run: |
           proverif docs/formal/helix_v76.pv | tee proverif.log

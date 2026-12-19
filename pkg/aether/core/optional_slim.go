@@ -1,5 +1,3 @@
-//go:build !full_carriers || aether_slim
-
 package core
 
 import (
@@ -14,11 +12,8 @@ import (
 	"proto-lab/pkg/aether/netguise_huma"
 )
 
-// Slim build omits heavy UDP/WASM dependencies (wazero ~4MB, pion/webrtc ~4.5MB, quic-go ~1.8MB),
-// shrinking production binaries and Android APK by ~60% while keeping full Helix v7.2 (Direct + H2Connect + AnyTLS v2 + Huma).
-// Build with `-tags full_carriers` to enable legacy UDP/WASM carriers.
-
-var errOptionalCarrierDisabled = errors.New("carrier disabled in slim build (rebuild with -tags full_carriers)")
+// Core production transport set: Direct Reality + XHTTP/CDN + UDP-Sidecar + H2Connect + AnyTLS-v2 + Huma.
+var errOptionalCarrierDisabled = errors.New("carrier disabled in core build")
 
 type optClientCarriers struct{}
 

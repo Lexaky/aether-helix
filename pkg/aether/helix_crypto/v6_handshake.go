@@ -223,43 +223,34 @@ func writeFragmentedSplits(raw io.Writer, msg []byte, splits []int) error {
 	return nil
 }
 
-// deriveXWingSessionKeys derives (master, c2sKey, s2cKey, resSecret, confirm) for either
-// canonical v7.6 HLX9 (PQLint ePrint 2026/3182: unambiguous length-prefixed combiner explicitly
-// binding ssPQ, ssEE, ssES, ctPQ, ekPQ, cliPubX, srvPubX, srvStaticPub, cb, and th) or v7.5 HLX8 compat.
+// deriveXWingSessionKeys derives (master, c2sKey, s2cKey, resSecret, confirm) using the
+// canonical HLX9 length-prefixed X-Wing combiner explicitly binding
+// (ssPQ, ssEE, ssES, ctPQ, ekBytes, cliPubX, srvPubX, srvStaticPub, cb, th).
 func deriveXWingSessionKeys(
-	canonical bool,
+	_ bool,
 	pskKey [32]byte,
 	ssPQ, ssEE, ssES, ctPQ, ekBytes, cliPubX, srvPubX, srvStaticPub, cb, cliMsg, srvHdr, maskedSrvBody []byte,
 ) (master, c2sKey, s2cKey, resSecret, confirm [32]byte, err error) {
 	if isAllZeroConstantTime(ssPQ) || isAllZeroConstantTime(ssEE) || isAllZeroConstantTime(ssES) {
 		return master, c2sKey, s2cKey, resSecret, confirm, ErrZeroSharedSecret
 	}
-	if canonical {
-		th := blake3KeyedLenPrefixed(pskKey[:], "helix-th-v76", cliMsg, srvHdr, maskedSrvBody, cb)
-		master = blake3KeyedLenPrefixed(
-			pskKey[:], "helix-xwing-master-v76",
-			ssPQ, ssEE, ssES, ctPQ, ekBytes, cliPubX, srvPubX, srvStaticPub, cb, th[:],
-		)
-		c2sKey = blake3KeyedLenPrefixed(master[:], "helix-c2s-v76", th[:])
-		s2cKey = blake3KeyedLenPrefixed(master[:], "helix-s2c-v76", th[:])
-		resSecret = blake3KeyedLenPrefixed(master[:], "helix-resume-v76", th[:])
-		confirm = blake3KeyedLenPrefixed(master[:], "helix-srv-cmt4-v76", c2sKey[:], s2cKey[:], th[:])
-		return master, c2sKey, s2cKey, resSecret, confirm, nil
-	}
-	th := blake3KeyedWithOptionalCB(pskKey[:], cb, []byte("helix-th-v7"), cliMsg, srvHdr, maskedSrvBody)
-	master = blake3Keyed(pskKey[:], []byte("helix-master-v7"), ssPQ, ssEE, ssES, th[:])
-	c2sKey = blake3Keyed(master[:], []byte("helix-c2s-v7"), th[:])
-	s2cKey = blake3Keyed(master[:], []byte("helix-s2c-v7"), th[:])
-	resSecret = blake3Keyed(master[:], []byte("helix-resume-v7"), th[:])
-	confirm = blake3Keyed(master[:], []byte("helix-srv-cmt4-v7"), c2sKey[:], s2cKey[:], th[:])
+	th := blake3KeyedLenPrefixed(pskKey[:], "helix-th-v76", cliMsg, srvHdr, maskedSrvBody, cb)
+	master = blake3KeyedLenPrefixed(
+		pskKey[:], "helix-xwing-master-v76",
+		ssPQ, ssEE, ssES, ctPQ, ekBytes, cliPubX, srvPubX, srvStaticPub, cb, th[:],
+	)
+	c2sKey = blake3KeyedLenPrefixed(master[:], "helix-c2s-v76", th[:])
+	s2cKey = blake3KeyedLenPrefixed(master[:], "helix-s2c-v76", th[:])
+	resSecret = blake3KeyedLenPrefixed(master[:], "helix-resume-v76", th[:])
+	confirm = blake3KeyedLenPrefixed(master[:], "helix-srv-cmt4-v76", c2sKey[:], s2cKey[:], th[:])
 	return master, c2sKey, s2cKey, resSecret, confirm, nil
 }
 
-// deriveCompactSessionKeys derives (master, c2sKey, s2cKey, resSecret, confirm) for either
-// canonical v7.6 HLC9 (length-prefixed explicit binding of outer PQ EKM cb, ssEE, ssES,
-// cliPubX, srvPubX, srvStaticPub, th) or v7.5 HLC8 compat.
+// deriveCompactSessionKeys derives (master, c2sKey, s2cKey, resSecret, confirm) using the
+// canonical HLC9 length-prefixed combiner explicitly binding
+// (cb, ssEE, ssES, cliPubX, srvPubX, srvStaticPub, th).
 func deriveCompactSessionKeys(
-	canonical bool,
+	_ bool,
 	pskKey [32]byte,
 	cb, ssEE, ssES, cliPubX, srvPubX, srvStaticPub, cliMsg, srvHdr, maskedSrvBody []byte,
 ) (master, c2sKey, s2cKey, resSecret, confirm [32]byte, err error) {
@@ -269,24 +260,15 @@ func deriveCompactSessionKeys(
 	if isAllZeroConstantTime(cb) || isAllZeroConstantTime(ssEE) || isAllZeroConstantTime(ssES) {
 		return master, c2sKey, s2cKey, resSecret, confirm, ErrZeroSharedSecret
 	}
-	if canonical {
-		th := blake3KeyedLenPrefixed(pskKey[:], "helix-th-hlc9", cliMsg, srvHdr, maskedSrvBody, cb)
-		master = blake3KeyedLenPrefixed(
-			pskKey[:], "helix-master-hlc9",
-			cb, ssEE, ssES, cliPubX, srvPubX, srvStaticPub, th[:],
-		)
-		c2sKey = blake3KeyedLenPrefixed(master[:], "helix-c2s-hlc9", th[:])
-		s2cKey = blake3KeyedLenPrefixed(master[:], "helix-s2c-hlc9", th[:])
-		resSecret = blake3KeyedLenPrefixed(master[:], "helix-resume-hlc9", th[:])
-		confirm = blake3KeyedLenPrefixed(master[:], "helix-srv-cmt4-hlc9", c2sKey[:], s2cKey[:], th[:])
-		return master, c2sKey, s2cKey, resSecret, confirm, nil
-	}
-	th := blake3KeyedWithOptionalCB(pskKey[:], cb, []byte("helix-th-hlc8"), cliMsg, srvHdr, maskedSrvBody)
-	master = blake3Keyed(pskKey[:], []byte("helix-master-hlc8"), cb, ssEE, ssES, th[:])
-	c2sKey = blake3Keyed(master[:], []byte("helix-c2s-hlc8"), th[:])
-	s2cKey = blake3Keyed(master[:], []byte("helix-s2c-hlc8"), th[:])
-	resSecret = blake3Keyed(master[:], []byte("helix-resume-hlc8"), th[:])
-	confirm = blake3Keyed(master[:], []byte("helix-srv-cmt4-hlc8"), c2sKey[:], s2cKey[:], th[:])
+	th := blake3KeyedLenPrefixed(pskKey[:], "helix-th-hlc9", cliMsg, srvHdr, maskedSrvBody, cb)
+	master = blake3KeyedLenPrefixed(
+		pskKey[:], "helix-master-hlc9",
+		cb, ssEE, ssES, cliPubX, srvPubX, srvStaticPub, th[:],
+	)
+	c2sKey = blake3KeyedLenPrefixed(master[:], "helix-c2s-hlc9", th[:])
+	s2cKey = blake3KeyedLenPrefixed(master[:], "helix-s2c-hlc9", th[:])
+	resSecret = blake3KeyedLenPrefixed(master[:], "helix-resume-hlc9", th[:])
+	confirm = blake3KeyedLenPrefixed(master[:], "helix-srv-cmt4-hlc9", c2sKey[:], s2cKey[:], th[:])
 	return master, c2sKey, s2cKey, resSecret, confirm, nil
 }
 
@@ -331,7 +313,6 @@ func clientHandshakeV7XWing(raw io.ReadWriteCloser, psk string, opts Options) (*
 	if err != nil {
 		return nil, err
 	}
-	canonical := !opts.ForceLegacyHLX8
 	ekRawBytes := cliPQ.EncapsulationKey().Bytes()
 	ekWire, err := KemeleonEncodeEK768Checked(ekRawBytes)
 	if err != nil {
@@ -365,11 +346,7 @@ func clientHandshakeV7XWing(raw io.ReadWriteCloser, psk string, opts Options) (*
 	plainLen := 4 + 8 + 2 + 1 + 32 + len(ekWire) + hsPad
 	plainBody := make([]byte, plainLen)
 	defer wipe(plainBody)
-	if canonical {
-		copy(plainBody[0:4], magicV76XWing)
-	} else {
-		copy(plainBody[0:4], magicV7XWing)
-	}
+	copy(plainBody[0:4], magicV76XWing)
 	binary.BigEndian.PutUint64(plainBody[4:12], uint64(time.Now().Unix()))
 	binary.BigEndian.PutUint16(plainBody[12:14], uint16(hsPad))
 	plainBody[14] = cipherID
@@ -392,12 +369,7 @@ func clientHandshakeV7XWing(raw io.ReadWriteCloser, psk string, opts Options) (*
 	}
 
 	c2sMask := blake3XOF(pskKey[:], plainLen, []byte("helix-obfukem-c2s-v5"), cliNonce[:])
-	var authTag [32]byte
-	if canonical {
-		authTag = blake3KeyedLenPrefixed(pskKey[:], "helix-cli-auth-v76", ssES, cliPubXBytes, srvStaticPubBytes, ekWire, plainBody, cliNonce[:], cb)
-	} else {
-		authTag = blake3KeyedWithOptionalCB(pskKey[:], cb, []byte("helix-cli-auth-v7"), ssES, plainBody, cliNonce[:])
-	}
+	authTag := blake3KeyedLenPrefixed(pskKey[:], "helix-cli-auth-v76", ssES, cliPubXBytes, srvStaticPubBytes, ekWire, plainBody, cliNonce[:], cb)
 
 	cliMsg := make([]byte, 32+plainLen+32)
 	copy(cliMsg[0:32], cliNonce[:])
@@ -452,7 +424,7 @@ func clientHandshakeV7XWing(raw io.ReadWriteCloser, psk string, opts Options) (*
 	defer wipe(ssPQ)
 
 	master, c2sKey, s2cKey, resSecret, wantConfirm, kerr := deriveXWingSessionKeys(
-		canonical, pskKey, ssPQ, ssEE, ssES, ctPQ, ekRawBytes,
+		true, pskKey, ssPQ, ssEE, ssES, ctPQ, ekRawBytes,
 		cliPubXBytes, srvPubX.Bytes(), srvStaticPubBytes, cb, cliMsg, srvHdr[:], maskedSrvBody,
 	)
 	if kerr != nil {
@@ -489,14 +461,11 @@ func clientHandshakeV7XWing(raw io.ReadWriteCloser, psk string, opts Options) (*
 		}
 	}
 
-	pqAlgo := "Helix-v7(X-Wing:X25519+Kemeleon-ML-KEM-768+N4-StreamHS)"
-	if canonical {
-		pqAlgo = "Helix-v7.6(HLX9/X-Wing:Canonical-X25519+Kemeleon-ML-KEM-768+N4-StreamHS)"
-	}
+	pqAlgo := "Helix-v7.6(HLX9/X-Wing:Canonical-X25519+Kemeleon-ML-KEM-768+N4-StreamHS)"
 	if !opts.DisableCellQuantize && morpher != nil {
 		opts.initialMorpher = morpher
 	}
-	st, err := newStream(raw, true, cipherID, false, c2sKey, s2cKey, resSecret, opts, HandshakeInfo{
+	st, err := newStream(raw, true, cipherID, c2sKey, s2cKey, resSecret, opts, HandshakeInfo{
 		CipherSuite:    "H14-ZeroAlloc-InPlace-AESHP-" + cipherName(cipherID) + "+CMT4+SPQR",
 		PQAlgo:         pqAlgo,
 		HandshakeMs:    time.Since(t0).Milliseconds(),
@@ -522,7 +491,6 @@ func serverHandshakeV7XWing(
 	prefix [47]byte,
 	prePlain [15]byte,
 	hsPad int,
-	canonical bool,
 	opts Options,
 	t0 time.Time,
 ) (*Stream, [16]byte, bool, error) {
@@ -560,12 +528,7 @@ func serverHandshakeV7XWing(
 	}
 	defer wipe(ssES)
 
-	var wantAuth [32]byte
-	if canonical {
-		wantAuth = blake3KeyedLenPrefixed(pskKey[:], "helix-cli-auth-v76", ssES, cliPubXBytes, srvStaticPubBytes, ekWire, plainBody, cliNonce, cb)
-	} else {
-		wantAuth = blake3KeyedWithOptionalCB(pskKey[:], cb, []byte("helix-cli-auth-v7"), ssES, plainBody, cliNonce)
-	}
+	wantAuth := blake3KeyedLenPrefixed(pskKey[:], "helix-cli-auth-v76", ssES, cliPubXBytes, srvStaticPubBytes, ekWire, plainBody, cliNonce, cb)
 	if subtle.ConstantTimeCompare(cliAuth, wantAuth[:]) != 1 {
 		return nil, [16]byte{}, false, errors.New("helix v7 client auth failed")
 	}
@@ -670,7 +633,7 @@ func serverHandshakeV7XWing(
 	xorBytes(maskedSrvBody, srvPlain, s2cMask)
 
 	master, c2sKey, s2cKey, resSecret, confirm, kerr := deriveXWingSessionKeys(
-		canonical, pskKey, ssPQ, ssEE, ssES, ctPQ, ekBytes,
+		true, pskKey, ssPQ, ssEE, ssES, ctPQ, ekBytes,
 		cliPubXBytes, srvPubXBytes, srvStaticPubBytes, cb, cliMsg, srvHdr[:], maskedSrvBody,
 	)
 	if kerr != nil {
@@ -690,14 +653,11 @@ func serverHandshakeV7XWing(
 		return nil, [16]byte{}, false, fmt.Errorf("helix v7 server write hello: %w", err)
 	}
 
-	pqAlgo := "Helix-v7(X-Wing:X25519+Kemeleon-ML-KEM-768+N4-StreamHS)"
-	if canonical {
-		pqAlgo = "Helix-v7.6(HLX9/X-Wing:Canonical-X25519+Kemeleon-ML-KEM-768+N4-StreamHS)"
-	}
+	pqAlgo := "Helix-v7.6(HLX9/X-Wing:Canonical-X25519+Kemeleon-ML-KEM-768+N4-StreamHS)"
 	if !opts.DisableCellQuantize && morpher != nil {
 		opts.initialMorpher = morpher
 	}
-	st, err := newStream(raw, false, cipherID, false, s2cKey, c2sKey, resSecret, opts, HandshakeInfo{
+	st, err := newStream(raw, false, cipherID, s2cKey, c2sKey, resSecret, opts, HandshakeInfo{
 		CipherSuite:    "H14-ZeroAlloc-InPlace-AESHP-" + cipherName(cipherID) + "+CMT4+SPQR",
 		PQAlgo:         pqAlgo,
 		HandshakeMs:    time.Since(t0).Milliseconds(),
@@ -762,15 +722,10 @@ func clientHandshakeV7Compact(raw io.ReadWriteCloser, psk string, pskKey [32]byt
 		hsPad, cliSplits = morpher.HandshakeRecordPlanCompact(true, baseCliMsgLen, minCliPad)
 	}
 
-	canonical := !opts.ForceLegacyHLX8
 	plainLen := 4 + 8 + 2 + 1 + 32 + hsPad
 	plainBody := make([]byte, plainLen)
 	defer wipe(plainBody)
-	if canonical {
-		copy(plainBody[0:4], magicV76Compact)
-	} else {
-		copy(plainBody[0:4], magicV7Compact)
-	}
+	copy(plainBody[0:4], magicV76Compact)
 	binary.BigEndian.PutUint64(plainBody[4:12], uint64(time.Now().Unix()))
 	binary.BigEndian.PutUint16(plainBody[12:14], uint16(hsPad))
 	plainBody[14] = cipherID
@@ -792,12 +747,7 @@ func clientHandshakeV7Compact(raw io.ReadWriteCloser, psk string, pskKey [32]byt
 	}
 
 	c2sMask := blake3XOF(pskKey[:], plainLen, []byte("helix-obfukem-c2s-v5"), cliNonce[:])
-	var authTag [32]byte
-	if canonical {
-		authTag = blake3KeyedLenPrefixed(pskKey[:], "helix-cli-auth-hlc9", ssES, cliPubXBytes, srvStaticPubBytes, plainBody, cliNonce[:], cb)
-	} else {
-		authTag = blake3KeyedWithOptionalCB(pskKey[:], cb, []byte("helix-cli-auth-hlc8"), ssES, plainBody, cliNonce[:])
-	}
+	authTag := blake3KeyedLenPrefixed(pskKey[:], "helix-cli-auth-hlc9", ssES, cliPubXBytes, srvStaticPubBytes, plainBody, cliNonce[:], cb)
 
 	cliMsg := make([]byte, 32+plainLen+32)
 	copy(cliMsg[0:32], cliNonce[:])
@@ -829,11 +779,7 @@ func clientHandshakeV7Compact(raw io.ReadWriteCloser, psk string, pskKey [32]byt
 	maskedSrvBody := srvRest[:srvPlainLen]
 	srvConfirm := srvRest[srvPlainLen:]
 
-	s2cMaskLabel := []byte("helix-obfukem-s2c-hlc8")
-	if canonical {
-		s2cMaskLabel = []byte("helix-obfukem-s2c-hlc9")
-	}
-	s2cMask := blake3XOF(pskKey[:], srvPlainLen, s2cMaskLabel, cliNonce[:], srvNonce)
+	s2cMask := blake3XOF(pskKey[:], srvPlainLen, []byte("helix-obfukem-s2c-hlc9"), cliNonce[:], srvNonce)
 	srvBody := make([]byte, srvPlainLen)
 	defer wipe(srvBody)
 	xorBytes(srvBody, maskedSrvBody, s2cMask)
@@ -849,7 +795,7 @@ func clientHandshakeV7Compact(raw io.ReadWriteCloser, psk string, pskKey [32]byt
 	defer wipe(ssEE)
 
 	master, c2sKey, s2cKey, resSecret, wantConfirm, kerr := deriveCompactSessionKeys(
-		canonical, pskKey, cb, ssEE, ssES,
+		true, pskKey, cb, ssEE, ssES,
 		cliPubXBytes, srvPubX.Bytes(), srvStaticPubBytes, cliMsg, srvHdr[:], maskedSrvBody,
 	)
 	if kerr != nil {
@@ -886,14 +832,11 @@ func clientHandshakeV7Compact(raw io.ReadWriteCloser, psk string, pskKey [32]byt
 		}
 	}
 
-	pqAlgo := "Helix-v7.3(HLC8-Compact:Outer-MLKEM768-EKM+X25519-EE+ES+SPQR)"
-	if canonical {
-		pqAlgo = "Helix-v7.6(HLC9/HLC8-Compact:Canonical-Outer-MLKEM768-EKM+X25519-EE+ES+SPQR)"
-	}
+	pqAlgo := "Helix-v7.6(HLC9/HLC8-Compact:Canonical-Outer-MLKEM768-EKM+X25519-EE+ES+SPQR)"
 	if !opts.DisableCellQuantize && morpher != nil {
 		opts.initialMorpher = morpher
 	}
-	st, err := newStream(raw, true, cipherID, false, c2sKey, s2cKey, resSecret, opts, HandshakeInfo{
+	st, err := newStream(raw, true, cipherID, c2sKey, s2cKey, resSecret, opts, HandshakeInfo{
 		CipherSuite:    "H14-ZeroAlloc-InPlace-AESHP-" + cipherName(cipherID) + "+CMT4+SPQR",
 		PQAlgo:         pqAlgo,
 		HandshakeMs:    time.Since(t0).Milliseconds(),
@@ -920,7 +863,6 @@ func serverHandshakeV7Compact(
 	prefix [47]byte,
 	prePlain [15]byte,
 	hsPad int,
-	canonical bool,
 	opts Options,
 	t0 time.Time,
 ) (*Stream, [16]byte, bool, error) {
@@ -966,12 +908,7 @@ func serverHandshakeV7Compact(
 	}
 	defer wipe(ssES)
 
-	var wantAuth [32]byte
-	if canonical {
-		wantAuth = blake3KeyedLenPrefixed(pskKey[:], "helix-cli-auth-hlc9", ssES, cliPubXBytes, srvStaticPubBytes, plainBody, cliNonce, cb)
-	} else {
-		wantAuth = blake3KeyedWithOptionalCB(pskKey[:], cb, []byte("helix-cli-auth-hlc8"), ssES, plainBody, cliNonce)
-	}
+	wantAuth := blake3KeyedLenPrefixed(pskKey[:], "helix-cli-auth-hlc9", ssES, cliPubXBytes, srvStaticPubBytes, plainBody, cliNonce, cb)
 	if subtle.ConstantTimeCompare(cliAuth, wantAuth[:]) != 1 {
 		return nil, [16]byte{}, false, errors.New("helix v7.3 compact client auth failed")
 	}
@@ -1061,16 +998,12 @@ func serverHandshakeV7Compact(
 	} else if srvPad > 0 {
 		_, _ = rand.Read(srvPlain[srvPadOff:])
 	}
-	s2cMaskLabel := []byte("helix-obfukem-s2c-hlc8")
-	if canonical {
-		s2cMaskLabel = []byte("helix-obfukem-s2c-hlc9")
-	}
-	s2cMask := blake3XOF(pskKey[:], len(srvPlain), s2cMaskLabel, cliNonce, srvNonce[:])
+	s2cMask := blake3XOF(pskKey[:], len(srvPlain), []byte("helix-obfukem-s2c-hlc9"), cliNonce, srvNonce[:])
 	maskedSrvBody := make([]byte, len(srvPlain))
 	xorBytes(maskedSrvBody, srvPlain, s2cMask)
 
 	master, c2sKey, s2cKey, resSecret, confirm, kerr := deriveCompactSessionKeys(
-		canonical, pskKey, cb, ssEE, ssES,
+		true, pskKey, cb, ssEE, ssES,
 		cliPubXBytes, srvPubXBytes, srvStaticPubBytes, cliMsg, srvHdr[:], maskedSrvBody,
 	)
 	if kerr != nil {
@@ -1090,14 +1023,11 @@ func serverHandshakeV7Compact(
 		return nil, [16]byte{}, false, fmt.Errorf("helix v7.3 compact server write hello: %w", err)
 	}
 
-	pqAlgo := "Helix-v7.3(HLC8-Compact:Outer-MLKEM768-EKM+X25519-EE+ES+SPQR)"
-	if canonical {
-		pqAlgo = "Helix-v7.6(HLC9/HLC8-Compact:Canonical-Outer-MLKEM768-EKM+X25519-EE+ES+SPQR)"
-	}
+	pqAlgo := "Helix-v7.6(HLC9/HLC8-Compact:Canonical-Outer-MLKEM768-EKM+X25519-EE+ES+SPQR)"
 	if !opts.DisableCellQuantize && morpher != nil {
 		opts.initialMorpher = morpher
 	}
-	st, err := newStream(raw, false, cipherID, false, s2cKey, c2sKey, resSecret, opts, HandshakeInfo{
+	st, err := newStream(raw, false, cipherID, s2cKey, c2sKey, resSecret, opts, HandshakeInfo{
 		CipherSuite:    "H14-ZeroAlloc-InPlace-AESHP-" + cipherName(cipherID) + "+CMT4+SPQR",
 		PQAlgo:         pqAlgo,
 		HandshakeMs:    time.Since(t0).Milliseconds(),
@@ -1114,27 +1044,11 @@ func serverHandshakeV7Compact(
 	return st, [16]byte{}, false, nil
 }
 
-// clientHandshakeV6 dispatches default connections to "HLC8"/"HLX8", and fails closed
-// with ErrPDKDisabled if retired Classic McEliece PDK ("HLX7") is explicitly requested (AUD-10).
+// clientHandshakeV6 dispatches connections to canonical "HLC9"/"HLX9", and fails closed
+// with ErrPDKDisabled if retired Classic McEliece PDK ("HLX7") is requested.
 func clientHandshakeV6(raw io.ReadWriteCloser, psk string, opts Options) (*Stream, error) {
 	if opts.McElieceServerPub != nil {
 		return nil, ErrPDKDisabled
 	}
 	return clientHandshakeV7XWing(raw, psk, opts)
-}
-
-// serverHandshakeV6 rejects incoming retired "HLX7" Classic McEliece PDK handshakes (AUD-10).
-func serverHandshakeV6(
-	_ io.ReadWriteCloser,
-	_ string,
-	_ [32]byte,
-	_ *ecdh.PrivateKey,
-	_ *fep.ReplayCache,
-	_ [47]byte,
-	_ [15]byte,
-	_ int,
-	_ Options,
-	_ time.Time,
-) (*Stream, [16]byte, bool, error) {
-	return nil, [16]byte{}, false, ErrPDKDisabled
 }

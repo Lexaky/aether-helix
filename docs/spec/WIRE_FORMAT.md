@@ -1,0 +1,218 @@
+# Aether-Helix v8.1 Wire Format & Cryptographic Specification
+
+Status: **Draft v8.1.1 (Implementation-Aligned Reference)**  
+Canonical implementation: `pkg/aether/helix_crypto`, `pkg/aether/reality`, `pkg/aether/conflux`  
+Deterministic test vectors: [test_vectors.json](test_vectors.json) (verified by `pkg/aether/helix_crypto/spec_vectors_test.go`)
+
+---
+
+## 1. Layered Transport Overview
+
+```text
++-------------------------------------------------------------------+
+| Layer 4: Conflux Multiplexer / UDP-Sidecar / XHTTP CDN Carrier    |
++-------------------------------------------------------------------+
+| Layer 3: Helix H14 Record Framing (AEAD + AES-HP + 256-bit CTX    |
+|          + optional SPQR v2 70B PQ-PCS erasure shards)            |
++-------------------------------------------------------------------+
+| Layer 2: Canonical Helix Handshake (HLX9 | HLC9 | HLR6 0-RTT)     |
++-------------------------------------------------------------------+
+| Layer 1: Outer Carrier (Reality TLS 1.3 w/ Chrome 133 uTLS + EKM  |
+|          OR HTTPS/H2 CDN XHTTP origin)                            |
++-------------------------------------------------------------------+
+```
+
+All multi-byte integers are **big-endian** unless explicitly noted.
+
+---
+
+## 2. Cryptographic Primitives & Key Derivation
+
+| Role | Primitive | Standard / Implementation |
+| :--- | :--- | :--- |
+| Hash / KDF / MAC / XOF | **BLAKE3** (256-bit keyed / XOF) | `lukechampine.com/blake3` |
+| Classical DH | **X25519** | Go stdlib `crypto/ecdh` |
+| Post-Quantum KEM | **ML-KEM-768** (FIPS 203) | Go stdlib `crypto/mlkem` |
+| PQ EK Obfuscation | **Kemeleon-768** (uniform 1184B) | `pkg/aether/helix_crypto/kemeleon.go` |
+| Stream AEAD | **AES-256-GCM** (HW AES) or **ChaCha20-Poly1305** or **XChaCha20-Poly1305** | Go stdlib / `golang.org/x/crypto` |
+| Per-Frame Key Commitment | **256-bit Bellare-Hoang CTX** (`CMT-4`) | `BLAKE3(deriveCTXKey(K), AAD \|\| nonce[12:] \|\| aeadTag)` |
+| Length Header Protection | **AES-256-ECB** (`RFC 9001`-style HP) | `AES_Enc(deriveHPKey(K), epoch \|\| seq \|\| 0x00000000)[0:2]` |
+| Manifest Signature | **Ed25519** | Go stdlib `crypto/ed25519` |
+
+### 2.1 Unambiguous Length-Prefixed Keyed BLAKE3 (`BLAKE3-LP`)
+
+All canonical v8.1 derivations use `blake3KeyedLenPrefixed(key[32], domain, parts...)`:
+
+```text
+BLAKE3-LP(key, domain, p_1, ..., p_k) =
+  BLAKE3_keyed_256(key,
+      u32be(len(domain)) || domain ||
+      u32be(len(p_1))    || p_1    ||
+      ...
+      u32be(len(p_k))    || p_k)
+```
+
+### 2.2 Pre-Shared Key Derivation
+
+```text
+pskKey = BLAKE3_256("aether-helix-psk-v5:" || utf8(psk))
+```
+
+In per-user multi-account mode (`pkg/aether/users`), each user has an independent 8-byte `UserID` and independent 32-byte secret `userSecret` (substituted as the per-user PSK material after O(1) lookup).
+
+---
+
+## 3. Layer 1: Outer Reality TLS 1.3 Transport & Channel Binding
+
+1. **ClientHello:** Emits a Chrome 133 `uTLS` fingerprint (`ALPS 0x44cd`, `X25519MLKEM768 0x11ec`, `h2` ALPN).
+2. **Authentication:** The 32-byte TLS `SessionID` carries an ECDH-bound authenticator derived from `X25519(client_ephem, server_static_pub)` and either legacy PSK or O(1) masked `UserID`.
+3. **Zero-Parse Fallback Splice:** Any connection whose `SessionID` fails authentication is raw-spliced at the TCP level to the live Reality donor (e.g., `github.com:443`) with zero local TLS alerts and 0-byte `ServerHello` / `JA4S` discrepancy.
+4. **Channel Binding (`cb`) & Outer PQ Gate (`outerPQ`):**
+   - `cb = TLS13_ExportKeyingMaterial("EXPORTER-aether-helix-v72-ekm", "", 32)` (RFC 5705).
+   - `outerPQ = true` **only** if the outer TLS 1.3 handshake negotiated a PQ key exchange (`X25519MLKEM768`, `0x11ec`). Otherwise `outerPQ` fails closed to `false`.
+
+---
+
+## 4. Layer 2: Canonical Handshakes (`HLX9`, `HLC9`, `HLR6`)
+
+Retired legacy handshakes (`HLX5`, `HLR5`, `HLX6`, `HLX7`, `HLX8`, `HLC8`) are rejected **fail-closed** (`ErrLegacyHandshakeDisabled` / `ErrPDKDisabled`).
+
+### 4.1 Common Client Flight-1 Prefix (47 bytes)
+
+```text
+[0..31]  cliNonce    (32B CSPRNG)
+[32..46] maskedHdr   (15B = plainHdr XOR BLAKE3_XOF(pskKey, 15, "helix-obfukem-c2s-v5", cliNonce))
+
+plainHdr (15B):
+  [0..3]   magic      ("HLX9" | "HLC9" | "HLR6")
+  [4..11]  unix_ts    (u64be seconds; rejected if |now - unix_ts| > 60s)
+  [12..13] hsPad      (u16be padding bytes; max 2048B)
+  [14]     cipherByte:
+             - For HLX9/HLC9: bit 7 = flagHSAppData (0x80), bits 0..6 = cipherID
+                              (0x01 AES-256-GCM | 0x02 ChaCha20-Poly1305 | 0x03 XChaCha20-Poly1305)
+             - For HLR6:      bit 0 = hasPQPrekey, bits 4..7 = cipherID
+```
+
+### 4.2 `HLX9` — Full 1-RTT Canonical X-Wing Handshake
+
+Selected whenever `len(cb) < 32`, `!outerPQ`, or `DisableCompactInit == true`.
+
+**Client Flight 1 (`cliMsg`):**
+```text
+plainBody (47 + 1184 + hsPad bytes):
+  [0..14]     plainHdr ("HLX9", unix_ts, hsPad, cipherByte)
+  [15..46]    cliPubX      (32B ephemeral X25519 public key)
+  [47..1230]  ekWire       (1184B Kemeleon-encoded ML-KEM-768 EK)
+  [1231..]    padArea      (hsPad bytes; if flagHSAppData set: [2B appLen][appPayload][rand])
+
+cliMsg = cliNonce (32B) || (plainBody XOR c2sMask) || cliAuth (32B)
+  ssES    = X25519(cliX, srvStaticPub)
+  c2sMask = BLAKE3_XOF(pskKey, len(plainBody), "helix-obfukem-c2s-v5", cliNonce)
+  cliAuth = BLAKE3-LP(pskKey, "helix-cli-auth-v76",
+                      ssES, cliPubX, srvStaticPub, ekWire, plainBody, cliNonce, cb)
+```
+
+Server verifies `cliAuth` in constant time, checks `ReplayCache(cliNonce[0:16])`, decodes `ekBytes = KemeleonDecodeEK768(ekWire)`, generates ephemeral `srvX`, computes `ssEE = X25519(srvX, cliPubX)`, encapsulates `(ssPQ, ctPQ) = MLKEM768.Encaps(ekBytes)`.
+
+**Server Flight 2 (`srvMsg`):**
+```text
+srvHdr (34B):
+  [0..31]  srvNonce       (32B CSPRNG)
+  [32..33] maskedSrvPad   (u16be(srvPad) XOR BLAKE3_XOF(pskKey, 2, "helix-obfukem-s2c-padlen-v5", cliNonce, srvNonce))
+
+srvPlain (32 + 1088 + srvPad bytes):
+  [0..31]     srvPubX     (32B ephemeral X25519 public key)
+  [32..1119]  ctPQ        (1088B ML-KEM-768 ciphertext)
+  [1120..]    srvPadArea  (srvPad bytes; if flagHSAppData: [2B srvAppLen][srvAppPayload][rand])
+
+maskedSrvBody = srvPlain XOR BLAKE3_XOF(pskKey, len(srvPlain), "helix-obfukem-s2c-v5", cliNonce, srvNonce)
+srvMsg        = srvHdr (34B) || maskedSrvBody || srvConfirm (32B)
+```
+
+**Canonical Key Schedule (`HLX9`):** (fails closed with `ErrZeroSharedSecret` if any of `ssPQ`, `ssEE`, `ssES` is all-zero):
+```text
+th         = BLAKE3-LP(pskKey, "helix-th-v76", cliMsg, srvHdr, maskedSrvBody, cb)
+master     = BLAKE3-LP(pskKey, "helix-xwing-master-v76",
+                       ssPQ, ssEE, ssES, ctPQ, ekBytes, cliPubX, srvPubX, srvStaticPub, cb, th)
+c2sKey     = BLAKE3-LP(master, "helix-c2s-v76", th)
+s2cKey     = BLAKE3-LP(master, "helix-s2c-v76", th)
+resSecret  = BLAKE3-LP(master, "helix-resume-v76", th)
+srvConfirm = BLAKE3-LP(master, "helix-srv-cmt4-v76", c2sKey, s2cKey, th)
+```
+
+### 4.3 `HLC9` — Compact 1-RTT Outer-PQ EKM Handshake
+
+Permitted **strictly** when `len(cb) >= 32 && outerPQ == true && !DisableCompactInit`. Omits inner `ekWire` (1184B) and `ctPQ` (1088B) because outer TLS 1.3 already negotiated `X25519MLKEM768` bound via `cb`, while background `SPQR v2` establishes independent inner ML-KEM-768 PCS.
+
+- `plainBody`: `[0..14] plainHdr("HLC9")` + `[15..46] cliPubX` + `[47..] padArea` (`hsPad`).
+- `cliAuth = BLAKE3-LP(pskKey, "helix-cli-auth-hlc9", ssES, cliPubX, srvStaticPub, plainBody, cliNonce, cb)`.
+- `srvPlain`: `[0..31] srvPubX` + `[32..] srvPadArea` masked with `"helix-obfukem-s2c-hlc9"`.
+- Key schedule:
+```text
+th         = BLAKE3-LP(pskKey, "helix-th-hlc9", cliMsg, srvHdr, maskedSrvBody, cb)
+master     = BLAKE3-LP(pskKey, "helix-master-hlc9", cb, ssEE, ssES, cliPubX, srvPubX, srvStaticPub, th)
+c2sKey     = BLAKE3-LP(master, "helix-c2s-hlc9", th)
+s2cKey     = BLAKE3-LP(master, "helix-s2c-hlc9", th)
+resSecret  = BLAKE3-LP(master, "helix-resume-hlc9", th)
+srvConfirm = BLAKE3-LP(master, "helix-srv-cmt4-hlc9", c2sKey, s2cKey, th)
+```
+
+### 4.4 `HLR6` — 0-RTT Resumption with N1 One-Time Prekeys
+
+```text
+plain (63 [+ 8 + 1088 if hasPQPrekey] + hsPad bytes):
+  [0..14]   plainHdr ("HLR6", unix_ts, hsPad, hasPQPrekey | (cipherID << 4))
+  [15..30]  sessionID  (16B Conflux SessionID)
+  [31..62]  cliPubX0   (32B fresh ephemeral X25519)
+  [63..70]  prekeyID   (8B, optional when hasPQPrekey == 1)
+  [71..1158] ctPQ0     (1088B ML-KEM-768 ciphertext to one-time prekey, optional)
+  [..]      random pad (hsPad bytes)
+```
+
+Server peeks the one-time prekey without consuming it, checks `ticketAuth` against up to 4 recent `resSecretRing` candidates in constant time, and **only after authentication succeeds** atomically consumes/zeros the prekey seed and records `cliNonce[0:16]` in `ReplayCache`.
+
+---
+
+## 5. Layer 3: H14 Encrypted Data Frames & Key Ratcheting
+
+Every post-handshake frame has **53 bytes** of overhead and maximum total wire length `maxCellSize = 16384` bytes (`maxFramePayload = 16331` bytes):
+
+```text
+Wire Frame:
+  [0..1]               maskedLen  = u16be(cipherLen) XOR AES_HP(hpKey, epoch, seq)
+  [2 .. 2+plainLen-1]  ciphertext = AEAD_Enc(k, nonce, plain, AAD)[0..plainLen-1]
+  [.. +16B]            aeadTag    = AEAD_Enc(k, nonce, plain, AAD)[plainLen..plainLen+15]
+  [.. +32B]            ctxTag     = BLAKE3_keyed_256(ctxKey, AAD || nonce[12:] || aeadTag)
+
+Plaintext (plainLen = 3 + len(payload) + padLen):
+  [0]     flags   (0x01 Data | 0x02 Ratchet | 0x04 Cover | 0x08 PrekeyReplenish;
+                   OR 0x80 flagSPQRMask when last 70B of pad carry an SPQR shard)
+  [1..2]  padLen  (u16be)
+  [3..]   payload || zeroPadding [|| 70B SPQR shard]
+```
+
+- **Derived per-epoch subkeys:**
+  - `hpKey  = BLAKE3_keyed_256(streamKey, "helix-hp-v5")`
+  - `ctxKey = BLAKE3_keyed_256(streamKey, "helix-ctx-key-v71")`
+- **Nonce:** `[4B BE epoch][8B BE seq]` (12B for AES-256-GCM / ChaCha20-Poly1305; 12B + 12 zero bytes for XChaCha20-Poly1305).
+- **AAD (14B):** `nonce[0:12] || u16be(cipherLen)`.
+- **Verification order (strict):** Unmask `cipherLen` -> verify bounds `[51 .. 16382]` -> verify 32B `ctxTag` in constant time -> open AEAD. Any authentication or framing error permanently latches `rxBroken` (sticky fail-closed).
+- **Ratchet limits:** Symmetric/SPQR ratchet triggers every `64 MiB`, `120s`, or before `seq == 2^28 - 1`. `epoch` wrap fails closed with `ErrEpochExhausted`.
+- **SPQR v2 PQ-PCS Ratchet:** `ratchetKeyWithMAC(cur, epoch, pqMix, epochMAC) = BLAKE3-LP(cur, "helix-ratchet-spqr-v75", u32be(epoch), pqMix, epochMAC)`.
+
+---
+
+## 6. Layer 4: Conflux Control & Companion Wire Formats
+
+- **Secondary-Leg Attach (`opAttachV2`):** Folded into `HLX9`/`HLC9` `HandshakePayload`. Authenticates attachment to an existing session via:
+  ```text
+  attachTag = BLAKE3-LP(sessionMaster, "helix-conflux-attach-v75", sessionID, attachNonce, cb)
+  ```
+- **Session Expiry Signal (`opAttachExpired = 0xA5`):** Returned by server when a client attempts to re-attach to an evicted session ID, forcing an immediate clean client session reset.
+- **Signed Server Statement (`CmdManifest = 0x0E`):** Ed25519-signed CBOR/JSON manifest (`Epoch` monotonic anti-rollback, alternate SNI pool, fallback endpoints) verified against server's deterministic manifest public key derived from `ServerStaticSeed`.
+- **Stork Direct-UDP Migration (`CmdUDPMigrate = 0x0F`):** Delivers encrypted one-time migration nonce bound to `sessionMaster` for 1-RTT direct UDP path promotion.
+- **Stateless Packet AEAD (`SealStatelessPacket` / `OpenStatelessPacket`):**
+  ```text
+  [24B CSPRNG nonce][32B CMT-4][ciphertext || 16B Poly1305 tag]
+  CMT-4 = BLAKE3_keyed_256(key, "helix-cmt4-stateless-v81" || nonce || aad || poly1305Tag)
+  ```

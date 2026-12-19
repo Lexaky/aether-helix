@@ -54,24 +54,24 @@ func (s BBRState) String() string {
 }
 
 const (
-	bbrv3LossThresh   = 0.02 // BBRv3 2% loss threshold
-	bbrv3ECNThresh    = 0.50 // BBRv3 50% ECN marking threshold
-	bbrv3Headroom     = 0.15 // BBRv3 15% headroom below inflight_hi
-	bbrv3Beta         = 0.70 // Multiplicative backoff factor on loss > 2%
-	bbrv3StartupGain  = 2.77 // 2 / ln(2) pacing gain in Startup
-	bbrv3DrainGain    = 0.50 // Drain queue built during Startup
-	bbrv3ProbeUpGain  = 1.25
-	bbrv3ProbeDnGain  = 0.75
-	bbrv3MinCwnd            = 64 * 1024        // 64 KiB minimum cwnd
-	bbrv3InitCwnd           = 4 * 1024 * 1024  // 4 MiB generous initial cwnd (preserves loopback/LAN line rate)
-	bbrv3WANInitBulk        = 512 * 1024       // 512 KiB conservative client WAN initial bulk inflight (prevents 2MiB LTE startup bufferbloat)
-	bbrv3MaxCwnd            = 64 * 1024 * 1024 // 64 MiB upper cwnd bound
-	bbrv3MinLegQueueBytes   = 128 * 1024       // M-05: 128 KiB per-leg data queue floor
-	bbrv3MaxLegQueueBytes   = 4 * 1024 * 1024  // M-05: 4 MiB per-leg data queue cap
-	bbrv3MinBulkInflight    = 256 * 1024       // M-05: >= 16-frame ACK threshold so delayed-ACK never stalls
-	bbrv3LowRTTInflightMin  = 4 * 1024 * 1024  // M-05: generous floor for <15ms loopback/LAN links
-	bbrv3BWWindowSize       = 10
-	bbrv3ProbeRTTInt        = int64(10_000_000_000) // 10s minRTT filter window
+	bbrv3LossThresh        = 0.02 // BBRv3 2% loss threshold
+	bbrv3ECNThresh         = 0.50 // BBRv3 50% ECN marking threshold
+	bbrv3Headroom          = 0.15 // BBRv3 15% headroom below inflight_hi
+	bbrv3Beta              = 0.70 // Multiplicative backoff factor on loss > 2%
+	bbrv3StartupGain       = 2.77 // 2 / ln(2) pacing gain in Startup
+	bbrv3DrainGain         = 0.50 // Drain queue built during Startup
+	bbrv3ProbeUpGain       = 1.25
+	bbrv3ProbeDnGain       = 0.75
+	bbrv3MinCwnd           = 64 * 1024        // 64 KiB minimum cwnd
+	bbrv3InitCwnd          = 4 * 1024 * 1024  // 4 MiB generous initial cwnd (preserves loopback/LAN line rate)
+	bbrv3WANInitBulk       = 512 * 1024       // 512 KiB conservative client WAN initial bulk inflight (prevents 2MiB LTE startup bufferbloat)
+	bbrv3MaxCwnd           = 64 * 1024 * 1024 // 64 MiB upper cwnd bound
+	bbrv3MinLegQueueBytes  = 128 * 1024       // M-05: 128 KiB per-leg data queue floor
+	bbrv3MaxLegQueueBytes  = 4 * 1024 * 1024  // M-05: 4 MiB per-leg data queue cap
+	bbrv3MinBulkInflight   = 256 * 1024       // M-05: >= 16-frame ACK threshold so delayed-ACK never stalls
+	bbrv3LowRTTInflightMin = 4 * 1024 * 1024  // M-05: generous floor for <15ms loopback/LAN links
+	bbrv3BWWindowSize      = 10
+	bbrv3ProbeRTTInt       = int64(10_000_000_000) // 10s minRTT filter window
 )
 
 type legBBRv3 struct {
@@ -631,16 +631,16 @@ func (b *legBBRv3) recomputeWindowLocked() {
 	b.stateAtomic.Store(uint32(b.state))
 }
 
-func (b *legBBRv3) State() BBRState            { return BBRState(b.stateAtomic.Load()) }
-func (b *legBBRv3) Cwnd() int64                { return b.cwndBytes.Load() }
-func (b *legBBRv3) PacingBps() int64           { return b.pacingBps.Load() }
-func (b *legBBRv3) BtlBwBps() int64            { return b.btlBwAtomic.Load() }
-func (b *legBBRv3) BwMeasured() bool           { return b.bwMeasuredAtomic.Load() }
-func (b *legBBRv3) MinRTTUs() int64            { return b.minRTTAtomic.Load() }
-func (b *legBBRv3) MinRTTMeasured() bool       { return b.minRTTMeasuredAtomic.Load() }
-func (b *legBBRv3) LegQueueCapBytes() int64    { return b.legQueueCapAtomic.Load() }
+func (b *legBBRv3) State() BBRState             { return BBRState(b.stateAtomic.Load()) }
+func (b *legBBRv3) Cwnd() int64                 { return b.cwndBytes.Load() }
+func (b *legBBRv3) PacingBps() int64            { return b.pacingBps.Load() }
+func (b *legBBRv3) BtlBwBps() int64             { return b.btlBwAtomic.Load() }
+func (b *legBBRv3) BwMeasured() bool            { return b.bwMeasuredAtomic.Load() }
+func (b *legBBRv3) MinRTTUs() int64             { return b.minRTTAtomic.Load() }
+func (b *legBBRv3) MinRTTMeasured() bool        { return b.minRTTMeasuredAtomic.Load() }
+func (b *legBBRv3) LegQueueCapBytes() int64     { return b.legQueueCapAtomic.Load() }
 func (b *legBBRv3) BulkInflightCapBytes() int64 { return b.bulkInflightCapAtomic.Load() }
-func (b *legBBRv3) LossRate() float64          { return float64(b.lossRateMilli.Load()) / 1000.0 }
+func (b *legBBRv3) LossRate() float64           { return float64(b.lossRateMilli.Load()) / 1000.0 }
 func (b *legBBRv3) InflightHi() int64 {
 	b.mu.Lock()
 	hi := b.inflightHi

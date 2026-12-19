@@ -152,10 +152,10 @@ func UnmarshalSignedStatement(raw []byte) (*SignedServerStatement, error) {
 }
 
 // VerifySignedManifest verifies:
-//   1. Ed25519 signature validity under `expectedSignerPub` (or stmt.SignerPub if pinned TOFU after E2E HLX9).
-//   2. Exact 32-byte binding to `expectedServerStaticPub` (if provided).
-//   3. Strict monotonic anti-rollback: `manifest.Epoch > minEpoch`.
-//   4. Freshness: `now <= manifest.ExpiresAt` (with small 60s skew guard on IssuedAt).
+//  1. Ed25519 signature validity under `expectedSignerPub` (or stmt.SignerPub if pinned TOFU after E2E HLX9).
+//  2. Exact 32-byte binding to `expectedServerStaticPub` (if provided).
+//  3. Strict monotonic anti-rollback: `manifest.Epoch > minEpoch`.
+//  4. Freshness: `now <= manifest.ExpiresAt` (with small 60s skew guard on IssuedAt).
 func VerifySignedManifest(
 	stmt *SignedServerStatement,
 	expectedSignerPub ed25519.PublicKey,

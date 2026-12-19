@@ -41,7 +41,6 @@ func TestV76CanonicalHLX9AndHLC9WithCompatAndStrictMode(t *testing.T) {
 			srvSt, serr = ServerHandshake(s, psk, fep.NewReplayCache(), Options{
 				ServerStaticSeed:         seed,
 				RequireExplicitServerKey: true,
-				RequireV76CanonicalKEM:   true,
 				ChannelBinding:           ekm,
 				OuterPQ:                  boolPtr(false),
 			})
@@ -87,7 +86,6 @@ func TestV76CanonicalHLX9AndHLC9WithCompatAndStrictMode(t *testing.T) {
 			srvSt, serr = ServerHandshake(s, psk, fep.NewReplayCache(), Options{
 				ServerStaticSeed:         seed,
 				RequireExplicitServerKey: true,
-				RequireV76CanonicalKEM:   true,
 				ChannelBinding:           ekm,
 				OuterPQ:                  boolPtr(true),
 			})
@@ -112,49 +110,33 @@ func TestV76CanonicalHLX9AndHLC9WithCompatAndStrictMode(t *testing.T) {
 		}
 	}
 
-	// 3. v7.5 compat: ForceLegacyHLX8 client works against default v7.6 server,
-	//    and is REJECTED fail-closed when RequireV76CanonicalKEM=true.
-	for _, strict := range []bool{false, true} {
+	// 3. Retired v7.5 HLX8/HLC8 wire prefixes MUST be rejected unconditionally with ErrLegacyHandshakeDisabled.
+	for _, retiredMagic := range []string{magicV7XWing, magicV7Compact} {
 		c, s := net.Pipe()
-		errCh := make(chan error, 1)
-		var srvSt *Stream
 		go func() {
-			var serr error
-			srvSt, serr = ServerHandshake(s, psk, fep.NewReplayCache(), Options{
-				ServerStaticSeed:         seed,
-				RequireExplicitServerKey: true,
-				RequireV76CanonicalKEM:   strict,
-				ChannelBinding:           ekm,
-				OuterPQ:                  boolPtr(false),
-			})
-			if serr != nil {
-				_ = s.Close()
-			}
-			errCh <- serr
+			pskKey := derivePSKKey(psk)
+			var nonce [32]byte
+			_, _ = rand.Read(nonce[:])
+			var pre [15]byte
+			copy(pre[0:4], retiredMagic)
+			binary.BigEndian.PutUint64(pre[4:12], uint64(time.Now().Unix()))
+			binary.BigEndian.PutUint16(pre[12:14], 64)
+			mask := blake3XOF(pskKey[:], 15, []byte("helix-obfukem-c2s-v5"), nonce[:])
+			wire := make([]byte, 47)
+			copy(wire[:32], nonce[:])
+			xorBytes(wire[32:47], pre[:], mask)
+			_, _ = c.Write(wire)
+			_ = c.Close()
 		}()
-		cliSt, cerr := ClientHandshake(c, psk, Options{
-			ServerStaticPub:          spub,
+		_, serr := ServerHandshake(s, psk, fep.NewReplayCache(), Options{
+			ServerStaticSeed:         seed,
 			RequireExplicitServerKey: true,
-			ForceLegacyHLX8:          true,
 			ChannelBinding:           ekm,
 			OuterPQ:                  boolPtr(false),
 		})
-		serr := <-errCh
-		if strict {
-			if !errors.Is(serr, ErrV76CanonicalRequired) {
-				t.Fatalf("strict mode: expected ErrV76CanonicalRequired, got srv=%v cli=%v", serr, cerr)
-			}
-			_ = c.Close()
-			_ = s.Close()
-		} else {
-			if cerr != nil || serr != nil {
-				t.Fatalf("compat mode: expected legacy HLX8 success, got cli=%v srv=%v", cerr, serr)
-			}
-			if strings.Contains(srvSt.Info().PQAlgo, "HLX9") {
-				t.Fatalf("compat mode should report legacy HLX8, got %q", srvSt.Info().PQAlgo)
-			}
-			_ = cliSt.Close()
-			_ = srvSt.Close()
+		_ = s.Close()
+		if !errors.Is(serr, ErrLegacyHandshakeDisabled) {
+			t.Fatalf("retired %s: expected ErrLegacyHandshakeDisabled, got %v", retiredMagic, serr)
 		}
 	}
 }
