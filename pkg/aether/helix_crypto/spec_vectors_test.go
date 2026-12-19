@@ -117,7 +117,17 @@ type SpecTestVectors struct {
 		IssuedAtUnix  int64  `json:"issued_at_unix"`
 		ExpiresAtUnix int64  `json:"expires_at_unix"`
 		PayloadHex    string `json:"signed_payload_hex"`
+		PayloadHash   string `json:"payload_hash_hex"`
 	} `json:"signed_manifest"`
+
+	SignedManifestChain struct {
+		Epoch          uint64 `json:"epoch"`
+		PrevHashHex    string `json:"prev_manifest_hash_hex"`
+		WitnessSeedHex string `json:"witness_seed_hex"`
+		WitnessPubHex  string `json:"witness_pub_hex"`
+		PayloadHex     string `json:"signed_payload_hex"`
+		PayloadHash    string `json:"payload_hash_hex"`
+	} `json:"signed_manifest_chain"`
 
 	H14WireFrames []struct {
 		Name       string `json:"name"`
@@ -144,7 +154,7 @@ type SpecTestVectors struct {
 func computeSpecTestVectors(t *testing.T) SpecTestVectors {
 	t.Helper()
 	var v SpecTestVectors
-	v.SpecVersion = "Aether-Helix-v8.2.0"
+	v.SpecVersion = "Aether-Helix-v8.2.1"
 
 	// 1. PSK derivation
 	const pskStr = "aether-helix-spec-vector-psk-2026"
@@ -324,12 +334,66 @@ func computeSpecTestVectors(t *testing.T) SpecTestVectors {
 	if _, err := VerifySignedManifest(parsedStmt, ed25519.PublicKey(pubM), srvStaticPub, 0, 1766200000); err != nil {
 		t.Fatalf("VerifySignedManifest: %v", err)
 	}
+	m1Hash := ManifestPayloadHash(stmt.Payload)
 	v.SignedManifest.ServerSeedHex = hex.EncodeToString(srvSeed)
 	v.SignedManifest.PubKeyHex = hex.EncodeToString(pubM)
 	v.SignedManifest.Epoch = mf.Epoch
 	v.SignedManifest.IssuedAtUnix = mf.IssuedAt
 	v.SignedManifest.ExpiresAtUnix = mf.ExpiresAt
 	v.SignedManifest.PayloadHex = hex.EncodeToString(signedWire)
+	v.SignedManifest.PayloadHash = hex.EncodeToString(m1Hash[:])
+
+	// 8b. R5 Hash-Chained + Witness Co-Signed Manifest (Epoch 2 -> PrevManifestHash = m1Hash)
+	witSeed := bytes.Repeat([]byte{0x57}, 32)
+	witPriv := ed25519.NewKeyFromSeed(witSeed)
+	witPub := witPriv.Public().(ed25519.PublicKey)
+	mf2 := ServerManifest{
+		Version:          ManifestVersion,
+		Epoch:            2,
+		IssuedAt:         1766200000,
+		ExpiresAt:        1766804800,
+		ServerStaticPub:  srvStaticPub,
+		AltSNIs:          []string{"github.com", "www.figma.com", "en.wikipedia.org"},
+		Capabilities:     []string{"akem-pq-wire", "manifest-chain"},
+		PrevManifestHash: m1Hash[:],
+	}
+	stmt2, err := SignServerManifest(privM, mf2)
+	if err != nil {
+		t.Fatalf("SignServerManifest ep2: %v", err)
+	}
+	ws, err := CoSignManifestWitness(witPriv, stmt2)
+	if err != nil {
+		t.Fatalf("CoSignManifestWitness: %v", err)
+	}
+	stmt2.WitnessSigs = []WitnessSignature{ws}
+	signedWire2, err := stmt2.Marshal()
+	if err != nil {
+		t.Fatalf("stmt2.Marshal: %v", err)
+	}
+	parsedStmt2, err := UnmarshalSignedStatement(signedWire2)
+	if err != nil {
+		t.Fatalf("UnmarshalSignedStatement ep2: %v", err)
+	}
+	_, m2Hash, err := VerifySignedManifestChain(parsedStmt2, ManifestVerifyOptions{
+		ExpectedSignerPub:       ed25519.PublicKey(pubM),
+		ExpectedServerStaticPub: srvStaticPub,
+		LastEpoch:               1,
+		LastPayloadHash:         m1Hash,
+		HasLastHash:             true,
+		RequireHashChain:        true,
+		WitnessPubs:             []ed25519.PublicKey{witPub},
+		MinWitnessQuorum:        1,
+		NowUnix:                 1766250000,
+	})
+	if err != nil {
+		t.Fatalf("VerifySignedManifestChain ep2: %v", err)
+	}
+	v.SignedManifestChain.Epoch = mf2.Epoch
+	v.SignedManifestChain.PrevHashHex = hex.EncodeToString(m1Hash[:])
+	v.SignedManifestChain.WitnessSeedHex = hex.EncodeToString(witSeed)
+	v.SignedManifestChain.WitnessPubHex = hex.EncodeToString(witPub)
+	v.SignedManifestChain.PayloadHex = hex.EncodeToString(signedWire2)
+	v.SignedManifestChain.PayloadHash = hex.EncodeToString(m2Hash[:])
 
 	// 9. H14 Wire Frames (AES-256-GCM & ChaCha20-Poly1305)
 	var frameKey [32]byte

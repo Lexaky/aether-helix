@@ -57,12 +57,17 @@ type FailoverManager struct {
 	recoveryInterval  time.Duration
 	lastRecoveryTry   time.Time
 	switchCount       int64
-	manifestSignerPub   ed25519.PublicKey
-	manifestEpoch       uint64
-	manifestAltSNIs     []string
-	manifestAnonPQEpoch uint64
-	manifestAnonPQEK    []byte
-	manifestAnonPQWire  bool
+	manifestSignerPub    ed25519.PublicKey
+	manifestEpoch        uint64
+	manifestLastHash     [32]byte
+	manifestHasHash      bool
+	manifestChainStrict  bool
+	manifestWitnessPubs  []ed25519.PublicKey
+	manifestMinWitnesses int
+	manifestAltSNIs      []string
+	manifestAnonPQEpoch  uint64
+	manifestAnonPQEK     []byte
+	manifestAnonPQWire   bool
 }
 
 // NewFailoverManager creates a tiered FailoverManager from cfg.NormalizedEndpoints().
@@ -415,10 +420,43 @@ func (fm *FailoverManager) SelectBestEndpoint(
 	return -1, EndpointConfig{}, 0, fmt.Errorf("failover: all %d endpoints failed: %w", len(cands), lastErr)
 }
 
+// SetManifestWitnessPolicy configures optional R5 trusted witness Ed25519 keys and minimum quorum
+// required to accept SignedServerStatement updates (Swell ePrint 2026/2924).
+func (fm *FailoverManager) SetManifestWitnessPolicy(pubs []ed25519.PublicKey, minQuorum int) {
+	if fm == nil {
+		return
+	}
+	fm.mu.Lock()
+	fm.manifestWitnessPubs = make([]ed25519.PublicKey, 0, len(pubs))
+	for _, p := range pubs {
+		if len(p) == ed25519.PublicKeySize {
+			fm.manifestWitnessPubs = append(fm.manifestWitnessPubs, append(ed25519.PublicKey(nil), p...))
+		}
+	}
+	if minQuorum < 0 {
+		minQuorum = 0
+	}
+	fm.manifestMinWitnesses = minQuorum
+	fm.mu.Unlock()
+}
+
+// ManifestLastHash returns the canonical 32B BLAKE3 payload hash of the highest accepted manifest (R5).
+func (fm *FailoverManager) ManifestLastHash() ([32]byte, bool) {
+	if fm == nil {
+		return [32]byte{}, false
+	}
+	fm.mu.Lock()
+	h := fm.manifestLastHash
+	ok := fm.manifestHasHash
+	fm.mu.Unlock()
+	return h, ok
+}
+
 // ApplySignedManifest verifies a SignedServerStatement (Swell ePrint 2026/2924) and dynamically
-// merges new backup endpoints & AltSNIs into the live FailoverManager without manual key re-import.
+// merges new backup endpoints, AltSNIs, and R4 AnonPQEK into the live FailoverManager.
 // Enforces Ed25519 signature verification, TOFU pinning on first authenticated HLX9 session,
-// ServerStaticPub binding, strict monotonic anti-rollback Epoch, and ExpiresAt TTL.
+// ServerStaticPub binding, strict monotonic anti-rollback Epoch, R5 same-epoch anti-equivocation,
+// R5 PrevManifestHash chain continuity, optional R5 witness quorum, and ExpiresAt TTL.
 func (fm *FailoverManager) ApplySignedManifest(
 	stmt *helix_crypto.SignedServerStatement,
 	expectedServerStaticPub []byte,
@@ -428,23 +466,61 @@ func (fm *FailoverManager) ApplySignedManifest(
 	}
 	fm.mu.Lock()
 	pinned := fm.manifestSignerPub
-	minEp := fm.manifestEpoch
+	lastEp := fm.manifestEpoch
+	lastHash := fm.manifestLastHash
+	hasHash := fm.manifestHasHash
+	strictChain := fm.manifestChainStrict
+	wPubs := append([]ed25519.PublicKey(nil), fm.manifestWitnessPubs...)
+	minW := fm.manifestMinWitnesses
 	fm.mu.Unlock()
 
-	m, err := helix_crypto.VerifySignedManifest(stmt, pinned, expectedServerStaticPub, minEp, time.Now().Unix())
+	m, payHash, err := helix_crypto.VerifySignedManifestChain(stmt, helix_crypto.ManifestVerifyOptions{
+		ExpectedSignerPub:       pinned,
+		ExpectedServerStaticPub: expectedServerStaticPub,
+		LastEpoch:               lastEp,
+		LastPayloadHash:         lastHash,
+		HasLastHash:             hasHash,
+		RequireHashChain:        strictChain,
+		WitnessPubs:             wPubs,
+		MinWitnessQuorum:        minW,
+		NowUnix:                 time.Now().Unix(),
+	})
 	if err != nil {
+		// Exact idempotent duplicate for the current epoch returns (false, m, nil);
+		// equivocation, chain break, witness quorum failure, or older rollback return the explicit error!
+		if errors.Is(err, helix_crypto.ErrManifestRollback) && m.Epoch == lastEp && lastEp > 0 {
+			return false, m, nil
+		}
 		return false, helix_crypto.ServerManifest{}, err
 	}
 
 	fm.mu.Lock()
 	defer fm.mu.Unlock()
-	if m.Epoch <= fm.manifestEpoch {
+	if m.Epoch == fm.manifestEpoch {
+		if fm.manifestHasHash && payHash != fm.manifestLastHash {
+			return false, helix_crypto.ServerManifest{}, helix_crypto.ErrManifestEquivocation
+		}
+		return false, m, nil
+	}
+	if m.Epoch < fm.manifestEpoch {
 		return false, m, nil
 	}
 	if len(fm.manifestSignerPub) == 0 {
 		fm.manifestSignerPub = append(ed25519.PublicKey(nil), stmt.SignerPub...)
 	}
 	fm.manifestEpoch = m.Epoch
+	fm.manifestLastHash = payHash
+	fm.manifestHasHash = true
+	if len(m.PrevManifestHash) == 32 {
+		fm.manifestChainStrict = true
+	} else {
+		for _, capStr := range m.Capabilities {
+			if capStr == "manifest-chain" {
+				fm.manifestChainStrict = true
+				break
+			}
+		}
+	}
 	if len(m.AltSNIs) > 0 {
 		fm.manifestAltSNIs = append([]string(nil), m.AltSNIs...)
 	}

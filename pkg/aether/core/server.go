@@ -76,8 +76,9 @@ type ServerConfig struct {
 	DonorCandidates          []string           // Optional rotating candidate donor hosts (default: curated 0x1301 ParityCompatible pool)
 	DonorPool                *reality.DonorPool // Optional explicit DonorPool (supersedes DonorCandidates when set)
 	DonorRotationInterval    time.Duration      // Optional donor rotation/parity refresh interval (0 = randomized 6-12h)
-	AnonPQRotateInterval     time.Duration      // Optional R4 ML-KEM-768 anonymity key rotation interval (0 = 6h, <0 disables auto-rotate)
-	StealthProfile           string             // "balanced" (default) | "daita-max"
+	AnonPQRotateInterval     time.Duration        // Optional R4 ML-KEM-768 anonymity key rotation interval (0 = 6h, <0 disables auto-rotate)
+	ManifestWitnessKeys      []ed25519.PrivateKey // Optional R5 independent witness Ed25519 co-signing keys for SignedServerStatement
+	StealthProfile           string               // "balanced" (default) | "daita-max"
 	AnyTLSPaddingScheme      string   // Optional Stage 2 AnyTLS v2 server-pushed PaddingScheme
 	AllowPrivateForTest      bool     // ONLY for local loopback unit tests; MUST stay false in production (AUD-02)
 	VideoFPSPkt              int      // Optional Obscura-FEC packets per 33ms frame (default 5)
@@ -102,12 +103,15 @@ type Server struct {
 	Diag            *diag.Recorder
 	serverStaticPub []byte
 	anonPQRing      *helix_crypto.AnonPQKeyRing
-	manifestPub     ed25519.PublicKey
-	manifestPriv    ed25519.PrivateKey
-	manifestMu      sync.RWMutex
-	manifestLast    helix_crypto.ServerManifest
-	manifestWire    []byte
-	manifestEpoch   uint64
+	manifestPub      ed25519.PublicKey
+	manifestPriv     ed25519.PrivateKey
+	manifestMu       sync.RWMutex
+	manifestLast     helix_crypto.ServerManifest
+	manifestLastHash [32]byte
+	manifestHasHash  bool
+	manifestWitness  []ed25519.PrivateKey
+	manifestWire     []byte
+	manifestEpoch    uint64
 	certPinHex      string
 	certPin         [32]byte
 	effectiveSNI    string
@@ -156,8 +160,20 @@ func (s *Server) SignedManifestEpoch() uint64 {
 	return ep
 }
 
-// UpdateSignedManifest signs a fresh ServerManifest with monotonic Epoch+1 (Swell ePrint 2026/2924)
-// so new sessions automatically receive updated backup endpoints, AltSNIs, PQ anonymity EK, and XHTTP/UDP metadata.
+// SignedManifestLastHash returns the canonical 32B BLAKE3 hash of the latest signed manifest payload (R5).
+func (s *Server) SignedManifestLastHash() ([32]byte, bool) {
+	if s == nil {
+		return [32]byte{}, false
+	}
+	s.manifestMu.RLock()
+	h := s.manifestLastHash
+	ok := s.manifestHasHash
+	s.manifestMu.RUnlock()
+	return h, ok
+}
+
+// UpdateSignedManifest signs a fresh ServerManifest with monotonic Epoch+1 (Swell ePrint 2026/2924),
+// linking PrevManifestHash to the previous epoch's payload hash and attaching any configured R5 witness co-signatures.
 func (s *Server) UpdateSignedManifest(m helix_crypto.ServerManifest) ([]byte, error) {
 	if s == nil || len(s.manifestPriv) != ed25519.PrivateKeySize {
 		return nil, fmt.Errorf("server manifest signing key unavailable")
@@ -174,9 +190,21 @@ func (s *Server) UpdateSignedManifest(m helix_crypto.ServerManifest) ([]byte, er
 			m.AnonPQEK = ek
 		}
 	}
+	// R5 Hash-Chain Continuity: automatically commit to previous epoch's canonical payload hash!
+	if s.manifestHasHash && len(m.PrevManifestHash) == 0 {
+		m.PrevManifestHash = append([]byte(nil), s.manifestLastHash[:]...)
+	}
 	stmt, err := helix_crypto.SignServerManifest(s.manifestPriv, m)
 	if err != nil {
 		return nil, err
+	}
+	for _, wPriv := range s.manifestWitness {
+		if len(stmt.WitnessSigs) >= 16 {
+			break
+		}
+		if ws, werr := helix_crypto.CoSignManifestWitness(wPriv, stmt); werr == nil {
+			stmt.WitnessSigs = append(stmt.WitnessSigs, ws)
+		}
 	}
 	raw, err := stmt.Marshal()
 	if err != nil {
@@ -184,6 +212,8 @@ func (s *Server) UpdateSignedManifest(m helix_crypto.ServerManifest) ([]byte, er
 	}
 	s.manifestEpoch = m.Epoch
 	s.manifestLast = m
+	s.manifestLastHash = helix_crypto.ManifestPayloadHash(stmt.Payload)
+	s.manifestHasHash = true
 	s.manifestWire = raw
 	return append([]byte(nil), raw...), nil
 }
@@ -213,6 +243,7 @@ func (s *Server) RotateAnonPQEpoch() (uint64, []byte, error) {
 	next.Epoch = 0 // auto-increment monotonic manifest epoch
 	next.IssuedAt = 0
 	next.ExpiresAt = 0
+	next.PrevManifestHash = nil // let UpdateSignedManifest commit to latest manifestLastHash
 	next.AnonPQEpoch = ep
 	next.AnonPQEK = append([]byte(nil), ek...)
 	if _, err := s.UpdateSignedManifest(next); err != nil {
@@ -906,6 +937,7 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 		anonPQRing:      anonPQRing,
 		manifestPub:     manifestPub,
 		manifestPriv:    manifestPriv,
+		manifestWitness: append([]ed25519.PrivateKey(nil), cfg.ManifestWitnessKeys...),
 		certPinHex:      pinHex,
 		certPin:         certPin,
 		effectiveSNI:    cfg.SNI,
@@ -918,7 +950,7 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 		DirectUDPHost: strings.TrimSpace(cfg.PublicIP),
 		DirectUDPPort: udpSidecarActualPort,
 		XHTTPPath:     xhttpSrv.BasePath(),
-		Capabilities:  []string{"swrlnc", "olympus-rlcc", "uniproxy", "stork", "h2wf", "netguise", "hlx91", "akem-pq-fs", "akem-pq-wire"},
+		Capabilities:  []string{"swrlnc", "olympus-rlcc", "uniproxy", "stork", "h2wf", "netguise", "hlx91", "akem-pq-fs", "akem-pq-wire", "manifest-chain"},
 	})
 	srvRef.Store(srv)
 	// R4-wire: Periodically rotate the ML-KEM-768 anonymity key ring (default 6h, 12h grace window)

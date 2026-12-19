@@ -1,7 +1,8 @@
 // =============================================================================
-// Aether-Helix v8.1 — Verifpal 1.6.9 Model 5/6:
+// Aether-Helix v8.2.1 (R5) — Verifpal 1.6.9 Model 5/6:
 //   1. Transcript-Bound Multi-KEM Downgrade-Resilient Combiner (arXiv:2609.21273)
-//   2. E2E-Delivered Signed Server Statement Manifest Integrity (ePrint 2026/2924)
+//   2. E2E-Delivered Hash-Chained & Witness Co-Signed Server Statement Manifest
+//      Integrity & Anti-Equivocation (R5, Swell ePrint 2026/2924)
 //   3. Stork Direct-UDP Migration Nonce & Key Binding (arXiv:2610.06179)
 //   Under active attacker + Compromised User B (Phase 0) + CRQC & leaks sk_s, sec_a (Phase 1 HNDL!)
 //
@@ -12,20 +13,43 @@ attacker[active]
 
 principal ExitServer[
 	knows private sk_s, sk_manifest, uid_a, sec_a, uid_b, sec_b
-	knows public dom_uid, dom_akem, dom_tb, dom_c2s, dom_s2c, dom_cmt, dom_mig
+	knows public dom_uid, dom_akem, dom_tb, dom_c2s, dom_s2c, dom_cmt, dom_mig, dom_chain
 	spub = PUBKEY[weak from phase 1](sk_s)
 	mpub = PUBKEY(sk_manifest)
+	// R5: Genesis Epoch-1 commitment + Epoch-2 chained manifest prepared before client connections
+	generates m_ep1, manifest_body
+	h_ep1 = HASH(dom_chain, m_ep1)
+	manifest_ep2 = HASH(h_ep1, spub, manifest_body)
+	manifest_sig = SIGN(sk_manifest, manifest_ep2)
 	// Compromised User B leaks credentials in Phase 0 -> must NOT link/break Alice!
 	leaks uid_b, sec_b
 ]
 
-principal Alice[
-	knows private uid_a, sec_a, app_data_a
-	knows public dom_uid, dom_akem, dom_tb, dom_c2s, dom_s2c, dom_cmt, dom_mig
+principal Witness[
+	knows private sk_witness
+	knows public dom_chain
+	wpub = PUBKEY(sk_witness)
 ]
 
-// Authenticated pre-shared / pinned server identity & manifest pubkey
-ExitServer -> Alice: [spub], [mpub]
+principal Alice[
+	knows private uid_a, sec_a, app_data_a
+	knows public dom_uid, dom_akem, dom_tb, dom_c2s, dom_s2c, dom_cmt, dom_mig, dom_chain
+]
+
+// Authenticated pinned server identity, manifest pubkey, trusted witness pubkey, and genesis epoch-1 hash
+ExitServer -> Alice: [spub], [mpub], [h_ep1]
+Witness -> Alice: [wpub]
+
+// Out-of-band transparency submission: ExitServer submits chained Epoch-2 manifest to Witness,
+// Witness verifies signature + chain link to h_ep1 and returns independent Ed25519 co-signature.
+ExitServer -> Witness: [spub], [mpub], [h_ep1], [manifest_body], [manifest_sig]
+
+principal Witness[
+	_ = SIGNVERIF(mpub, HASH(h_ep1, spub, manifest_body), manifest_sig)?
+	witness_sig = SIGN(sk_witness, HASH(mpub, HASH(h_ep1, manifest_body)))
+]
+
+Witness -> ExitServer: [witness_sig]
 
 // Flight 1: Alice seals Anonymous AKEM identity + Flight-1 MAC binding ek_pq & KEM policy!
 principal Alice[
@@ -48,8 +72,8 @@ principal Alice[
 
 Alice -> ExitServer: g_ec, cli_nonce, masked_uid, akem_tag, cli_pub_x, ek_pq, cli_offered_policy, cli_chosen_suite
 
-// Flight 2: ExitServer opens AKEM in O(1), enforces Flight-1 MAC (blocking ek_pq/policy tampering!),
-// derives Transcript-Bound keys, and delivers Signed Manifest + Stork Offer inside E2E HLX9 AEAD!
+// Flight 2: ExitServer opens AKEM in O(1), enforces Flight-1 MAC, derives Transcript-Bound keys,
+// and delivers Hash-Chained + Witness-CoSigned Manifest + Stork Offer inside E2E HLX9 AEAD!
 principal ExitServer[
 	ss_akem_s = DH_KEX(g_ec, sk_s)
 	mask_s = HKDF(ss_akem_s, HASH(g_ec, spub, cli_nonce), dom_uid)
@@ -61,7 +85,7 @@ principal ExitServer[
 	akem_key_s = HKDF(sec_a, HASH(ss_akem_s, ss_es_s, dec_uid, cli_nonce), dom_akem)
 	_ = ASSERT(akem_tag, MAC(akem_key_s, HASH(masked_uid, cli_pub_x, ek_pq, policy_hdr_s, HASH(g_ec, spub, cli_nonce))))?
 
-	generates srv_x, r_pq, srv_nonce, stork_nonce, manifest_body
+	generates srv_x, r_pq, srv_nonce, stork_nonce
 	srv_pub_x = PUBKEY[weak from phase 1](srv_x)
 	ss_ee_s = DH_KEX(cli_pub_x, srv_x)
 	ss_pq_s, ct_pq = KEM_ENCAP(ek_pq, r_pq)
@@ -73,9 +97,8 @@ principal ExitServer[
 	k_s2c_s = HKDF(master_s, HASH(policy_hdr_s, th_s), dom_s2c)
 	srv_confirm = MAC(master_s, HASH(dom_cmt, policy_hdr_s, k_c2s_s, k_s2c_s, th_s))
 
-	// ePrint 2026/2924: Signed Server Statement delivered inside E2E HLX9 (Conflux CmdManifest 0x0E)
-	manifest_sig = SIGN(sk_manifest, HASH(spub, manifest_body))
-	enc_manifest = AEAD_ENC(k_s2c_s, srv_nonce, CONCAT(manifest_body, manifest_sig), HASH(th_s, srv_confirm))
+	// R5: Deliver hash-chained + witness co-signed Server Statement inside E2E HLX9 (Conflux CmdManifest 0x0E)
+	enc_manifest = AEAD_ENC(k_s2c_s, srv_nonce, CONCAT(manifest_body, manifest_sig, witness_sig), HASH(th_s, srv_confirm))
 
 	// arXiv:2610.06179: Stork Direct-UDP Migration Key & Encrypted Offer (Conflux CmdUDPMigrate 0x0F)
 	k_udp_s = HKDF(master_s, HASH(th_s, srv_confirm), dom_mig)
@@ -84,8 +107,8 @@ principal ExitServer[
 
 ExitServer -> Alice: srv_pub_x, ct_pq, srv_nonce, srv_confirm, enc_manifest, enc_offer
 
-// Flight 3: Alice verifies Transcript-Bound confirm, decrypts & verifies Ed25519 Signed Manifest,
-// and executes Stork 1-RTT direct UDP challenge!
+// Flight 3: Alice verifies Transcript-Bound confirm, decrypts & verifies Hash-Chained + Witness
+// Co-Signed Manifest, and executes Stork 1-RTT direct UDP challenge!
 principal Alice[
 	ss_ee_c = DH_KEX(srv_pub_x, cli_x)
 	ss_pq_c = KEM_DECAP(dk_pq, ct_pq)
@@ -95,10 +118,12 @@ principal Alice[
 	k_s2c_c = HKDF(master_c, HASH(policy_hdr_c, th_c), dom_s2c)
 	_ = ASSERT(srv_confirm, MAC(master_c, HASH(dom_cmt, policy_hdr_c, k_c2s_c, k_s2c_c, th_c)))?
 
-	// Decrypt E2E CmdManifest and verify Ed25519 Signed Server Statement!
+	// Decrypt E2E CmdManifest and verify BOTH ExitServer Ed25519 signature (chained to h_ep1)
+	// AND independent Witness transparency co-signature (R5)!
 	dec_manifest_blob = AEAD_DEC(k_s2c_c, srv_nonce, enc_manifest, HASH(th_c, srv_confirm))?
-	dec_mbody, dec_msig = SPLIT(dec_manifest_blob)
-	_ = SIGNVERIF(mpub, HASH(spub, dec_mbody), dec_msig)?
+	dec_mbody, dec_msig, dec_wsig = SPLIT(dec_manifest_blob)
+	_ = SIGNVERIF(mpub, HASH(h_ep1, spub, dec_mbody), dec_msig)?
+	_ = SIGNVERIF(wpub, HASH(mpub, HASH(h_ep1, dec_mbody)), dec_wsig)?
 
 	// Decrypt Stork migration nonce and authenticate direct UDP path!
 	dec_stork_nonce = AEAD_DEC(k_s2c_c, cli_nonce, enc_offer, HASH(th_c, srv_confirm))?

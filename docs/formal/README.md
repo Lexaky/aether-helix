@@ -14,7 +14,7 @@ This directory contains symbolic Dolev-Yao security models for core cryptographi
 | [helix_v76_spqr.vp](helix_v76_spqr.vp) | **Verifpal 1.6.9** | `SPQR v2` Post-Compromise Security & chained `epochMAC` after epoch-0 key compromise (`6` queries) |
 | [helix_v80_multiuser.vp](helix_v80_multiuser.vp) | **Verifpal 1.6.9** | Per-user O(1) masked-UserID cross-user isolation (User B compromised in Phase 0) + E2E `HLX9` over ZTB/CDN under phase[1] CRQC (`5` queries) |
 | [helix_v81_akem_privacy.vp](helix_v81_akem_privacy.vp) | **Verifpal 1.6.9** | R4 PQ Forward-Secret sender-anonymity of `uid_a` (epoch-rotated `ML-KEM-768` `ek_anon` + `X25519` hybrid PQLint combiner) and injective auth under active attacker + Phase-0 User B compromise + **Phase-1 CRQC (`PUBKEY[weak from phase 1]`) & `leaks sk_s`** (`3` queries; idealized `AEAD_ENC` abstraction of Go's XOR+EtM mask) |
-| [helix_v81_akem_manifest.vp](helix_v81_akem_manifest.vp) | **Verifpal 1.6.9** | Transcript-bound combiner + E2E Ed25519 Signed Manifest + Stork UDP migration nonce/key binding under Phase 1 CRQC + `leaks sk_s, sec_a` (`6` queries) |
+| [helix_v81_akem_manifest.vp](helix_v81_akem_manifest.vp) | **Verifpal 1.6.9** | Transcript-bound combiner + R5 E2E Hash-Chained (`h_ep1 -> manifest_ep2`) & independent `Witness` Ed25519 co-signed Manifest + Stork UDP migration nonce/key binding under Phase 1 CRQC + `leaks sk_s, sec_a` (`6` queries) |
 | [helix_v76.pv](helix_v76.pv) | **ProVerif** | Unbounded-session applied pi-calculus model of canonical `HLX9`/`HLC9`, PQ gating, injective agreement, Forward Secrecy, KCI resistance, and Reality `AuthedCert` |
 
 ## Additional Reference Model (Not Yet Automated in CI)

@@ -250,7 +250,11 @@ Plaintext (plainLen = 3 + len(payload) + padLen):
   attachTag = BLAKE3-LP(sessionMaster, "helix-conflux-attach-v75", sessionID, attachNonce, cb)
   ```
 - **Session Expiry Signal (`opAttachExpired = 0xA5`):** Returned by server when a client attempts to re-attach to an evicted session ID, forcing an immediate clean client session reset.
-- **Signed Server Statement (`CmdManifest = 0x0E`):** Ed25519-signed JSON manifest (`Epoch` monotonic anti-rollback, alternate SNI pool, fallback endpoints, optional R4 `(anon_pq_epoch, anon_pq_ek)` epoch-rotated ML-KEM-768 anonymity key) verified against server's deterministic manifest public key derived from `ServerStaticSeed`.
+- **Signed Server Statement (`CmdManifest = 0x0E`, R5 Hash-Chain + Witness Transparency):**
+  - Ed25519-signed JSON manifest (`Epoch` monotonic anti-rollback, alternate SNI pool, fallback endpoints, optional R4 `(anon_pq_epoch, anon_pq_ek)` epoch-rotated ML-KEM-768 anonymity key, and R5 `prev_hash` 32B BLAKE3 commitment to Epoch `N-1`'s canonical payload).
+  - Payload hash: `ManifestPayloadHash(pay) = BLAKE3_256("helix-manifest-chain-v82:" || pay)`.
+  - Optional independent witness co-signatures (`witnesses`, capped at `<= 16`, deduplicated by 32B `WitnessPub`): Ed25519 signature over `"helix-manifest-witness-v82:" || SignerPub(32B) || Payload`.
+  - Same-epoch conflicting payload triggers `ErrManifestEquivocation`; broken `prev_hash` triggers `ErrManifestChainBroken`; golden vector: `signed_manifest_chain` in `docs/spec/test_vectors.json`; fuzzed by `FuzzUnmarshalSignedStatement`.
 - **Stork Direct-UDP Migration (`CmdUDPMigrate = 0x0F`):** Delivers encrypted one-time migration nonce bound to `sessionMaster` for 1-RTT direct UDP path promotion.
 - **Stateless Packet AEAD (`SealStatelessPacket` / `OpenStatelessPacket`):**
   ```text

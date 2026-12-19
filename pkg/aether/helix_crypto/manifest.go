@@ -26,7 +26,21 @@ const (
 	ManifestVersion       uint8 = 1
 	manifestSignDomain          = "helix-signed-statement-v81:"
 	manifestKeySeedDomain       = "helix-manifest-ed25519-v81:"
+	manifestChainDomain         = "helix-manifest-chain-v82:"
+	manifestWitnessDomain       = "helix-manifest-witness-v82:"
 	maxManifestWireBytes        = 12 * 1024
+	maxManifestWitnesses        = 16
+)
+
+var (
+	// ErrManifestEquivocation is returned when a server signs two DIFFERENT payloads for the same epoch (split-view attack).
+	ErrManifestEquivocation = errors.New("helix_crypto: manifest equivocation detected (conflicting payload for same epoch)")
+	// ErrManifestRollback is returned when a manifest epoch is older than or duplicates the highest accepted epoch.
+	ErrManifestRollback = errors.New("helix_crypto: manifest rollback rejected")
+	// ErrManifestChainBroken is returned when Epoch N+1 fails to commit to the exact BLAKE3 hash of Epoch N's payload.
+	ErrManifestChainBroken = errors.New("helix_crypto: manifest hash-chain continuity broken")
+	// ErrManifestWitnessQuorum is returned when fewer than MinWitnessQuorum distinct trusted witnesses co-signed the manifest.
+	ErrManifestWitnessQuorum = errors.New("helix_crypto: manifest witness quorum not met")
 )
 
 // ManifestEndpoint describes a signed backup/CDN/bridge upstream advertised by Exit-VPS.
@@ -56,16 +70,60 @@ type ServerManifest struct {
 	DirectUDPHost   string             `json:"udp_host,omitempty"`
 	DirectUDPPort   uint16             `json:"udp_port,omitempty"`
 	XHTTPPath       string             `json:"xhttp_path,omitempty"`
-	Capabilities    []string           `json:"caps,omitempty"`
-	AnonPQEpoch     uint64             `json:"anon_pq_epoch,omitempty"` // R4: active epoch ID for PQ masked-UserID key
-	AnonPQEK        []byte             `json:"anon_pq_ek,omitempty"`    // R4: 1184B ML-KEM-768 encapsulation key (ephemeral, rotated)
+	Capabilities     []string           `json:"caps,omitempty"`
+	AnonPQEpoch      uint64             `json:"anon_pq_epoch,omitempty"` // R4: active epoch ID for PQ masked-UserID key
+	AnonPQEK         []byte             `json:"anon_pq_ek,omitempty"`    // R4: 1184B ML-KEM-768 encapsulation key (ephemeral, rotated)
+	PrevManifestHash []byte             `json:"prev_hash,omitempty"`     // R5 (Swell ePrint 2026/2924): 32B BLAKE3 hash of previous epoch payload
+}
+
+// WitnessSignature is an independent Ed25519 transparency co-signature over (SignerPub || Payload) (R5).
+type WitnessSignature struct {
+	WitnessPub []byte `json:"wpk"` // 32B Ed25519 witness public key
+	Signature  []byte `json:"sig"` // 64B Ed25519 signature over manifestWitnessDomain || SignerPub || Payload
 }
 
 // SignedServerStatement is the wire container carried inside Conflux CmdManifest (0x0E).
 type SignedServerStatement struct {
-	SignerPub []byte `json:"pk"`  // 32B Ed25519 public key
-	Payload   []byte `json:"pay"` // Canonical JSON bytes of ServerManifest
-	Signature []byte `json:"sig"` // 64B Ed25519 signature over manifestSignDomain || Payload
+	SignerPub   []byte             `json:"pk"`                  // 32B Ed25519 public key
+	Payload     []byte             `json:"pay"`                 // Canonical JSON bytes of ServerManifest
+	Signature   []byte             `json:"sig"`                 // 64B Ed25519 signature over manifestSignDomain || Payload
+	WitnessSigs []WitnessSignature `json:"witnesses,omitempty"` // R5: optional independent witness co-signatures
+}
+
+// ManifestPayloadHash computes the canonical 32-byte BLAKE3 commitment to a signed manifest payload
+// used as PrevManifestHash for Epoch+1 and for same-epoch equivocation detection (R5).
+func ManifestPayloadHash(payload []byte) [32]byte {
+	h := blake3.New(32, nil)
+	_, _ = h.Write([]byte(manifestChainDomain))
+	_, _ = h.Write(payload)
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+func manifestWitnessMessage(signerPub, payload []byte) []byte {
+	msg := make([]byte, len(manifestWitnessDomain)+len(signerPub)+len(payload))
+	off := copy(msg, manifestWitnessDomain)
+	off += copy(msg[off:], signerPub)
+	copy(msg[off:], payload)
+	return msg
+}
+
+// CoSignManifestWitness creates an independent Ed25519 witness co-signature over a SignedServerStatement (R5).
+func CoSignManifestWitness(witnessPriv ed25519.PrivateKey, stmt *SignedServerStatement) (WitnessSignature, error) {
+	if len(witnessPriv) != ed25519.PrivateKeySize {
+		return WitnessSignature{}, errors.New("helix_crypto: invalid ed25519 witness signing key")
+	}
+	if stmt == nil || len(stmt.SignerPub) != ed25519.PublicKeySize || len(stmt.Payload) == 0 {
+		return WitnessSignature{}, errors.New("helix_crypto: malformed statement for witness co-signing")
+	}
+	msg := manifestWitnessMessage(stmt.SignerPub, stmt.Payload)
+	sig := ed25519.Sign(witnessPriv, msg)
+	pub := witnessPriv.Public().(ed25519.PublicKey)
+	return WitnessSignature{
+		WitnessPub: append([]byte(nil), pub...),
+		Signature:  sig,
+	}, nil
 }
 
 // DeriveManifestSigningKey deterministically derives the Exit-VPS's Ed25519 manifest
@@ -97,6 +155,9 @@ func SignServerManifest(priv ed25519.PrivateKey, m ServerManifest) (*SignedServe
 	}
 	if len(m.ServerStaticPub) != 32 {
 		return nil, errors.New("helix_crypto: manifest must bind 32B ServerStaticPub")
+	}
+	if len(m.PrevManifestHash) != 0 && len(m.PrevManifestHash) != 32 {
+		return nil, ErrManifestChainBroken
 	}
 	if m.AnonPQEpoch != 0 || len(m.AnonPQEK) != 0 {
 		if m.AnonPQEpoch == 0 || len(m.AnonPQEK) != mlkem.EncapsulationKeySize768 {
@@ -141,7 +202,7 @@ func (s *SignedServerStatement) Marshal() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(raw) > maxManifestWireBytes+512 {
+	if len(raw) > maxManifestWireBytes+2560 {
 		return nil, errors.New("helix_crypto: signed statement too large")
 	}
 	return raw, nil
@@ -149,7 +210,7 @@ func (s *SignedServerStatement) Marshal() ([]byte, error) {
 
 // UnmarshalSignedStatement parses a wire-encoded SignedServerStatement.
 func UnmarshalSignedStatement(raw []byte) (*SignedServerStatement, error) {
-	if len(raw) == 0 || len(raw) > maxManifestWireBytes+512 {
+	if len(raw) == 0 || len(raw) > maxManifestWireBytes+2560 {
 		return nil, errors.New("helix_crypto: invalid signed statement length")
 	}
 	var st SignedServerStatement
@@ -159,14 +220,158 @@ func UnmarshalSignedStatement(raw []byte) (*SignedServerStatement, error) {
 	if len(st.SignerPub) != ed25519.PublicKeySize || len(st.Signature) != ed25519.SignatureSize || len(st.Payload) == 0 {
 		return nil, errors.New("helix_crypto: malformed signed statement fields")
 	}
+	if len(st.WitnessSigs) > maxManifestWitnesses {
+		return nil, errors.New("helix_crypto: too many manifest witness signatures")
+	}
+	for _, ws := range st.WitnessSigs {
+		if len(ws.WitnessPub) != ed25519.PublicKeySize || len(ws.Signature) != ed25519.SignatureSize {
+			return nil, errors.New("helix_crypto: malformed manifest witness signature")
+		}
+	}
 	return &st, nil
 }
 
-// VerifySignedManifest verifies:
-//  1. Ed25519 signature validity under `expectedSignerPub` (or stmt.SignerPub if pinned TOFU after E2E HLX9).
-//  2. Exact 32-byte binding to `expectedServerStaticPub` (if provided).
-//  3. Strict monotonic anti-rollback: `manifest.Epoch > minEpoch`.
-//  4. Freshness: `now <= manifest.ExpiresAt` (with small 60s skew guard on IssuedAt).
+// ManifestVerifyOptions configures R5 hash-chain continuity, anti-equivocation, and witness quorum checks.
+type ManifestVerifyOptions struct {
+	ExpectedSignerPub       ed25519.PublicKey   // Pinned Ed25519 manifest signer pubkey (nil allows TOFU on first E2E session)
+	ExpectedServerStaticPub []byte              // Optional 32B X25519 ServerStaticPub binding
+	LastEpoch               uint64              // Highest previously accepted manifest epoch (0 on cold start)
+	LastPayloadHash         [32]byte            // ManifestPayloadHash of LastEpoch's canonical Payload
+	HasLastHash             bool                // True once LastPayloadHash is populated
+	RequireHashChain        bool                // Reject unchained Epoch+1 updates once chain mode is active
+	WitnessPubs             []ed25519.PublicKey // Optional trusted witness Ed25519 public keys
+	MinWitnessQuorum        int                 // Minimum distinct trusted witness co-signatures required (0 disables)
+	NowUnix                 int64               // Current Unix timestamp (0 uses time.Now().Unix())
+}
+
+// VerifySignedManifestChain verifies Ed25519 signature, ServerStaticPub binding, TTL freshness,
+// R4 AnonPQEK validity, R5 same-epoch anti-equivocation, R5 PrevManifestHash chain continuity,
+// and optional R5 independent witness quorum (Swell, IACR ePrint 2026/2924).
+func VerifySignedManifestChain(
+	stmt *SignedServerStatement,
+	opts ManifestVerifyOptions,
+) (ServerManifest, [32]byte, error) {
+	var zeroHash [32]byte
+	if stmt == nil || len(stmt.SignerPub) != ed25519.PublicKeySize || len(stmt.Signature) != ed25519.SignatureSize || len(stmt.Payload) == 0 {
+		return ServerManifest{}, zeroHash, errors.New("helix_crypto: malformed signed server statement")
+	}
+	if len(stmt.WitnessSigs) > maxManifestWitnesses {
+		return ServerManifest{}, zeroHash, errors.New("helix_crypto: too many manifest witness signatures")
+	}
+	if len(opts.ExpectedSignerPub) == ed25519.PublicKeySize {
+		if subtle.ConstantTimeCompare(stmt.SignerPub, opts.ExpectedSignerPub) != 1 {
+			return ServerManifest{}, zeroHash, errors.New("helix_crypto: manifest signer pubkey mismatch (possible MITM)")
+		}
+	}
+	msg := make([]byte, len(manifestSignDomain)+len(stmt.Payload))
+	copy(msg, manifestSignDomain)
+	copy(msg[len(manifestSignDomain):], stmt.Payload)
+	if !ed25519.Verify(ed25519.PublicKey(stmt.SignerPub), msg, stmt.Signature) {
+		return ServerManifest{}, zeroHash, errors.New("helix_crypto: invalid Ed25519 manifest signature")
+	}
+
+	var m ServerManifest
+	if err := json.Unmarshal(stmt.Payload, &m); err != nil {
+		return ServerManifest{}, zeroHash, fmt.Errorf("helix_crypto: decode manifest payload: %w", err)
+	}
+	if m.Version != ManifestVersion {
+		return ServerManifest{}, zeroHash, fmt.Errorf("helix_crypto: unsupported manifest version %d", m.Version)
+	}
+	if m.Epoch == 0 {
+		return ServerManifest{}, zeroHash, fmt.Errorf("%w: epoch 0 invalid", ErrManifestRollback)
+	}
+	if len(opts.ExpectedServerStaticPub) == 32 && !bytes.Equal(m.ServerStaticPub, opts.ExpectedServerStaticPub) {
+		return ServerManifest{}, zeroHash, errors.New("helix_crypto: manifest ServerStaticPub mismatch")
+	}
+	if len(m.PrevManifestHash) != 0 && len(m.PrevManifestHash) != 32 {
+		return ServerManifest{}, zeroHash, ErrManifestChainBroken
+	}
+
+	nowUnix := opts.NowUnix
+	if nowUnix == 0 {
+		nowUnix = time.Now().Unix()
+	}
+	if nowUnix > m.ExpiresAt {
+		return ServerManifest{}, zeroHash, errors.New("helix_crypto: signed server manifest expired")
+	}
+	if m.IssuedAt > nowUnix+300 {
+		return ServerManifest{}, zeroHash, errors.New("helix_crypto: manifest IssuedAt too far in future")
+	}
+	if m.AnonPQEpoch != 0 || len(m.AnonPQEK) != 0 {
+		if m.AnonPQEpoch == 0 || len(m.AnonPQEK) != mlkem.EncapsulationKeySize768 {
+			return ServerManifest{}, zeroHash, ErrAnonPQInvalidEK
+		}
+		if _, err := mlkem.NewEncapsulationKey768(m.AnonPQEK); err != nil {
+			return ServerManifest{}, zeroHash, ErrAnonPQInvalidEK
+		}
+	}
+
+	payHash := ManifestPayloadHash(stmt.Payload)
+
+	// R5 Anti-Equivocation & Anti-Rollback:
+	if opts.LastEpoch > 0 {
+		if m.Epoch == opts.LastEpoch {
+			if opts.HasLastHash && subtle.ConstantTimeCompare(payHash[:], opts.LastPayloadHash[:]) != 1 {
+				return ServerManifest{}, payHash, fmt.Errorf("%w (epoch %d)", ErrManifestEquivocation, m.Epoch)
+			}
+			return m, payHash, fmt.Errorf("%w (duplicate epoch %d)", ErrManifestRollback, m.Epoch)
+		}
+		if m.Epoch < opts.LastEpoch {
+			return ServerManifest{}, payHash, fmt.Errorf("%w (epoch %d < %d)", ErrManifestRollback, m.Epoch, opts.LastEpoch)
+		}
+		// R5 Hash-Chain Continuity:
+		if opts.HasLastHash {
+			if m.Epoch == opts.LastEpoch+1 {
+				if opts.RequireHashChain || len(m.PrevManifestHash) > 0 {
+					if len(m.PrevManifestHash) != 32 || subtle.ConstantTimeCompare(m.PrevManifestHash, opts.LastPayloadHash[:]) != 1 {
+						return ServerManifest{}, payHash, fmt.Errorf("%w (epoch %d prev_hash mismatch)", ErrManifestChainBroken, m.Epoch)
+					}
+				}
+			} else if opts.RequireHashChain && len(m.PrevManifestHash) != 32 {
+				return ServerManifest{}, payHash, fmt.Errorf("%w (epoch %d missing prev_hash under strict chain mode)", ErrManifestChainBroken, m.Epoch)
+			}
+		}
+	}
+
+	// R5 Optional Witness Quorum Verification (deduplicated by witness pubkey):
+	if opts.MinWitnessQuorum > 0 {
+		allowed := make(map[[32]byte]struct{}, len(opts.WitnessPubs))
+		for _, wp := range opts.WitnessPubs {
+			if len(wp) == ed25519.PublicKeySize {
+				var k [32]byte
+				copy(k[:], wp)
+				allowed[k] = struct{}{}
+			}
+		}
+		seen := make(map[[32]byte]struct{}, len(stmt.WitnessSigs))
+		wMsg := manifestWitnessMessage(stmt.SignerPub, stmt.Payload)
+		validCount := 0
+		for _, ws := range stmt.WitnessSigs {
+			if len(ws.WitnessPub) != ed25519.PublicKeySize || len(ws.Signature) != ed25519.SignatureSize {
+				continue
+			}
+			var wk [32]byte
+			copy(wk[:], ws.WitnessPub)
+			if _, trusted := allowed[wk]; !trusted {
+				continue
+			}
+			if _, dup := seen[wk]; dup {
+				continue
+			}
+			if ed25519.Verify(ed25519.PublicKey(ws.WitnessPub), wMsg, ws.Signature) {
+				seen[wk] = struct{}{}
+				validCount++
+			}
+		}
+		if validCount < opts.MinWitnessQuorum {
+			return ServerManifest{}, payHash, fmt.Errorf("%w (got %d, need %d)", ErrManifestWitnessQuorum, validCount, opts.MinWitnessQuorum)
+		}
+	}
+
+	return m, payHash, nil
+}
+
+// VerifySignedManifest verifies a SignedServerStatement (backward-compatible wrapper around VerifySignedManifestChain).
 func VerifySignedManifest(
 	stmt *SignedServerStatement,
 	expectedSignerPub ed25519.PublicKey,
@@ -174,50 +379,11 @@ func VerifySignedManifest(
 	minEpoch uint64,
 	nowUnix int64,
 ) (ServerManifest, error) {
-	if stmt == nil || len(stmt.SignerPub) != ed25519.PublicKeySize || len(stmt.Signature) != ed25519.SignatureSize {
-		return ServerManifest{}, errors.New("helix_crypto: malformed signed server statement")
-	}
-	if len(expectedSignerPub) == ed25519.PublicKeySize {
-		if subtle.ConstantTimeCompare(stmt.SignerPub, expectedSignerPub) != 1 {
-			return ServerManifest{}, errors.New("helix_crypto: manifest signer pubkey mismatch (possible MITM)")
-		}
-	}
-	msg := make([]byte, len(manifestSignDomain)+len(stmt.Payload))
-	copy(msg, manifestSignDomain)
-	copy(msg[len(manifestSignDomain):], stmt.Payload)
-	if !ed25519.Verify(ed25519.PublicKey(stmt.SignerPub), msg, stmt.Signature) {
-		return ServerManifest{}, errors.New("helix_crypto: invalid Ed25519 manifest signature")
-	}
-
-	var m ServerManifest
-	if err := json.Unmarshal(stmt.Payload, &m); err != nil {
-		return ServerManifest{}, fmt.Errorf("helix_crypto: decode manifest payload: %w", err)
-	}
-	if m.Version != ManifestVersion {
-		return ServerManifest{}, fmt.Errorf("helix_crypto: unsupported manifest version %d", m.Version)
-	}
-	if m.Epoch <= minEpoch {
-		return ServerManifest{}, fmt.Errorf("helix_crypto: manifest rollback rejected (epoch %d <= %d)", m.Epoch, minEpoch)
-	}
-	if len(expectedServerStaticPub) == 32 && !bytes.Equal(m.ServerStaticPub, expectedServerStaticPub) {
-		return ServerManifest{}, errors.New("helix_crypto: manifest ServerStaticPub mismatch")
-	}
-	if nowUnix == 0 {
-		nowUnix = time.Now().Unix()
-	}
-	if nowUnix > m.ExpiresAt {
-		return ServerManifest{}, errors.New("helix_crypto: signed server manifest expired")
-	}
-	if m.IssuedAt > nowUnix+300 {
-		return ServerManifest{}, errors.New("helix_crypto: manifest IssuedAt too far in future")
-	}
-	if m.AnonPQEpoch != 0 || len(m.AnonPQEK) != 0 {
-		if m.AnonPQEpoch == 0 || len(m.AnonPQEK) != mlkem.EncapsulationKeySize768 {
-			return ServerManifest{}, ErrAnonPQInvalidEK
-		}
-		if _, err := mlkem.NewEncapsulationKey768(m.AnonPQEK); err != nil {
-			return ServerManifest{}, ErrAnonPQInvalidEK
-		}
-	}
-	return m, nil
+	m, _, err := VerifySignedManifestChain(stmt, ManifestVerifyOptions{
+		ExpectedSignerPub:       expectedSignerPub,
+		ExpectedServerStaticPub: expectedServerStaticPub,
+		LastEpoch:               minEpoch,
+		NowUnix:                 nowUnix,
+	})
+	return m, err
 }
