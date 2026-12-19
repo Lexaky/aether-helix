@@ -123,17 +123,20 @@ type ClientEngine struct {
 	udpSidecar  *udpsidecar.Client
 	anytlsPool  *anytls_tcp.ClientPool
 	opt         optClientCarriers
-	failoverMgr *FailoverManager
+	failoverMgr atomic.Pointer[FailoverManager]
 	stopGen     atomic.Uint64
 
 	// Stage 1 StallBreaker + fast torst ClientHello-RST escalation state
 	// (level 0=none, 1=tlsrec_soft, 2=tlsrec, 3+=tlsrec + AltSNIs rotation)
-	desyncMu            sync.Mutex
-	desyncLevel         atomic.Int32
-	activeSNIIdx        atomic.Int32
-	stallEscalations    atomic.Int64
-	forceClassicOuterPQ atomic.Bool
-	lastConnectErr      string
+	desyncMu               sync.Mutex
+	desyncLevel            atomic.Int32
+	activeSNIIdx           atomic.Int32
+	stallEscalations       atomic.Int64
+	lastDesyncEscalateUnix atomic.Int64
+	sniCooldown            map[string]time.Time
+	udpAttachActive        atomic.Bool
+	forceClassicOuterPQ    atomic.Bool
+	lastConnectErr         string
 
 	// Telemetry
 	txBytes           atomic.Int64
@@ -289,12 +292,17 @@ func (e *ClientEngine) buildRealityDialOptions(cfg Config) (reality.DialOptions,
 }
 
 // dialSNICandidates returns the ordered SNI list for Reality outer dials.
+// Merges cfg.SNI, cfg.AltSNIs, and any live Signed Server Statement AltSNIs (fm.ManifestAltSNIs()).
 // When cfg.AltSNIs is empty and cfg.SNI is part of reality.DefaultDonors (e.g. a saved legacy
 // URI with en.wikipedia.org), the other DefaultDonors SNIs are automatically appended so a
 // silent ISP SNI blackhole recovers cleanly without manual URI edits.
 func (e *ClientEngine) dialSNICandidates(cfg Config) []string {
-	candidates := make([]string, 0, 1+len(cfg.AltSNIs)+len(reality.DefaultDonors))
-	seen := make(map[string]struct{}, 8)
+	var manifestSNIs []string
+	if fm := e.getFailoverManager(); fm != nil {
+		manifestSNIs = fm.ManifestAltSNIs()
+	}
+	candidates := make([]string, 0, 1+len(cfg.AltSNIs)+len(manifestSNIs)+len(reality.DefaultDonors))
+	seen := make(map[string]struct{}, 16)
 	addSNI := func(raw string) {
 		s := strings.TrimSpace(raw)
 		if s == "" {
@@ -311,7 +319,10 @@ func (e *ClientEngine) dialSNICandidates(cfg Config) []string {
 	for _, alt := range cfg.AltSNIs {
 		addSNI(alt)
 	}
-	if len(cfg.AltSNIs) == 0 && cfg.SNI != "" {
+	for _, malt := range manifestSNIs {
+		addSNI(malt)
+	}
+	if len(cfg.AltSNIs) == 0 && len(manifestSNIs) == 0 && cfg.SNI != "" {
 		primaryLow := strings.ToLower(strings.TrimSpace(cfg.SNI))
 		inDefaultPool := false
 		defaultHosts := make([]string, 0, len(reality.DefaultDonors))
@@ -335,20 +346,69 @@ func (e *ClientEngine) dialSNICandidates(cfg Config) []string {
 }
 
 // currentDialSNI returns the active SNI, rotating through dialSNICandidates when
-// StallBreaker/torst escalation or silent SNI-blackhole timeout advances activeSNIIdx.
+// StallBreaker/torst escalation or silent SNI-blackhole timeout advances activeSNIIdx,
+// while skipping any SNIs currently in failure cooldown (unless all are cooled).
 func (e *ClientEngine) currentDialSNI(cfg Config) string {
-	if e.desyncLevel.Load() < 3 && e.activeSNIIdx.Load() == 0 {
-		return cfg.SNI
-	}
 	candidates := e.dialSNICandidates(cfg)
 	if len(candidates) <= 1 {
 		return cfg.SNI
 	}
-	idx := int(e.activeSNIIdx.Load()) % len(candidates)
-	if idx < 0 {
-		idx = -idx
+	if e.desyncLevel.Load() < 3 && e.activeSNIIdx.Load() == 0 {
+		// Still respect cooldown on primary SNI if it recently timed out / blackholed.
+		e.desyncMu.Lock()
+		primaryCooled := len(e.sniCooldown) > 0 && time.Now().Before(e.sniCooldown[strings.ToLower(candidates[0])])
+		e.desyncMu.Unlock()
+		if !primaryCooled {
+			return cfg.SNI
+		}
 	}
-	return candidates[idx]
+	rawIdx := int(e.activeSNIIdx.Load())
+	if rawIdx < 0 {
+		rawIdx = -rawIdx
+	}
+	start := rawIdx % len(candidates)
+	now := time.Now()
+	e.desyncMu.Lock()
+	if len(e.sniCooldown) > 0 {
+		for off := 0; off < len(candidates); off++ {
+			cand := candidates[(start+off)%len(candidates)]
+			if !now.Before(e.sniCooldown[strings.ToLower(cand)]) {
+				e.desyncMu.Unlock()
+				return cand
+			}
+		}
+	}
+	e.desyncMu.Unlock()
+	return candidates[start]
+}
+
+func (e *ClientEngine) markSNICooldownLocked(sni string, d time.Duration) {
+	key := strings.ToLower(strings.TrimSpace(sni))
+	if key == "" {
+		return
+	}
+	if e.sniCooldown == nil {
+		e.sniCooldown = make(map[string]time.Time, 8)
+	}
+	e.sniCooldown[key] = time.Now().Add(d)
+}
+
+func (e *ClientEngine) onHealthyRealityDial(cfg Config) {
+	base := initialDesyncLevel(cfg.DesyncMode)
+	cur := e.desyncLevel.Load()
+	if cur <= base {
+		return
+	}
+	lastEsc := e.lastDesyncEscalateUnix.Load()
+	now := time.Now().Unix()
+	if lastEsc > 0 && now-lastEsc >= 600 {
+		e.desyncMu.Lock()
+		if e.desyncLevel.Load() > base && time.Now().Unix()-e.lastDesyncEscalateUnix.Load() >= 600 {
+			e.desyncLevel.Add(-1)
+			e.lastDesyncEscalateUnix.Store(now)
+		}
+		e.desyncMu.Unlock()
+	}
 }
 
 func isDialTimeoutErr(err error) bool {
@@ -388,10 +448,23 @@ func (e *ClientEngine) handleSNITimeoutRotation(failedSNI string, dialErr error)
 		e.desyncMu.Unlock()
 		return
 	}
+	if failedSNI != "" {
+		e.markSNICooldownLocked(failedSNI, 5*time.Minute)
+	}
 	newRaw := e.activeSNIIdx.Add(1)
 	nextIdx := int(newRaw) % len(candidates)
 	if nextIdx < 0 {
 		nextIdx = -nextIdx
+	}
+	// Skip cooled candidates if another uncooled SNI is available.
+	now := time.Now()
+	for off := 0; off < len(candidates); off++ {
+		tryIdx := (nextIdx + off) % len(candidates)
+		if !now.Before(e.sniCooldown[strings.ToLower(candidates[tryIdx])]) {
+			nextIdx = tryIdx
+			e.activeSNIIdx.Store(int32(tryIdx))
+			break
+		}
 	}
 	nextSNI := candidates[nextIdx]
 	e.stallEscalations.Add(1)
@@ -420,8 +493,14 @@ func (e *ClientEngine) handleSNITimeoutRotation(failedSNI string, dialErr error)
 // handleFastTorstEscalation immediately escalates outer Reality desync on ClientHello TCP RST / abrupt EOF
 // (level 0 -> tlsrec_soft, level 1 -> tlsrec, level 2+ -> rotate AltSNIs) without waiting for StallBreaker.
 func (e *ClientEngine) handleFastTorstEscalation(dialErr error) {
+	e.mu.Lock()
+	cfg := e.cfg
+	e.mu.Unlock()
+	prevSNI := e.currentDialSNI(cfg)
+
 	e.desyncMu.Lock()
 	e.stallEscalations.Add(1)
+	e.lastDesyncEscalateUnix.Store(time.Now().Unix())
 	prev := e.desyncLevel.Load()
 	var next int32
 	switch {
@@ -434,14 +513,12 @@ func (e *ClientEngine) handleFastTorstEscalation(dialErr error) {
 	default:
 		next = 3
 		e.desyncLevel.Store(3)
+		e.markSNICooldownLocked(prevSNI, 2*time.Minute)
 		e.activeSNIIdx.Add(1)
 	}
 	mode := e.CurrentDesyncMode()
 	e.desyncMu.Unlock()
 
-	e.mu.Lock()
-	cfg := e.cfg
-	e.mu.Unlock()
 	nextSNI := e.currentDialSNI(cfg)
 	e.Logf("Fast torst: ClientHello RST/EOF -> escalating next dial to desync=%s (level=%d, sni=%s, err=%v)",
 		mode, next, nextSNI, dialErr)
@@ -466,8 +543,14 @@ func (e *ClientEngine) handleFastTorstEscalation(dialErr error) {
 
 // handleStallEscalation escalates next Reality dials on a 16 KB stall (Stage 1 Req #7: --auto=torst).
 func (e *ClientEngine) handleStallEscalation(legID uint64, carrier string, txBytes int64, curtain bool) {
+	e.mu.Lock()
+	cfg := e.cfg
+	e.mu.Unlock()
+	prevSNI := e.currentDialSNI(cfg)
+
 	e.desyncMu.Lock()
 	e.stallEscalations.Add(1)
+	e.lastDesyncEscalateUnix.Store(time.Now().Unix())
 	prev := e.desyncLevel.Load()
 	var next int32
 	if prev < 2 {
@@ -476,14 +559,12 @@ func (e *ClientEngine) handleStallEscalation(legID uint64, carrier string, txByt
 	} else {
 		next = 3
 		e.desyncLevel.Store(3)
+		e.markSNICooldownLocked(prevSNI, 2*time.Minute)
 		e.activeSNIIdx.Add(1)
 	}
 	mode := e.CurrentDesyncMode()
 	e.desyncMu.Unlock()
 
-	e.mu.Lock()
-	cfg := e.cfg
-	e.mu.Unlock()
 	nextSNI := e.currentDialSNI(cfg)
 	e.Logf("StallBreaker triggered (leg=%d carrier=%s tx=%dB curtain=%v) -> escalating next dial to desync=%s (level=%d, sni=%s)",
 		legID, carrier, txBytes, curtain, mode, next, nextSNI)
@@ -757,7 +838,7 @@ func (e *ClientEngine) Start(cfg Config) error {
 	e.lastConnectErr = ""
 	e.mu.Unlock()
 	e.sessMu.Lock()
-	e.failoverMgr = NewFailoverManager(cfg)
+	e.failoverMgr.Store(NewFailoverManager(cfg))
 	e.sessMu.Unlock()
 	e.splitRouter.Store(NewSplitRouter(cfg))
 
@@ -929,7 +1010,9 @@ func (e *ClientEngine) dialRealityConn(ctx context.Context, cfg Config, addr, sn
 		return nil, err
 	}
 	conn, err := reality.DialRealityWithOptions(ctx, addr, sni, cfg.PSK, direct, rOpts)
-	if err != nil {
+	if err == nil {
+		e.onHealthyRealityDial(cfg)
+	} else {
 		if ctx.Err() == nil && reality.IsClientHelloRSTOrEOF(err) {
 			e.handleFastTorstEscalation(err)
 		} else if isDialTimeoutErr(err) {
@@ -1215,16 +1298,44 @@ func (a *anytlsOwnedStream) Close() error {
 }
 
 func (e *ClientEngine) getFailoverManager() *FailoverManager {
-	e.sessMu.Lock()
-	fm := e.failoverMgr
-	e.sessMu.Unlock()
-	return fm
+	return e.failoverMgr.Load()
 }
 
-// NotifyNetworkChange clears failover cooldowns and triggers lazy recovery check after Wi-Fi <-> LTE transitions.
+// NotifyNetworkChange clears failover/SNI cooldowns, resets desync escalation for the new network,
+// and triggers lazy recovery check after Wi-Fi <-> LTE transitions.
 func (e *ClientEngine) NotifyNetworkChange() {
 	if fm := e.getFailoverManager(); fm != nil {
 		fm.ResetCooldowns()
+	}
+	e.mu.Lock()
+	cfg := e.cfg
+	e.mu.Unlock()
+	e.desyncMu.Lock()
+	e.desyncLevel.Store(initialDesyncLevel(cfg.DesyncMode))
+	e.activeSNIIdx.Store(0)
+	e.sniCooldown = nil
+	e.desyncMu.Unlock()
+}
+
+func (e *ClientEngine) makeOuterUDPDialer() func(ctx context.Context, addr string) (*net.UDPConn, error) {
+	outer := e.getOuterDialer()
+	if outer == nil {
+		return nil
+	}
+	return func(ctx context.Context, addr string) (*net.UDPConn, error) {
+		c, err := outer(ctx, "udp", addr)
+		if err != nil {
+			return nil, err
+		}
+		if uc, ok := c.(*net.UDPConn); ok {
+			return uc, nil
+		}
+		_ = c.Close()
+		raddr, rerr := net.ResolveUDPAddr("udp", addr)
+		if rerr != nil {
+			return nil, rerr
+		}
+		return net.DialUDP("udp", nil, raddr)
 	}
 }
 
@@ -1362,7 +1473,7 @@ func (e *ClientEngine) ensureHelixContext(ctx context.Context) (*conflux.Session
 	fl := &helixDialFlight{done: make(chan struct{})}
 	e.helixFlight = fl
 	gen := e.stopGen.Load()
-	fm := e.failoverMgr
+	fm := e.failoverMgr.Load()
 	e.sessMu.Unlock()
 
 	e.mu.Lock()
@@ -1471,6 +1582,11 @@ func (e *ClientEngine) ensureHelixContext(ctx context.Context) (*conflux.Session
 					if (!cfg.UDPFastPath && cfg.UDPBulkPacingMbps <= 0) || NormalizeStealthProfile(cfg.StealthProfile) == StealthDAITAMax {
 						return
 					}
+					// Direct tier already attaches UDP-Sidecar directly via wantUDP; skip redundant
+					// Stork migration race on Direct unless no direct attach is active and UDP is down!
+					if NormalizeTier(usedEp.Tier) == TierDirect && e.udpAttachActive.Load() {
+						return
+					}
 					offer, oerr := udpsidecar.UnmarshalMigrationOffer(payload)
 					if oerr != nil {
 						return
@@ -1482,6 +1598,10 @@ func (e *ClientEngine) ensureHelixContext(ctx context.Context) (*conflux.Session
 					if !stillCurrent || alreadyHealthy {
 						return
 					}
+					if !e.udpAttachActive.CompareAndSwap(false, true) {
+						return
+					}
+					defer e.udpAttachActive.Store(false)
 					mCtx, mCancel := context.WithTimeout(runCtx, 2*time.Second)
 					defer mCancel()
 					uc, rtt, merr := udpsidecar.AttachMigratedClient(mCtx, offer, targetSess, udpsidecar.ClientOptions{
@@ -1489,6 +1609,7 @@ func (e *ClientEngine) ensureHelixContext(ctx context.Context) (*conflux.Session
 						FallbackKey:     exitPSK,
 						EnableFEC:       true,
 						SendCPSWarmup:   true,
+						DialUDP:         e.makeOuterUDPDialer(),
 					})
 					if merr != nil {
 						return
@@ -1514,7 +1635,7 @@ func (e *ClientEngine) ensureHelixContext(ctx context.Context) (*conflux.Session
 			wantUDP := (cfg.UDPFastPath || cfg.UDPBulkPacingMbps > 0) &&
 				NormalizeStealthProfile(cfg.StealthProfile) != StealthDAITAMax &&
 				NormalizeTier(usedEp.Tier) == TierDirect
-			if wantUDP {
+			if wantUDP && e.udpAttachActive.CompareAndSwap(false, true) {
 				uPort := usedEp.UDPPort
 				if uPort == 0 {
 					uPort = cfg.UDPSidecarPort
@@ -1525,6 +1646,7 @@ func (e *ClientEngine) ensureHelixContext(ctx context.Context) (*conflux.Session
 				uAddr := fmt.Sprintf("%s:%d", usedEp.ServerHost, uPort)
 				spubB, _ := DecodeKey32(usedEp.EffectiveExitStaticPub(cfg))
 				go func(targetSess *conflux.Session, addr string, spub []byte, fallbackKey string, expectedGen uint64) {
+					defer e.udpAttachActive.Store(false)
 					pCtx, pCancel := context.WithTimeout(runCtx, 2*time.Second)
 					defer pCancel()
 					uc, uerr := udpsidecar.AttachClient(pCtx, addr, targetSess, udpsidecar.ClientOptions{
@@ -1532,6 +1654,7 @@ func (e *ClientEngine) ensureHelixContext(ctx context.Context) (*conflux.Session
 						FallbackKey:     fallbackKey,
 						EnableFEC:       true,
 						SendCPSWarmup:   true,
+						DialUDP:         e.makeOuterUDPDialer(),
 					})
 					if uerr != nil {
 						return
@@ -1730,12 +1853,22 @@ func (e *ClientEngine) DialTargetContext(ctx context.Context, target string) (io
 			}
 			st, err = hs.OpenStreamWithTarget(target)
 			if err != nil {
+				expired := hs.SessionExpired()
 				e.sessMu.Lock()
 				if e.helixSess == hs {
 					_ = hs.Close()
 					e.helixSess = nil
 				}
 				e.sessMu.Unlock()
+				// v8.1.1: If the prior Helix session auto-closed (e.g. server idle eviction / restart),
+				// transparently reconnect a fresh Conflux session ONCE instead of failing over to slower carriers!
+				if ctx.Err() == nil && (expired || hs.IsClosed()) {
+					if fresh, ferr := e.ensureHelixContext(ctx); ferr == nil {
+						if st2, serr := fresh.OpenStreamWithTarget(target); serr == nil {
+							return st2, false, nil
+						}
+					}
+				}
 				return nil, true, err
 			}
 			if ctx.Err() != nil {

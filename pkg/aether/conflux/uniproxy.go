@@ -37,13 +37,13 @@ const (
 )
 
 func classifyUniProxyFrame(f muxFrame) uniProxyFlowClass {
-	if f.cmd == cmdSYN || f.cmd == cmdSYNData || f.cmd == cmdFIN || f.cmd == cmdRST {
+	if f.cmd == cmdSYN || f.cmd == cmdSYNData || f.cmd == cmdFIN || f.cmd == cmdRST || f.streamID == 0 {
 		return uniProxyClassInteractive
 	}
-	if f.streamSeq > 0 && f.streamSeq <= uniProxyShortFlowSeqCap {
-		return uniProxyClassInteractive
-	}
-	if len(f.payload) <= uniProxySmallFrameBytes {
+	// Classify short/interactive flows strictly by stream progress (<= 16 frames) so an
+	// established bulk stream (>16 frames) sending a small trailing chunk stays on the bulk
+	// scheduler instead of splitting across heterogeneous RTT legs and causing reordering!
+	if f.streamSeq > 0 && f.streamSeq <= uniProxyShortFlowSeqCap && len(f.payload) <= uniProxySmallFrameBytes {
 		return uniProxyClassInteractive
 	}
 	return uniProxyClassBulk
@@ -88,16 +88,24 @@ func legFreeHeadroomBytes(cand *activeLeg) int64 {
 	return rem
 }
 
+// isUnconfirmedZeroRTT reports whether a client-side 0-RTT leg has not yet received its first
+// authenticated server frame (so we avoid steering traffic onto a potentially rejected 0-RTT leg
+// while confirmed healthy legs exist).
+func isUnconfirmedZeroRTT(al *activeLeg) bool {
+	return al.zeroRTT && !al.confirmedRx.Load()
+}
+
 // pickLegUniProxyLocked runs unified cross-flow multipath scheduling across s.legs.
 // Caller must hold s.legMu and guarantee len(s.legs) >= 2.
 func (s *Session) pickLegUniProxyLocked(f muxFrame) *activeLeg {
 	cls := classifyUniProxyFrame(f)
 
-	// Identify the primary (lowest-RTT healthy) leg and check whether any alternate
-	// healthy leg has non-zero bulk headroom (so we can protect primary leg from bulk bloat!).
+	// Identify the primary (lowest-RTT confirmed healthy) leg and check whether any alternate
+	// confirmed healthy leg has non-zero bulk headroom (so we protect primary from bulk bloat!).
 	var primaryLeg *activeLeg
 	primaryRTT := int64(1 << 60)
 	healthyCount := 0
+	confirmedCount := 0
 	altHasHeadroom := false
 
 	for _, al := range s.legs {
@@ -105,6 +113,22 @@ func (s *Session) pickLegUniProxyLocked(f muxFrame) *activeLeg {
 			continue
 		}
 		healthyCount++
+		if !isUnconfirmedZeroRTT(al) {
+			confirmedCount++
+		}
+	}
+	if healthyCount == 0 {
+		return s.legs[0]
+	}
+
+	skipUnconfirmed := confirmedCount > 0
+	for _, al := range s.legs {
+		if al.retiring.Load() || al.stalled.Load() {
+			continue
+		}
+		if skipUnconfirmed && isUnconfirmedZeroRTT(al) {
+			continue
+		}
 		r := al.ewmaRTTUs.Load()
 		if r <= 0 {
 			r = 50_000
@@ -114,32 +138,38 @@ func (s *Session) pickLegUniProxyLocked(f muxFrame) *activeLeg {
 			primaryLeg = al
 		}
 	}
-	if healthyCount == 0 {
+	if primaryLeg == nil {
 		return s.legs[0]
 	}
-	if healthyCount == 1 && primaryLeg != nil {
+	if confirmedCount == 1 || healthyCount == 1 {
 		return primaryLeg
 	}
 
-	if primaryLeg != nil {
-		for _, al := range s.legs {
-			if al == primaryLeg || al.retiring.Load() || al.stalled.Load() {
-				continue
-			}
-			// Secondary leg qualifies for bulk spillover if within 3.5x primary RTT and has free BDP headroom.
-			alRTT := al.ewmaRTTUs.Load()
-			if alRTT <= 0 {
-				alRTT = primaryRTT
-			}
-			if alRTT <= primaryRTT*35/10 && legFreeHeadroomBytes(al) > maxMuxPayload {
-				altHasHeadroom = true
-				break
-			}
+	for _, al := range s.legs {
+		if al == primaryLeg || al.retiring.Load() || al.stalled.Load() {
+			continue
+		}
+		if skipUnconfirmed && isUnconfirmedZeroRTT(al) {
+			continue
+		}
+		if al.txQueueLen.Load() >= maxLegTxQueue-8 {
+			continue
+		}
+		// Secondary leg qualifies for bulk spillover if within 3.5x primary RTT and has free BDP headroom.
+		alRTT := al.ewmaRTTUs.Load()
+		if alRTT <= 0 {
+			alRTT = primaryRTT
+		}
+		if alRTT <= primaryRTT*35/10 && legFreeHeadroomBytes(al) > maxMuxPayload {
+			altHasHeadroom = true
+			break
 		}
 	}
 
 	n := len(s.legs)
-	start := int(s.rrCursor % uint64(n))
+	// Rotate tie-break start only every 16 frames instead of every single frame so txPumpLoop's
+	// fast coalesced batch dispatch (up to 16 frames) stays on one leg when legs are tied!
+	start := int((s.rrCursor >> 4) % uint64(n))
 	s.rrCursor++
 
 	var best *activeLeg
@@ -153,13 +183,23 @@ func (s *Session) pickLegUniProxyLocked(f muxFrame) *activeLeg {
 			if cand.retiring.Load() || cand.stalled.Load() {
 				continue
 			}
+			if skipUnconfirmed && isUnconfirmedZeroRTT(cand) {
+				continue
+			}
 			rttMs := float64(cand.ewmaRTTUs.Load()) / 1000.0
 			if rttMs <= 0 {
 				rttMs = 50.0
 			}
 			qDelayMs := legQueueDelayMs(cand)
-			// Strongly avoid legs whose TX queue is loaded with bulk frames
-			bulkLoadPenalty := float64(cand.txQueueBytes.Load()) / 65536.0 * 12.0
+			// Strongly avoid legs whose TX queue is loaded with bulk frames or near capacity
+			qBytes := cand.txQueueBytes.Load()
+			bulkLoadPenalty := float64(qBytes) / 65536.0 * 12.0
+			if qCap := cand.bbr.LegQueueCapBytes(); qCap > 0 && qBytes >= qCap {
+				bulkLoadPenalty += 60.0
+			}
+			if cand.txQueueLen.Load() >= maxLegTxQueue-8 {
+				bulkLoadPenalty += 80.0
+			}
 			score := -(rttMs + qDelayMs*2.2 + bulkLoadPenalty)
 			if score > bestScore {
 				bestScore = score
@@ -177,7 +217,7 @@ func (s *Session) pickLegUniProxyLocked(f muxFrame) *activeLeg {
 	// 20% headroom on the lowest-RTT primary leg once it begins building load (>40% cap or >5ms queue)
 	// whenever an alternate leg can absorb bulk spillover!
 	primaryLoaded := false
-	if primaryLeg != nil {
+	{
 		pCap := primaryLeg.bbr.BulkInflightCapBytes()
 		if pCap <= 0 {
 			pCap = bbrv3InitCwnd
@@ -188,6 +228,9 @@ func (s *Session) pickLegUniProxyLocked(f muxFrame) *activeLeg {
 	for off := 0; off < n; off++ {
 		cand := s.legs[(start+off)%n]
 		if cand.retiring.Load() || cand.stalled.Load() {
+			continue
+		}
+		if skipUnconfirmed && isUnconfirmedZeroRTT(cand) {
 			continue
 		}
 		capBytes := cand.bbr.BulkInflightCapBytes()
@@ -209,8 +252,16 @@ func (s *Session) pickLegUniProxyLocked(f muxFrame) *activeLeg {
 		if rttMs <= 0 {
 			rttMs = 50.0
 		}
+		qBytes := cand.txQueueBytes.Load()
+		inflight := cand.inflightBytes.Load()
 		qDelayMs := legQueueDelayMs(cand)
-		bbrPen := cand.bbr.congestionPenaltyMs(cand.inflightBytes.Load())
+		bbrPen := cand.bbr.congestionPenaltyMs(inflight)
+		if qCap := cand.bbr.LegQueueCapBytes(); qCap > 0 && qBytes >= qCap {
+			bbrPen += 60.0
+		}
+		if cand.txQueueLen.Load() >= maxLegTxQueue-8 {
+			bbrPen += 120.0
+		}
 		ucb := float64(cand.cachedBanditMilli.Load()) / 1000.0
 
 		// Higher headroomFrac and lower queueing/RTT wins; zero-headroom legs get penalized cleanly.

@@ -70,9 +70,9 @@ const (
 	defaultWarmPoolSize           = 2
 	defaultWarmTTLMin             = 15 * time.Second
 	defaultWarmTTLMax             = 25 * time.Second
-	defaultFirstByteSniffTimeout  = 1500 * time.Millisecond
-	defaultChunkSniffTimeout      = 1000 * time.Millisecond
-	defaultMaxTotalSniffTimeout   = 2000 * time.Millisecond
+	defaultFirstByteSniffTimeout  = 1800 * time.Millisecond
+	defaultChunkSniffTimeout      = 1500 * time.Millisecond
+	defaultMaxTotalSniffTimeout   = 3000 * time.Millisecond
 )
 
 var defaultAllowedShortIDs = [1][8]byte{{}}

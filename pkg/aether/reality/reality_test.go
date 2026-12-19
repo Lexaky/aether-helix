@@ -1918,8 +1918,8 @@ func TestRealityTwoPostCFNewSessionTicketsParity(t *testing.T) {
 
 func TestDonorPoolSelectionRotationFailoverAndCertPinInvariance(t *testing.T) {
 	// Verify curated DefaultDonors invariants
-	if len(DefaultDonors) < 3 || len(DefaultDonors) > 5 {
-		t.Fatalf("expected 3-5 DefaultDonors, got %d (%v)", len(DefaultDonors), DefaultDonors)
+	if len(DefaultDonors) < 5 || len(DefaultDonors) > 32 {
+		t.Fatalf("expected 5-32 DefaultDonors, got %d (%v)", len(DefaultDonors), DefaultDonors)
 	}
 	if DefaultDonors[0] != DefaultDonor || DefaultDonor != "github.com:443" {
 		t.Fatalf("expected DefaultDonors[0] == github.com:443, got %q", DefaultDonors[0])

@@ -42,10 +42,13 @@ func TestSNITimeoutAutoRotationAndLegacyDefaultPoolFallback(t *testing.T) {
 		t.Fatalf("stale failed SNI double-rotated past github.com to %q", got)
 	}
 
-	// A real timeout on github.com advances cleanly to the next candidate (www.yahoo.com).
+	// A real timeout on github.com advances cleanly to the next candidate in expanded DefaultDonors (www.figma.com).
 	eng.handleSNITimeoutRotation("github.com", context.DeadlineExceeded)
-	if got := eng.currentDialSNI(cfg); got != "www.yahoo.com" {
-		t.Fatalf("expected second SNI rotation to www.yahoo.com, got %q", got)
+	if got := eng.currentDialSNI(cfg); got != "www.figma.com" {
+		t.Fatalf("expected second SNI rotation to www.figma.com, got %q", got)
+	}
+	if len(cands) < 20 {
+		t.Fatalf("expected expanded DefaultDonors SNI pool >= 20, got %d", len(cands))
 	}
 
 	// Verify dialRealityConn invokes handleSNITimeoutRotation on a real TCP timeout (silent blackhole mock).

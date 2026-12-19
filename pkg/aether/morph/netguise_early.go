@@ -197,8 +197,11 @@ func (t *LocalOrderTracker) RecommendDisruption(
 	prof StealthProfile,
 	rng *randv2.ChaCha8,
 ) (coverLen int, shouldDisrupt bool) {
-	// Never slow down steady-state bulk downloads in Balanced mode past the early window.
-	if prof == ProfileBalanced && isBulk && frameCount >= 24 {
+	// In ProfileBalanced, scope Anti-Local-Order micro-chaff strictly to the early ML-DPI
+	// classification window (first 32 records, where arXiv:2611.19864 1D-CNNs operate).
+	// Firing past the early window on <4 KiB steady-state frames breaks batch corking and
+	// cuts 1400B TCP throughput in half while burning BWO budget!
+	if prof == ProfileBalanced && (frameCount >= 32 || (isBulk && frameCount >= 24)) {
 		return 0, false
 	}
 	// Cooldown of at least 3 frames between micro-chaff disruptions to keep BWO tiny.

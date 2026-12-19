@@ -23,14 +23,41 @@ import (
 // blackhole en.wikipedia.org / www.wikimedia.org SNIs while github/yahoo/heroku pass cleanly.
 const DefaultDonor = "github.com:443"
 
-// DefaultDonors provides a curated pool of 5 empirically verified TLS 1.3 + HTTP/2 donors
-// across independent edge networks that negotiate CipherSuite 0x1301 (AES-128-GCM-SHA256),
-// Go-compatible ServerHello JA4S (ext order [0x002b, 0x0033]), 4-record non-coalesced
-// ServerFlight, and ECDSA P-256 certs so DonorPool rotation keeps certpin 100% invariant.
+// DefaultDonors provides an expanded curated pool of 28 dual-verified (Russia ISP/TSPU + EU VPS)
+// TLS 1.3 + HTTP/2 donors across independent edge networks that negotiate CipherSuite 0x1301
+// (AES-128-GCM-SHA256), Go-compatible ServerHello JA4S (ext order [0x002b, 0x0033]), and
+// 4-record non-coalesced ServerFlight. ECDSA P-256 donors are prioritized early so DonorPool
+// rotation keeps ECDSA SPKI certpin 100% invariant while clients rotate across all 28 SNIs.
 var DefaultDonors = []string{
+	// Primary ECDSA P-256 0x1301 ParityCompatible donors (certpin-invariant rotation pool)
 	"github.com:443",
-	"www.yahoo.com:443",
+	"www.figma.com:443",
+	"www.kubernetes.io:443",
+	"www.netlify.com:443",
+	"www.archlinux.org:443",
+	"habr.com:443",
+	"www.rbc.ru:443",
+	"www.2gis.ru:443",
 	"www.heroku.com:443",
+	"www.yahoo.com:443",
+	"www.tumblr.com:443",
+	// Dual-verified 0x1301 ParityCompatible global & RU high-uptime SNIs (expanded rotation pool)
+	"www.hh.ru:443",
+	"www.dns-shop.ru:443",
+	"www.citilink.ru:443",
+	"www.atlassian.com:443",
+	"www.jetbrains.com:443",
+	"www.tradingview.com:443",
+	"www.docker.com:443",
+	"www.apache.org:443",
+	"www.fastly.com:443",
+	"www.vercel.com:443",
+	"arxiv.org:443",
+	"www.mozilla.org:443",
+	"www.kernel.org:443",
+	"www.mts.ru:443",
+	"vk.com:443",
+	// Legacy ECDSA donors kept at tail for backward compatibility with older saved URIs
 	"en.wikipedia.org:443",
 	"www.wikimedia.org:443",
 }

@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -25,10 +26,11 @@ import (
 // Multipath Splitting + BBRv3 Congestion Control + Adaptive Sliding-Window RLNC + Idle Contraction!
 
 const (
-	opAttach     byte = 0xA1 // Legacy 33B attach (kept for backward compatibility on server read)
-	opAttachOK   byte = 0xA2 // Legacy 17B attach reply
-	opAttachV2   byte = 0xA3 // v7.3 43B+pad attach: [1B op][16B sid][8B lastRx][8B rxConsumed][4B stWin][4B sessWin][2B padLen][pad]
-	opAttachOKV2 byte = 0xA4 // v7.3 27B+pad reply:  [1B op][8B lastRx][8B rxConsumed][4B stWin][4B sessWin][2B padLen][pad]
+	opAttach        byte = 0xA1 // Legacy 33B attach (kept for backward compatibility on server read)
+	opAttachOK      byte = 0xA2 // Legacy 17B attach reply
+	opAttachV2      byte = 0xA3 // v7.3 43B+pad attach: [1B op][16B sid][8B lastRx][8B rxConsumed][4B stWin][4B sessWin][2B padLen][pad]
+	opAttachOKV2    byte = 0xA4 // v7.3 27B+pad reply:  [1B op][8B lastRx][8B rxConsumed][4B stWin][4B sessWin][2B padLen][pad]
+	opAttachExpired byte = 0xA5 // v8.1.1: Authenticated server signal that SID was evicted/restarted -> client auto-resets session!
 
 	cmdSYN          byte = 0x01 // payload = optional UTF-8 targetAddr ("host:port")
 	cmdDATA         byte = 0x02
@@ -80,12 +82,16 @@ const (
 	defaultStallMinBytes        = 8 * 1024
 	defaultStallMaxBytes        = 32 * 1024
 	defaultFrontSplitFrames     = 30
-	defaultIdleContractAfter    = 30 * time.Second
-	defaultServerIdleTimeout    = 300 * time.Second
-	defaultServerZeroLegTimeout = 60 * time.Second
+	defaultIdleContractAfter    = 90 * time.Second
+	defaultServerIdleTimeout    = 1800 * time.Second
+	defaultServerZeroLegTimeout = 180 * time.Second
 	idleKeepaliveMinDelay       = 45 * time.Second // DPI-P0-1: strictly silent during 30s idle (matches real HTTPS/H2!)
 	idleKeepaliveMaxDelay       = 75 * time.Second
 )
+
+// ErrSessionExpired is returned when the server confirms (inside an authenticated HLX9 handshake)
+// that a returning client's SessionID was evicted or lost across a restart, prompting instant auto-reset.
+var ErrSessionExpired = errors.New("conflux: session expired on server")
 
 // isInnerTLSHandshakeRecord detects an embedded TLS Handshake record (0x16 0x03 0x00..0x04)
 // so Conflux can smooth/fragment inner TLS ClientHello & ServerHello+Cert flights (USENIX'24 DPI-P0-7).
@@ -1400,7 +1406,7 @@ func DefaultMultiPathConfig() SessionConfig {
 	return SessionConfig{
 		TargetLegs:           1, // Anti-Siberian XMUX: start with 1 leg; scale 2..4 staggered 1.5-6s under real load!
 		MaxLegs:              4,
-		RotateInterval:       150 * time.Second,
+		RotateInterval:       240 * time.Second,
 		RotateBytes:          128 * 1024 * 1024,
 		EnableMaybenot:       true,
 		StealthProfile:       StealthProfileBalanced,
@@ -1427,6 +1433,9 @@ type activeLeg struct {
 	hs                *helix_crypto.Stream
 	carrier           string
 	zeroRTT           bool
+	pendingResSecret  [32]byte    // v8.1.1: 0-RTT ratcheted secret held until 1st authenticated server RX confirms leg
+	hasPendingRes     atomic.Bool // true while pendingResSecret awaits first server RX frame
+	confirmedRx       atomic.Bool // true once rxLegLoop has read >=1 authenticated frame on this leg
 	createdAt         time.Time
 	rotateAt          time.Time
 	ewmaRTTUs         atomic.Int64 // Live EWMA RTT in microseconds
@@ -1840,10 +1849,17 @@ type Session struct {
 	totalLegsEver        uint64
 	resSecret            [32]byte
 	hasResSecret         bool
+	resSecretRing        [4][32]byte // v8.1.1: newest-first recent valid 0-RTT secrets (prevents SPQR/concurrent-leg desync!)
+	resSecretRingLen     int
 	sessionMaster        [32]byte // N27/M-19 shared session secret for attachTag & Maybenot-v2 rotation
 	hasSessionMaster     bool
 	prevSessionMaster    [32]byte // M-19: previous sessionMaster kept across 1-RTT rotation overlap
 	hasPrevSessionMaster bool
+	dialLegMu            sync.Mutex  // v8.1.1: serializes client attachClientLegMode 0-RTT ratchets
+	forceFullHandshake   atomic.Bool // v8.1.1: set after an unconfirmed 0-RTT leg EOF -> instant 1-RTT heal on next dial
+	sessionExpired       atomic.Bool // v8.1.1: set when server confirms SID expired via authenticated opAttachExpired
+	manifestSentEpoch    atomic.Uint64
+	udpOfferSent         atomic.Bool
 	acceptStarted        atomic.Bool // M-22: guards AcceptStream pump against concurrent folded-attach race
 	maybenotReseeded     atomic.Bool // M-22: ensures deterministic initial Maybenot reseed runs once
 	legCond              *sync.Cond
@@ -2214,6 +2230,14 @@ func (s *Session) Close() error {
 		s.legsClosed = true
 		oldLegs := s.legs
 		s.legs = nil
+		clear(s.resSecret[:])
+		for i := range s.resSecretRing {
+			clear(s.resSecretRing[i][:])
+		}
+		s.resSecretRingLen = 0
+		s.hasResSecret = false
+		clear(s.sessionMaster[:])
+		clear(s.prevSessionMaster[:])
 		s.legCond.Broadcast()
 		s.legMu.Unlock()
 		for _, al := range oldLegs {
@@ -2282,6 +2306,68 @@ func (s *Session) Close() error {
 		}
 	})
 	return nil
+}
+
+// SessionExpired reports whether this session closed because the server confirmed its SID had expired.
+func (s *Session) SessionExpired() bool {
+	if s == nil {
+		return false
+	}
+	return s.sessionExpired.Load()
+}
+
+// MarkManifestPushed atomically records that signed manifest `epoch` has been pushed on this session,
+// returning false if this epoch (or newer) was already pushed (prevents Leg 5/10/15 spam).
+func (s *Session) MarkManifestPushed(epoch uint64) bool {
+	if s == nil || epoch == 0 {
+		return false
+	}
+	for {
+		cur := s.manifestSentEpoch.Load()
+		if epoch <= cur {
+			return false
+		}
+		if s.manifestSentEpoch.CompareAndSwap(cur, epoch) {
+			return true
+		}
+	}
+}
+
+// MarkUDPMigrateOffered atomically records that a Stork CmdUDPMigrate offer has been sent on this session.
+func (s *Session) MarkUDPMigrateOffered() bool {
+	if s == nil {
+		return false
+	}
+	return s.udpOfferSent.CompareAndSwap(false, true)
+}
+
+// setResSecretLocked updates s.resSecret and inserts sec at the head of the bounded 4-slot
+// history ring (newest-first, deduplicated). Caller MUST hold s.legMu.
+func (s *Session) setResSecretLocked(sec [32]byte) {
+	if sec == ([32]byte{}) {
+		return
+	}
+	s.resSecret = sec
+	s.hasResSecret = true
+	for i := 0; i < s.resSecretRingLen; i++ {
+		if s.resSecretRing[i] == sec {
+			for j := i; j > 0; j-- {
+				s.resSecretRing[j] = s.resSecretRing[j-1]
+			}
+			s.resSecretRing[0] = sec
+			return
+		}
+	}
+	n := s.resSecretRingLen
+	if n >= len(s.resSecretRing) {
+		n = len(s.resSecretRing) - 1
+	} else {
+		s.resSecretRingLen++
+	}
+	for j := n; j > 0; j-- {
+		s.resSecretRing[j] = s.resSecretRing[j-1]
+	}
+	s.resSecretRing[0] = sec
 }
 
 // UserID returns the authenticated v8.0 per-user ID associated with this session, if any.
@@ -3454,6 +3540,15 @@ func (s *Session) attachClientLegMode(raw io.ReadWriteCloser, carrierName string
 		_ = raw.Close()
 		return io.ErrClosedPipe
 	}
+	// Serialize client leg attach ratchets so concurrent dials (ensureTargetLegs / ephemRotatorLoop /
+	// TriggerNetworkHandover) never race s.resSecret or emit conflicting 0-RTT legs.
+	s.dialLegMu.Lock()
+	defer s.dialLegMu.Unlock()
+	if s.IsClosed() {
+		_ = raw.Close()
+		return io.ErrClosedPipe
+	}
+
 	s.legMu.Lock()
 	hasRes := s.hasResSecret
 	resSecret := s.resSecret
@@ -3462,22 +3557,21 @@ func (s *Session) attachClientLegMode(raw io.ReadWriteCloser, carrierName string
 	masterSecret := s.sessionMaster
 	s.legMu.Unlock()
 
-	use0RTT := allowZeroRTT && hasRes && (legsSoFar%uint64(s.cfg.PQRefreshEvery) != 0)
+	forceFull := s.forceFullHandshake.Swap(false)
+	use0RTT := allowZeroRTT && !forceFull && hasRes && (legsSoFar%uint64(s.cfg.PQRefreshEvery) != 0)
 	if use0RTT {
 		hs, err := helix_crypto.ClientResume0RTT(raw, s.psk, s.ID, resSecret, s.opts)
 		if err != nil {
 			_ = raw.Close()
 			return err
 		}
-		// M-20: keep ratcheted resumption secret if 0-RTT rotated it forward.
-		if nextRes := hs.GetResumptionSecret(); nextRes != ([32]byte{}) {
-			s.legMu.Lock()
-			s.resSecret = nextRes
-			s.hasResSecret = true
-			s.legMu.Unlock()
-		}
+		// v8.1.1: Do NOT optimistically overwrite s.resSecret before the server confirms the 0-RTT leg!
+		// Hold nextRes on the activeLeg and commit it in rxLegLoop upon the first authenticated server frame;
+		// if this leg dies with 0 RX frames (e.g. TSPU drop or 0-rtt auth/session reject), rxLegLoop sets
+		// forceFullHandshake so the very next dial heals immediately in 1-RTT instead of 4x 0-RTT failures!
+		pendingRes := hs.GetResumptionSecret()
 		s.ZeroRTTResumes.Add(1)
-		_ = s.registerLeg(hs, carrierName, true, 0, replaceAll, 60_000)
+		_ = s.registerLegWithPendingRes(hs, carrierName, true, 0, replaceAll, 60_000, pendingRes)
 		return nil
 	}
 
@@ -3523,6 +3617,12 @@ func (s *Session) attachClientLegMode(raw io.ReadWriteCloser, carrierName string
 	var peerAck, peerConsumed uint64
 	var peerStreamWin, peerSessWin uint32
 	if rep := hs.PeerHandshakePayload(); len(rep) > 0 {
+		if rep[0] == opAttachExpired {
+			_ = hs.Close()
+			s.sessionExpired.Store(true)
+			_ = s.Close()
+			return ErrSessionExpired
+		}
 		var ok bool
 		peerAck, peerConsumed, peerStreamWin, peerSessWin, ok = decodeAttachOKV2Payload(rep)
 		if !ok {
@@ -3559,16 +3659,28 @@ func (s *Session) attachClientLegMode(raw io.ReadWriteCloser, carrierName string
 			return fmt.Errorf("conflux attach write: %w", err)
 		}
 		// opAttachOKV2 (27B + pad): [1B op][8B lastRx][8B rxConsumed][4B streamRxWin][4B sessionRxWin][2B padLen][pad]
-		var repHdr [27]byte
-		if _, err := io.ReadFull(hs, repHdr[:]); err != nil {
+		// or opAttachExpired (1B): [0xA5]
+		var opRep [1]byte
+		if _, err := io.ReadFull(hs, opRep[:]); err != nil {
 			_ = hs.Close()
 			return fmt.Errorf("conflux attach reply: %w", err)
 		}
-		if repHdr[0] != opAttachOKV2 {
+		if opRep[0] == opAttachExpired {
 			_ = hs.Close()
-			return fmt.Errorf("conflux bad attach reply 0x%x", repHdr[0])
+			s.sessionExpired.Store(true)
+			_ = s.Close()
+			return ErrSessionExpired
 		}
-		repPadLen := int(binary.BigEndian.Uint16(repHdr[25:27]))
+		if opRep[0] != opAttachOKV2 {
+			_ = hs.Close()
+			return fmt.Errorf("conflux bad attach reply 0x%x", opRep[0])
+		}
+		var repHdr [26]byte
+		if _, err := io.ReadFull(hs, repHdr[:]); err != nil {
+			_ = hs.Close()
+			return fmt.Errorf("conflux attach reply body: %w", err)
+		}
+		repPadLen := int(binary.BigEndian.Uint16(repHdr[24:26]))
 		if repPadLen > maxAttachPadBytes {
 			_ = hs.Close()
 			return fmt.Errorf("conflux attach reply pad too large: %d", repPadLen)
@@ -3580,10 +3692,20 @@ func (s *Session) attachClientLegMode(raw io.ReadWriteCloser, carrierName string
 				return fmt.Errorf("conflux attach reply pad: %w", err)
 			}
 		}
-		peerAck = binary.BigEndian.Uint64(repHdr[1:9])
-		peerConsumed = binary.BigEndian.Uint64(repHdr[9:17])
-		peerStreamWin = binary.BigEndian.Uint32(repHdr[17:21])
-		peerSessWin = binary.BigEndian.Uint32(repHdr[21:25])
+		peerAck = binary.BigEndian.Uint64(repHdr[0:8])
+		peerConsumed = binary.BigEndian.Uint64(repHdr[8:16])
+		peerStreamWin = binary.BigEndian.Uint32(repHdr[16:20])
+		peerSessWin = binary.BigEndian.Uint32(repHdr[20:24])
+	}
+	// v8.1.1 Safety guard for older servers without opAttachExpired: if this returning session
+	// already exchanged frames (lastPeerAck>0 or rxNext>0) yet the server reports zero state
+	// (peerAck==0 && peerConsumed==0), the server evicted/restarted this SID -> auto-reset
+	// immediately instead of entering a permanent sequence-number deadlock!
+	if hasMaster && peerAck == 0 && peerConsumed == 0 && (s.lastPeerAck.Load() > 0 || s.rxNextAtomic.Load() > 0) {
+		_ = hs.Close()
+		s.sessionExpired.Store(true)
+		_ = s.Close()
+		return ErrSessionExpired
 	}
 	if peerStreamWin >= minReceiveWindow && peerSessWin >= minReceiveWindow {
 		s.onPeerSessionWindowUpdate(peerConsumed, peerSessWin, peerStreamWin)
@@ -3595,8 +3717,7 @@ func (s *Session) attachClientLegMode(raw io.ReadWriteCloser, carrierName string
 		newMaster = newRes
 	}
 	s.legMu.Lock()
-	s.resSecret = newRes
-	s.hasResSecret = true
+	s.setResSecretLocked(newRes)
 	if newMaster != ([32]byte{}) {
 		if s.hasSessionMaster && s.sessionMaster != newMaster {
 			s.prevSessionMaster = s.sessionMaster
@@ -3617,6 +3738,10 @@ func (s *Session) attachClientLegMode(raw io.ReadWriteCloser, carrierName string
 }
 
 func (s *Session) registerLeg(hs *helix_crypto.Stream, carrierName string, zeroRTT bool, peerAck uint64, replaceAll bool, initRTTUs int64) <-chan struct{} {
+	return s.registerLegWithPendingRes(hs, carrierName, zeroRTT, peerAck, replaceAll, initRTTUs, [32]byte{})
+}
+
+func (s *Session) registerLegWithPendingRes(hs *helix_crypto.Stream, carrierName string, zeroRTT bool, peerAck uint64, replaceAll bool, initRTTUs int64, pendingRes [32]byte) <-chan struct{} {
 	if peerAck > 0 {
 		s.processAck(peerAck)
 	}
@@ -3647,6 +3772,10 @@ func (s *Session) registerLeg(hs *helix_crypto.Stream, carrierName string, zeroR
 	master := s.sessionMaster
 
 	al := newActiveLeg(s.nextLegID, hs, carrierName, zeroRTT, now, rotateAt, initRTTUs, s.isServer)
+	if zeroRTT && pendingRes != ([32]byte{}) {
+		al.pendingResSecret = pendingRes
+		al.hasPendingRes.Store(true)
+	}
 
 	var toClose []*activeLeg
 	wasEmpty := len(s.legs) == 0
@@ -3667,6 +3796,7 @@ func (s *Session) registerLeg(hs *helix_crypto.Stream, carrierName string, zeroR
 			s.legs = s.legs[1:]
 		}
 	}
+	curLegCount := len(s.legs)
 	s.lastActiveUnix.Store(now.Unix())
 	s.refreshHasLossyLocked()
 	s.legCond.Broadcast()
@@ -3695,6 +3825,13 @@ func (s *Session) registerLeg(hs *helix_crypto.Stream, carrierName string, zeroR
 
 	go s.txLegLoop(al)
 	go s.rxLegLoop(al)
+
+	// v8.1.1: On secondary client 0-RTT legs (when >=1 confirmed leg already exists), send one
+	// lightweight cmdPING so the server confirms the 0-RTT leg and we measure real RTT in 1 RTT
+	// before UniProxy / LW-MTS steers traffic onto it!
+	if zeroRTT && !s.isServer && curLegCount >= 2 {
+		_ = s.sendLegPing(al, now)
+	}
 
 	// v8.1: Flush any queued CmdManifest / CmdUDPMigrate control extensions pushed during onSessionMaster!
 	s.ctrlExtMu.Lock()
@@ -3976,6 +4113,8 @@ func (s *Session) ensureTargetLegs() {
 		}
 		if err := s.dialAndAddLeg(false, true); err == nil {
 			continue
+		} else if errors.Is(err, ErrSessionExpired) {
+			return
 		}
 		backoff := s.xmux.OnDialFailure()
 		select {
@@ -4012,9 +4151,9 @@ func (s *Session) ephemRotatorLoop() {
 		case <-t.C:
 			rb := s.recentBytes.Swap(0)
 			// Normalize throughput demand to bytes/sec so short test poll intervals behave identically
-			scaleThreshold := int64(128 * 1024)
+			scaleThreshold := int64(512 * 1024)
 			if poll < time.Second {
-				scaleThreshold = max(int64(16*1024), int64(128*1024)*int64(poll)/int64(time.Second))
+				scaleThreshold = max(int64(16*1024), int64(512*1024)*int64(poll)/int64(time.Second))
 			}
 
 			if rb >= scaleThreshold {
@@ -4579,7 +4718,7 @@ func (s *Session) pickLegLWMTSSplitLocked(f muxFrame, minRTT int64) *activeLeg {
 		if nElig >= maxServerLegs {
 			break
 		}
-		if al.retiring.Load() || al.stalled.Load() || al.txQueueLen.Load() >= maxLegTxQueue-8 {
+		if al.retiring.Load() || al.stalled.Load() || isUnconfirmedZeroRTT(al) || al.txQueueLen.Load() >= maxLegTxQueue-8 {
 			continue
 		}
 		rttUs := al.ewmaRTTUs.Load()
@@ -5433,11 +5572,12 @@ func (s *Session) txLegLoop(al *activeLeg) {
 		s.PQEpochs.Store(al.hs.TxEpochCur.Load())
 		if spqrEp := al.hs.SPQREpochs.Load(); spqrEp > s.SPQREpochs.Load() {
 			s.SPQREpochs.Store(spqrEp)
-			if nextRes := al.hs.GetResumptionSecret(); nextRes != ([32]byte{}) {
-				s.legMu.Lock()
-				s.resSecret = nextRes
-				s.hasResSecret = true
-				s.legMu.Unlock()
+			if s.isServer || !al.zeroRTT || al.confirmedRx.Load() {
+				if nextRes := al.hs.GetResumptionSecret(); nextRes != ([32]byte{}) {
+					s.legMu.Lock()
+					s.setResSecretLocked(nextRes)
+					s.legMu.Unlock()
+				}
 			}
 		}
 
@@ -5767,7 +5907,15 @@ func (s *Session) ackTickerLoop() {
 }
 
 func (s *Session) rxLegLoop(al *activeLeg) {
-	defer s.removeLeg(al.id, true)
+	defer func() {
+		// v8.1.1: If a client 0-RTT leg dies before receiving a single authenticated server frame
+		// (e.g. 0-rtt auth failed / unknown session), immediately force 1-RTT on the very next dial
+		// to resync resSecret or receive authenticated opAttachExpired in 1 step instead of 4 retries!
+		if !s.isServer && al.zeroRTT && !al.confirmedRx.Load() && !s.IsClosed() {
+			s.forceFullHandshake.Store(true)
+		}
+		s.removeLeg(al.id, true)
+	}()
 	var framesRead uint64
 	for {
 		f, peerAck, err := readMuxFrame(al.hs)
@@ -5775,6 +5923,15 @@ func (s *Session) rxLegLoop(al *activeLeg) {
 			return
 		}
 		framesRead++
+		if framesRead == 1 {
+			al.confirmedRx.Store(true)
+			if al.hasPendingRes.Swap(false) && al.pendingResSecret != ([32]byte{}) {
+				s.legMu.Lock()
+				s.setResSecretLocked(al.pendingResSecret)
+				s.legMu.Unlock()
+				clear(al.pendingResSecret[:])
+			}
+		}
 		nowNs := time.Now().UnixNano()
 		al.lastRxNs.Store(nowNs)
 		al.probeSentNs.Store(0)
@@ -5926,11 +6083,12 @@ func (s *Session) rxLegLoop(al *activeLeg) {
 		}
 		if spqrEp := al.hs.SPQREpochs.Load(); spqrEp > s.SPQREpochs.Load() {
 			s.SPQREpochs.Store(spqrEp)
-			if nextRes := al.hs.GetResumptionSecret(); nextRes != ([32]byte{}) {
-				s.legMu.Lock()
-				s.resSecret = nextRes
-				s.hasResSecret = true
-				s.legMu.Unlock()
+			if s.isServer || !al.zeroRTT || al.confirmedRx.Load() {
+				if nextRes := al.hs.GetResumptionSecret(); nextRes != ([32]byte{}) {
+					s.legMu.Lock()
+					s.setResSecretLocked(nextRes)
+					s.legMu.Unlock()
+				}
 			}
 		}
 
@@ -6307,6 +6465,26 @@ func (r *ServerRegistry) lookupResumeSecret(sid [16]byte) ([32]byte, bool) {
 	return sess.resSecret, sess.hasResSecret
 }
 
+func (r *ServerRegistry) lookupResumeSecrets(sid [16]byte) ([][32]byte, bool) {
+	r.mu.Lock()
+	sess, ok := r.sessions[sid]
+	r.mu.Unlock()
+	if !ok || sess.IsClosed() {
+		return nil, false
+	}
+	sess.legMu.Lock()
+	defer sess.legMu.Unlock()
+	if !sess.hasResSecret {
+		return nil, false
+	}
+	if sess.resSecretRingLen > 0 {
+		out := make([][32]byte, sess.resSecretRingLen)
+		copy(out, sess.resSecretRing[:sess.resSecretRingLen])
+		return out, true
+	}
+	return [][32]byte{sess.resSecret}, true
+}
+
 // evictIdleLocked removes closed and idle sessions (EVEN WHEN len(s.legs) > 0, preventing 1024-idle-leg DoS!).
 // Caller MUST hold r.mu.
 func (r *ServerRegistry) evictIdleLocked(nowUnix int64) []*Session {
@@ -6451,9 +6629,25 @@ func (r *ServerRegistry) verifyAndAttachSession(
 		return sess, true, nil
 	}
 
+	// v8.1.1: If the client explicitly set attachV2FlagAuth (proving it expects an EXISTING session,
+	// i.e., Leg 2+ after a temporary drop or server restart/eviction), NEVER silently create a brand-new
+	// session at rxNext=1! Signal ErrSessionExpired so the client immediately auto-resets to a clean session.
+	if hasAuth {
+		r.mu.Unlock()
+		return nil, false, ErrSessionExpired
+	}
+
 	if len(r.sessions) >= maxRegistrySessions {
 		evicted = r.evictIdleLocked(time.Now().Unix())
 	}
+	// v8.1.1: If the client explicitly set attachV2FlagAuth (proving it expects an EXISTING session,
+	// i.e., Leg 2+ after a temporary drop or server restart/eviction), NEVER silently create a brand-new
+	// session at rxNext=1! Signal ErrSessionExpired so the client immediately auto-resets to a clean session.
+	if hasAuth {
+		r.mu.Unlock()
+		return nil, false, ErrSessionExpired
+	}
+
 	if len(r.sessions) >= maxRegistrySessions {
 		r.mu.Unlock()
 		for _, s := range evicted {
@@ -6526,11 +6720,12 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 	// DPI-P0-3 + M-19: Handle authenticated opAttachV2 folded directly inside HLX8/HLC8 ClientHello ->
 	// embed opAttachOKV2 directly inside ServerHello (ZERO 2nd-RTT attach fingerprint!).
 	var (
-		foldedDone   bool
-		foldedExists bool
-		foldedSID    [16]byte
-		foldedLastRx uint64
-		foldedSess   *Session
+		foldedDone    bool
+		foldedExists  bool
+		foldedExpired bool
+		foldedSID     [16]byte
+		foldedLastRx  uint64
+		foldedSess    *Session
 	)
 	hsOpts := r.opts
 	hsOpts.OnHandshakePayload = func(cliPay []byte) ([]byte, error) {
@@ -6540,6 +6735,10 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 		}
 		sess, exists, aerr := r.verifyAndAttachSession(sid, hasAuth, attachNonce, attachTag, legCB, authUID, hasAuthUser, effectivePSK)
 		if aerr != nil {
+			if errors.Is(aerr, ErrSessionExpired) {
+				foldedExpired = true
+				return []byte{opAttachExpired}, nil
+			}
 			return nil, aerr
 		}
 		if cliStreamWin >= minReceiveWindow && cliSessWin >= minReceiveWindow {
@@ -6559,7 +6758,7 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 		), nil
 	}
 
-	hs, resumedSID, isZeroRTT, err := helix_crypto.ServerHandshakeOrResume(raw, effectivePSK, r.rc, r.lookupResumeSecret, hsOpts)
+	hs, resumedSID, isZeroRTT, err := helix_crypto.ServerHandshakeOrResumeMulti(raw, effectivePSK, r.rc, r.lookupResumeSecrets, hsOpts)
 	if err != nil {
 		// Clean up newly created session if HLX8 ServerHello write failed before leg registration.
 		if foldedDone && !foldedExists && foldedSess != nil && foldedSess.ActiveLegCount() == 0 {
@@ -6577,6 +6776,10 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 		_ = raw.Close()
 		return err
 	}
+	if foldedExpired {
+		_ = hs.Close()
+		return ErrSessionExpired
+	}
 
 	if isZeroRTT {
 		r.mu.Lock()
@@ -6590,11 +6793,10 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 			_ = hs.Close()
 			return fmt.Errorf("conflux 0-rtt cross-user resume rejected")
 		}
-		// M-20: Keep ratcheted resumption secret if 0-RTT rotated it forward.
+		// M-20 + v8.1.1: Push ratcheted resumption secret into bounded 4-slot ring!
 		if nextRes := hs.GetResumptionSecret(); nextRes != ([32]byte{}) {
 			sess.legMu.Lock()
-			sess.resSecret = nextRes
-			sess.hasResSecret = true
+			sess.setResSecretLocked(nextRes)
 			sess.legMu.Unlock()
 		}
 		// AUD-15: NO immediate SendPrekeys burst on 0-RTT leg attach! Prekeys trickle lazily after >2.5-5s in txLegLoop.
@@ -6613,8 +6815,7 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 			newMaster = newRes
 		}
 		sess.legMu.Lock()
-		sess.resSecret = newRes
-		sess.hasResSecret = true
+		sess.setResSecretLocked(newRes)
 		if newMaster != ([32]byte{}) {
 			if sess.hasSessionMaster && sess.sessionMaster != newMaster {
 				sess.prevSessionMaster = sess.sessionMaster
@@ -6730,6 +6931,9 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 	}
 	sess, _, aerr := r.verifyAndAttachSession(sid, hasAuth, attachNonce, attachTag, wireCB, authUID, hasAuthUser, effectivePSK)
 	if aerr != nil {
+		if errors.Is(aerr, ErrSessionExpired) {
+			_, _ = hs.Write([]byte{opAttachExpired})
+		}
 		_ = hs.Close()
 		return aerr
 	}
@@ -6744,8 +6948,7 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 		newMaster = newRes
 	}
 	sess.legMu.Lock()
-	sess.resSecret = newRes
-	sess.hasResSecret = true
+	sess.setResSecretLocked(newRes)
 	if newMaster != ([32]byte{}) {
 		if sess.hasSessionMaster && sess.sessionMaster != newMaster {
 			sess.prevSessionMaster = sess.sessionMaster

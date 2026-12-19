@@ -50,7 +50,7 @@ func DefaultXMUXConfig() XMUXConfig {
 		MaxHandshakesPerMin: 20,
 		MinRotateInterval:   90 * time.Second,
 		MaxRotateInterval:   240 * time.Second,
-		MaxReuseTimes:       64,
+		MaxReuseTimes:       256,
 		BackoffBase:         500 * time.Millisecond,
 		BackoffMax:          30 * time.Second,
 	}
@@ -78,7 +78,7 @@ func (c XMUXConfig) withDefaults() XMUXConfig {
 	if c.MaxReuseTimes < 0 {
 		c.MaxReuseTimes = 0
 	} else if c.MaxReuseTimes == 0 {
-		c.MaxReuseTimes = 64
+		c.MaxReuseTimes = 256
 	}
 	if c.BackoffBase <= 0 {
 		c.BackoffBase = 500 * time.Millisecond

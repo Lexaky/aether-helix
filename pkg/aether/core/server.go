@@ -141,6 +141,17 @@ func (s *Server) SignedManifestBytes() []byte {
 	return out
 }
 
+// SignedManifestEpoch returns the current monotonic epoch of the server's Signed Server Statement.
+func (s *Server) SignedManifestEpoch() uint64 {
+	if s == nil {
+		return 0
+	}
+	s.manifestMu.RLock()
+	ep := s.manifestEpoch
+	s.manifestMu.RUnlock()
+	return ep
+}
+
 // UpdateSignedManifest signs a fresh ServerManifest with monotonic Epoch+1 (Swell ePrint 2026/2924)
 // so new sessions automatically receive updated backup endpoints, AltSNIs, and XHTTP/UDP metadata.
 func (s *Server) UpdateSignedManifest(m helix_crypto.ServerManifest) ([]byte, error) {
@@ -502,14 +513,16 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 			if udpSidecarSrv != nil {
 				_ = udpSidecarSrv.BindSession(sess, master)
 			}
-			// Push Signed Server Statement over E2E authenticated Conflux priority lane
+			// Push Signed Server Statement once per manifest epoch over E2E Conflux priority lane
 			if liveSrv := srvRef.Load(); liveSrv != nil {
-				if mw := liveSrv.SignedManifestBytes(); len(mw) > 0 {
-					_ = sess.SendControlExtension(conflux.CmdManifest, mw)
+				if ep := liveSrv.SignedManifestEpoch(); ep > 0 && sess.MarkManifestPushed(ep) {
+					if mw := liveSrv.SignedManifestBytes(); len(mw) > 0 {
+						_ = sess.SendControlExtension(conflux.CmdManifest, mw)
+					}
 				}
 			}
-			// Push Stork Direct-UDP Migration offer when Exit-VPS has a direct UDP-Sidecar listener!
-			if udpSidecarSrv != nil && strings.TrimSpace(cfg.PublicIP) != "" && udpSidecarActualPort > 0 {
+			// Push Stork Direct-UDP Migration offer once per session when Exit-VPS has a direct UDP-Sidecar listener!
+			if udpSidecarSrv != nil && strings.TrimSpace(cfg.PublicIP) != "" && udpSidecarActualPort > 0 && sess.MarkUDPMigrateOffered() {
 				if offer, oerr := udpsidecar.NewMigrationOffer(strings.TrimSpace(cfg.PublicIP), udpSidecarActualPort, 90*time.Second); oerr == nil {
 					if rawOffer, merr := offer.Marshal(); merr == nil {
 						_ = sess.SendControlExtension(conflux.CmdUDPMigrate, rawOffer)
@@ -832,7 +845,7 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 		Carrier: "system",
 		Kind:    "server_started",
 		Detail: map[string]any{
-			"version":         "Aether-Helix v8.1",
+			"version":         "Aether-Helix v8.1.1",
 			"public_ip":       cfg.PublicIP,
 			"tcp_port":        cfg.TCPPort,
 			"sni":             cfg.SNI,
@@ -846,7 +859,7 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 		},
 	})
 
-	log.Printf("[Aether-Helix v8.1 Server] READY -> Reality+O1Users+NoMPTCP+(:%d/tcp -> %s, pool=%d) | XHTTP=%s(H2WF) | UDP-Sidecar=%v(SW-RLNC+Olympus+Stork) | Stealth=%s | %s",
+	log.Printf("[Aether-Helix v8.1.1 Server] READY -> Reality+O1Users+NoMPTCP+(:%d/tcp -> %s, pool=%d) | XHTTP=%s(H2WF) | UDP-Sidecar=%v(SW-RLNC+Olympus+Stork) | Stealth=%s | %s",
 		cfg.TCPPort, activeDonor, poolSize, xhttpSrv.BasePath(), udpSidecarSrv != nil, cfg.StealthProfile, optSrv.Banner())
 	return srv, nil
 }

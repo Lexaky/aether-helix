@@ -1150,6 +1150,29 @@ func ServerHandshakeOrResume(
 	lookupResume func([16]byte) ([32]byte, bool),
 	opts Options,
 ) (*Stream, [16]byte, bool, error) {
+	var multi func([16]byte) ([][32]byte, bool)
+	if lookupResume != nil {
+		multi = func(sid [16]byte) ([][32]byte, bool) {
+			sec, ok := lookupResume(sid)
+			if !ok {
+				return nil, false
+			}
+			return [][32]byte{sec}, true
+		}
+	}
+	return ServerHandshakeOrResumeMulti(raw, psk, rc, multi, opts)
+}
+
+// ServerHandshakeOrResumeMulti accepts a bounded ring of recent valid 0-RTT resumption secrets
+// per session so in-flight SPQR or concurrent-leg ratchets never cause false 0-rtt auth failures.
+// Replay immunity remains strictly enforced by ReplayCache (per-cliNonce) and one-time PrekeyStore.
+func ServerHandshakeOrResumeMulti(
+	raw io.ReadWriteCloser,
+	psk string,
+	rc *fep.ReplayCache,
+	lookupResume func([16]byte) ([][32]byte, bool),
+	opts Options,
+) (*Stream, [16]byte, bool, error) {
 	t0 := time.Now()
 	pskKey := derivePSKKey(psk)
 	defer wipe(pskKey[:])
@@ -1262,8 +1285,8 @@ func ServerHandshakeOrResume(
 		}
 		defer wipe(ssES0)
 
-		resSecret, ok := lookupResume(sid)
-		if !ok {
+		resCandidates, ok := lookupResume(sid)
+		if !ok || len(resCandidates) == 0 {
 			return nil, [16]byte{}, false, errors.New("helix v5 0-rtt unknown session")
 		}
 
@@ -1285,8 +1308,21 @@ func ServerHandshakeOrResume(
 			defer wipe(ssPQ0)
 		}
 
-		wantAuth := blake3KeyedWithOptionalCB(resSecret[:], cb, []byte("helix-0rtt-auth-v5"), ssES0, ssPQ0, plain, cliNonce)
-		if subtle.ConstantTimeCompare(gotAuth, wantAuth[:]) != 1 {
+		var resSecret [32]byte
+		matched := false
+		for i := range resCandidates {
+			cand := resCandidates[i]
+			wantAuth := blake3KeyedWithOptionalCB(cand[:], cb, []byte("helix-0rtt-auth-v5"), ssES0, ssPQ0, plain, cliNonce)
+			if subtle.ConstantTimeCompare(gotAuth, wantAuth[:]) == 1 && !matched {
+				resSecret = cand
+				matched = true
+			}
+		}
+		for i := range resCandidates {
+			wipe(resCandidates[i][:])
+		}
+		defer wipe(resSecret[:])
+		if !matched {
 			return nil, [16]byte{}, false, errors.New("helix v5 0-rtt auth failed")
 		}
 
@@ -2057,22 +2093,19 @@ func (s *Stream) writeModeLocked(p []byte, flushAtEnd bool, shapeEarly bool) (in
 				return total, err
 			}
 		}
-		flushFrame := (flushAtEnd && isLast) || splitFlush
-		if err := s.writeFrameLockedMode(flagData, p[:n], padLen, flushFrame); err != nil {
-			return total, err
-		}
-		s.txFrames++
-		s.txEpochBytes += int64(n)
-		s.TotalTxBytes.Add(int64(n))
-		p = p[n:]
-		total += n
-
-		// CODE-P1-08: Wire SAC CoverTargetLen end-to-end (at most 1 cover cell per Write call,
-		// accounted into StreamMorpher's unified closed-loop BWO budget!).
-		if coverTargetLen > 0 && !sacCoverSent && s.morpher != nil && isLast {
+		// CODE-P1-08 + v8.1.1: Emit SAC / Anti-Local-Order cover cell BEFORE the final flagData frame
+		// (never after an already-flushed tail frame!) as its own distinct record so request-response
+		// peers and synchronous pipes always consume it cleanly without trailing deadlock AND without
+		// coalescing onto early-stream flagData! Skip cover injection on buffered steady-state Balanced
+		// frames (!flushAtEnd && !shapeEarly, i.e. M-11 bulk corking & M-03 cmdDATAGRAM) to preserve
+		// 1-record UDP datagrams and 340+ MB/s corked bulk throughput.
+		skipBufferedCover := !flushAtEnd && !shapeEarly && s.morpher != nil && s.morpher.Profile() == morph.ProfileBalanced
+		if coverTargetLen > 0 && !sacCoverSent && s.morpher != nil && isLast && !skipBufferedCover {
 			sacCoverSent = true
-			if err := s.maybeRatchetLocked(); err != nil {
-				return total, err
+			if s.bw.Buffered() > 0 {
+				if err := s.bw.Flush(); err != nil {
+					return total, err
+				}
 			}
 			covSize := coverTargetLen
 			if covSize < ov {
@@ -2089,7 +2122,20 @@ func (s *Stream) writeModeLocked(p []byte, flushAtEnd bool, shapeEarly bool) (in
 			s.txFrames++
 			s.CoverCellsSent.Add(1)
 			s.SACCoverCellsSent.Add(1)
+			if err := s.maybeRatchetLocked(); err != nil {
+				return total, err
+			}
 		}
+
+		flushFrame := (flushAtEnd && isLast) || splitFlush
+		if err := s.writeFrameLockedMode(flagData, p[:n], padLen, flushFrame); err != nil {
+			return total, err
+		}
+		s.txFrames++
+		s.txEpochBytes += int64(n)
+		s.TotalTxBytes.Add(int64(n))
+		p = p[n:]
+		total += n
 	}
 	if total > 0 && s.spqr != nil {
 		if err := s.maybeEmitSPQRPCSCoverLocked(ov, flushAtEnd); err != nil {
@@ -2165,7 +2211,11 @@ func (s *Stream) Read(p []byte) (int, error) {
 		}
 
 		if s.morpher != nil {
-			s.morpher.ObserveInbound(wireLenSize+cipherLen, 0)
+			var obsNow int64
+			if s.morpher.Profile() == morph.ProfileAdaptive {
+				obsNow = time.Now().UnixNano()
+			}
+			s.morpher.ObserveInbound(wireLenSize+cipherLen, obsNow)
 		}
 
 		nonce := fillFrameNonce(&s.rxNonce, s.cipherID, s.rxEpoch, s.rxSeq)

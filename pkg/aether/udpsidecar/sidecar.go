@@ -73,6 +73,7 @@ type Server struct {
 	mu        sync.RWMutex
 	byToken   map[[8]byte]*boundServerSession
 	bySID     map[[16]byte]*boundServerSession
+	prevTok   map[[16]byte][8]byte // Grace previous token across HLX9 PQRefreshEvery rotation!
 	closed    chan struct{}
 	closeOnce sync.Once
 
@@ -102,6 +103,7 @@ func StartServer(listenAddr string, serverStaticPub []byte, fallbackKey string, 
 		bulkTargetMbps: 100,
 		byToken:        make(map[[8]byte]*boundServerSession),
 		bySID:          make(map[[16]byte]*boundServerSession),
+		prevTok:        make(map[[16]byte][8]byte),
 		closed:         make(chan struct{}),
 	}
 	go s.readLoop()
@@ -139,10 +141,26 @@ func (s *Server) BindSession(sess *conflux.Session, master [32]byte) error {
 
 	s.mu.Lock()
 	if old, ok := s.bySID[sess.ID]; ok {
-		delete(s.byToken, old.keys.Token)
-		// Preserve known peerAddr across key rotation!
-		if p := old.peer(); p != nil {
-			bs.setPeer(p)
+		// If the session is ALREADY bound with an active UDP peer, keep the existing live
+		// UDP session keys intact across secondary TCP leg HLX9 PQRefreshEvery rotations so
+		// live UDP datagrams/BulkStreams NEVER blackhole when leg #5 rotates SessionMaster!
+		// Still index the new token pointing to the active session as a grace alias.
+		if old.peer() != nil && old.keys.Token != keys.Token {
+			if prev, hasPrev := s.prevTok[sess.ID]; hasPrev && prev != old.keys.Token {
+				delete(s.byToken, prev)
+			}
+			s.prevTok[sess.ID] = keys.Token
+			s.byToken[keys.Token] = old
+			s.mu.Unlock()
+			return nil
+		}
+		if prev, hasPrev := s.prevTok[sess.ID]; hasPrev {
+			delete(s.byToken, prev)
+			delete(s.prevTok, sess.ID)
+		}
+		if old.keys.Token != keys.Token {
+			// Retain old token as grace alias pointing to old session keys? No peer yet -> clean replace
+			delete(s.byToken, old.keys.Token)
 		}
 	}
 	s.bySID[sess.ID] = bs
@@ -188,6 +206,10 @@ func (s *Server) UnbindSession(sid [16]byte) {
 	if ok {
 		delete(s.bySID, sid)
 		delete(s.byToken, bs.keys.Token)
+		if prev, hasPrev := s.prevTok[sid]; hasPrev {
+			delete(s.byToken, prev)
+			delete(s.prevTok, sid)
+		}
 	}
 	s.mu.Unlock()
 	if ok && bs != nil {
