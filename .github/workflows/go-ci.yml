@@ -39,11 +39,14 @@ jobs:
           go test -run=^$ -fuzz=FuzzHelixFrameDecode -fuzztime=5s ./pkg/aether/helix_crypto
           go test -run=^$ -fuzz=FuzzSPQRShardDecode -fuzztime=5s ./pkg/aether/helix_crypto
           go test -run=^$ -fuzz=FuzzPQMaskedIdentityUnmarshal -fuzztime=5s ./pkg/aether/helix_crypto
+          go test -run=^$ -fuzz=FuzzUnmarshalSignedStatement -fuzztime=5s ./pkg/aether/helix_crypto
           go test -run=^$ -fuzz=FuzzParseClientHello -fuzztime=5s ./pkg/aether/reality
           go test -run=^$ -fuzz=FuzzVerifySessionID -fuzztime=5s ./pkg/aether/reality
 
-      - name: Static Windows JA4T & hygiene check
-        run: python3 tools/ci_stealth_gate.py --static-only
+      - name: R8 TLSident multi-stack parity matrix & static Windows JA4T gate
+        run: |
+          go test -v -run TestR8TLSidentParityMatrix ./pkg/aether/reality
+          python3 tools/ci_stealth_gate.py --static-only --check-tlsident
 
   vulncheck:
     name: Go Vulnerability Check (govulncheck)

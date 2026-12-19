@@ -313,9 +313,11 @@ func CurvePreferencesForProfile(prof *DonorProfile) []tls.CurveID {
 	// to preserve post-quantum HNDL protection!
 	switch prof.SelectedGroup {
 	case tls.CurveP256:
-		return []tls.CurveID{tls.CurveP256, tls.X25519}
+		// Strict single-curve match so Go tls.Server emits the exact same HRR + P-256
+		// ServerHello as a P-256-only donor (adding X25519 here would skip HRR -> 34B TLSident diff!).
+		return []tls.CurveID{tls.CurveP256}
 	case tls.CurveP384:
-		return []tls.CurveID{tls.CurveP384, tls.X25519, tls.CurveP256}
+		return []tls.CurveID{tls.CurveP384}
 	default:
 		return []tls.CurveID{tls.X25519, tls.CurveP256}
 	}
@@ -341,13 +343,29 @@ type probeWireTapConn struct {
 	records      []probeObservedRecord
 }
 
+func containsTLSRecordType(p []byte, want byte) bool {
+	for i := 0; i+5 <= len(p); {
+		rtype := p[i]
+		rlen := int(binary.BigEndian.Uint16(p[i+3 : i+5]))
+		if rtype == want {
+			return true
+		}
+		if rlen <= 0 || i+5+rlen > len(p) {
+			break
+		}
+		i += 5 + rlen
+	}
+	return false
+}
+
 func (c *probeWireTapConn) Write(p []byte) (int, error) {
 	c.mu.Lock()
 	c.clientWrites++
 	if c.clientWrites == 1 {
 		c.chSentAt = time.Now()
-	} else if c.clientWrites >= 2 {
-		// Second client write from uTLS in TLS 1.3 is CCS + ClientFinished.
+	} else if c.clientWrites >= 2 && containsTLSRecordType(p, 0x17) {
+		// ClientFinished in TLS 1.3 is always an encrypted 0x17 record (whereas a 2nd
+		// ClientHello after HelloRetryRequest is 0x16/0x14 and must NOT flip postCF!).
 		c.postCF.Store(true)
 	}
 	c.mu.Unlock()

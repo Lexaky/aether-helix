@@ -28,6 +28,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DATA_DIR = ROOT / "tools" / "dpi_adversary" / "data_v811"
 DEFAULT_PARITY = DEFAULT_DATA_DIR / "reality_parity_v811.json"
 DEFAULT_REPORT = DEFAULT_DATA_DIR / "v811_honest_dpi_report.json"
+DEFAULT_TLSIDENT_MATRIX = DEFAULT_DATA_DIR / "tlsident_matrix_v821.json"
 
 
 def check_windows_ja4t_static() -> tuple[bool, list[str]]:
@@ -99,16 +100,59 @@ def evaluate_tier2(report: dict) -> tuple[bool, dict]:
     }
 
 
+def evaluate_tlsident_matrix(matrix: dict) -> tuple[bool, dict]:
+    stacks = matrix.get("stacks", [])
+    total = len(stacks)
+    passed = 0
+    failures: list[str] = []
+    for s in stacks:
+        name = s.get("stack_name", "unknown")
+        if s.get("parity_expected", True):
+            ok = (
+                bool(s.get("passed", False))
+                and bool(s.get("parity_compatible", False))
+                and bool(s.get("ja4s_match", False))
+                and s.get("server_hello_len_diff") == 0
+                and int(s.get("local_tls_alerts", -1)) == 0
+                and bool(s.get("replay_spliced_cleanly", False))
+                and int(s.get("malformed_probes_passed", -1)) == int(s.get("malformed_probes_total", -2))
+            )
+        else:
+            ok = bool(s.get("passed", False)) and bool(s.get("demoted_automatically", False)) and not bool(s.get("parity_compatible", True))
+        if ok:
+            passed += 1
+        else:
+            failures.append(f"{name}: {s.get('error', 'parity check failed')}")
+    g_delta = int(matrix.get("goroutine_delta_after_50_probes", 999))
+    leak_ok = g_delta <= 4
+    if not leak_ok:
+        failures.append(f"goroutine_delta_after_50_probes={g_delta} > 4")
+    all_ok = total >= 5 and passed == total and bool(matrix.get("all_passed", False)) and leak_ok
+    return all_ok, {
+        "passed": all_ok,
+        "total_stacks": total,
+        "passed_stacks": passed,
+        "goroutine_delta_after_50_probes": g_delta,
+        "failures": failures,
+    }
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Aether-Helix Tier-1 Reality Parity & Tier-2 Honest ML Gate")
+    ap = argparse.ArgumentParser(description="Aether-Helix Tier-1 Reality Parity, R8 TLSident Matrix & Tier-2 Honest ML Gate")
     ap.add_argument("--parity", type=Path, default=DEFAULT_PARITY, help="Path to reality_parity_v811.json")
     ap.add_argument("--report", type=Path, default=DEFAULT_REPORT, help="Path to v811_honest_dpi_report.json")
+    ap.add_argument("--tlsident-matrix", type=Path, default=DEFAULT_TLSIDENT_MATRIX, help="Path to tlsident_matrix_v821.json")
+    ap.add_argument(
+        "--check-tlsident",
+        action="store_true",
+        help="Validate R8 multi-stack TLSident parity matrix even in --static-only mode",
+    )
     ap.add_argument(
         "--require-anti-ml",
         action="store_true",
         help="Fail with exit code 1 if post-handshake anti-ML indistinguishability is not empirically proven",
     )
-    ap.add_argument("--static-only", action="store_true", help="Run only static JA4T check (for offline CI without live donor)")
+    ap.add_argument("--static-only", action="store_true", help="Run only static JA4T check (and R8 matrix if --check-tlsident)")
     args = ap.parse_args()
 
     if args.static_only:
@@ -117,7 +161,23 @@ def main() -> None:
         if viols:
             for v in viols:
                 print(f"  VIOLATION: {v}")
-        sys.exit(0 if clean else 1)
+        ok = clean
+        if args.check_tlsident:
+            if not args.tlsident_matrix.exists():
+                print(f"[R8 TLSident Matrix] FAIL: missing {args.tlsident_matrix}")
+                ok = False
+            else:
+                mat = json.loads(args.tlsident_matrix.read_text(encoding="utf-8"))
+                mat_ok, mat_res = evaluate_tlsident_matrix(mat)
+                print(
+                    f"[R8 TLSident Matrix] {'PASS' if mat_ok else 'FAIL'} "
+                    f"({mat_res['passed_stacks']}/{mat_res['total_stacks']} stacks, "
+                    f"goroutine_delta={mat_res['goroutine_delta_after_50_probes']:+d})"
+                )
+                for fmsg in mat_res["failures"]:
+                    print(f"  FAILURE: {fmsg}")
+                ok = ok and mat_ok
+        sys.exit(0 if ok else 1)
 
     if not args.parity.exists():
         print(f"ERROR: Missing parity file: {args.parity}", file=sys.stderr)
@@ -150,8 +210,24 @@ def main() -> None:
     else:
         print(f"\n[Tier 2] No ML report found at {args.report} (skipped unless --require-anti-ml)")
 
-    overall_ok = tier1_ok and (tier2_ok if args.require_anti_ml else True)
-    print(f"\n=== CI GATE RESULT: {'PASS' if overall_ok else 'FAIL'} (tier1={tier1_ok}, tier2_anti_ml={tier2_ok}, require_anti_ml={args.require_anti_ml}) ===")
+    tlsident_ok = True
+    if args.tlsident_matrix.exists():
+        mat = json.loads(args.tlsident_matrix.read_text(encoding="utf-8"))
+        tlsident_ok, mat_res = evaluate_tlsident_matrix(mat)
+        print("\n=== [Tier 1b] R8 Multi-Stack TLSident Parity Matrix ===")
+        print(
+            f"  Stacks: {mat_res['passed_stacks']}/{mat_res['total_stacks']} PASS | "
+            f"50-probe goroutine delta: {mat_res['goroutine_delta_after_50_probes']:+d} | "
+            f"Gate: {'PASS' if tlsident_ok else 'FAIL'}"
+        )
+        for fmsg in mat_res["failures"]:
+            print(f"  FAILURE: {fmsg}")
+    elif args.check_tlsident:
+        tlsident_ok = False
+        print(f"\n[Tier 1b] R8 TLSident Matrix FAIL: missing {args.tlsident_matrix}")
+
+    overall_ok = tier1_ok and tlsident_ok and (tier2_ok if args.require_anti_ml else True)
+    print(f"\n=== CI GATE RESULT: {'PASS' if overall_ok else 'FAIL'} (tier1={tier1_ok}, tlsident_r8={tlsident_ok}, tier2_anti_ml={tier2_ok}, require_anti_ml={args.require_anti_ml}) ===")
     sys.exit(0 if overall_ok else 1)
 
 

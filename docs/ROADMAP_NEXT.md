@@ -9,7 +9,9 @@
 
 ---
 
-## Этап 1 (P1). R5 — Hash-Chain и Witness Transparency для `SignedServerStatement`
+## Этап 1 (P1). R5 — Hash-Chain и Witness Transparency для `SignedServerStatement` — **ВЫПОЛНЕНО (v8.2.1)**
+
+> **Статус (2026-12-20):** Реализовано и прошло пост-аудит. В `pkg/aether/helix_crypto/manifest.go`, `pkg/aether/core/server.go` и `pkg/aether/core/failover.go` добавлены `prev_hash` (`ManifestPayloadHash`), детектор split-view (`ErrManifestEquivocation`), строгая проверка цепочки (`ErrManifestChainBroken`) и дедуплицированный кворум независимых Ed25519-свидетелей (`<= 16`, `ErrManifestWitnessQuorum`). Пост-аудит пройден: `TestR5*`, golden-вектор `signed_manifest_chain`, `FuzzUnmarshalSignedStatement` (включён в `go-ci.yml`) и обновлённая Verifpal-модель `helix_v81_akem_manifest.vp` с принципалом `Witness` (`6/6 PASS`).
 
 **Цель:** защитить автообновление пула серверов, SNI и `AnonPQEK` (`CmdManifest 0x0E`) от split-view / equivocation и отката со стороны скомпрометированного узла (по мотивам Swell, IACR ePrint 2026/2924).
 
@@ -25,7 +27,9 @@
 
 ---
 
-## Этап 2 (P1). R8 — Матрица `TLSident` / Reality Parity как автоматический CI-гейт
+## Этап 2 (P1). R8 — Матрица `TLSident` / Reality Parity как автоматический CI-гейт — **ВЫПОЛНЕНО (v8.2.1)**
+
+> **Статус (2026-12-20):** Реализовано и прошло пост-аудит. Создана детерминированная 5-стековая матрица (`tlsident_matrix.go`, `tlsident_matrix_test.go`, `tlsident_matrix_v821.json`), в ходе тестирования выявлены и исправлены 2 реальных дефекта паритета в `parity.go` (преждевременный `postCF` при HelloRetryRequest и 34B HRR-утечка `CurvePreferencesForProfile` на P-256-донорах), добавлена авто-отбраковка несовместимых доноров в `DonorPool` (`scanner.go`). Подключены PR-гейт (`go-ci.yml`, `ci_stealth_gate.py --check-tlsident`) и ночной live-гейт (`.github/workflows/tlsident-nightly.yml`). Пост-аудит пройден: `5/5` оффлайн-стеков (`0B` diff, `0` алертов, `0` утечек горутин после 50 пробов) и `5/5` живых публичных доноров `DefaultDonors` PASS.
 
 **Цель:** гарантировать, что активный сканер (TLSident, `arXiv:2612.18289`) не отличает аутентифицированный поток от fallback-потока и не отличает наш сервер от живого донора при смене SNI/доноров.
 

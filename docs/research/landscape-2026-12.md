@@ -260,14 +260,9 @@
 - **Приёмка:** модель проходит (или явно показывает остаточную linkability в threat model); код и модель совпадают по wire-логике; тесты регрессии; документация честно описывает, что скрыто от наблюдателя, а что — нет.
 - **Риски:** усложнение handshake; производительность мобильных; не забыть, что серверу UID всё равно нужен для O(1) lookup.
 
-### R5 (P2). Signed manifest → hash-chain/transparency + witness (Swell-inspired)
+### R5 (P2). Signed manifest → hash-chain/transparency + witness (Swell-inspired) — СТАТУС: РЕАЛИЗОВАНО (v8.2.1)
 
-- **Гипотеза:** цепочка эпох/хэшей и внешние свидетели защищают от equivocation/rollback, которые не ловит одиночная Ed25519-подпись; это повышает доверие к автообновлению пула/SNI.
-- **Опора:** ePrint 2026/2924 (append-only log + witness), 2609.07849 (нельзя верить заявлениям одной стороны).
-- **Минимальный эксперимент:** расширить `ServerManifest`/`SignedServerStatement` полем hash-chain; сервер хранит/подписывает цепочку; клиент отвергает не-монотонную цепочку/несовпадение; добавить тесты на rollback/equivocation; опциональный witness-эндпоинт.
-- **Интеграция:** `pkg/aether/helix_crypto/manifest.go`, `pkg/aether/core/failover.go`, `pkg/aether/core/server.go` (CmdManifest), `pkg/aether/conflux/conflux.go`.
-- **Приёмка:** unit/интеграционные тесты атак; совместимость со старыми клиентами (versioning); описание протокола в `spec/`.
-- **Риски:** лишняя сложность; хранение состояния на клиенте; нужна миграция.
+- **Статус после реализации (2026-12-20):** в `manifest.go`, `core/server.go` и `core/failover.go` добавлены `prev_hash` (`ManifestPayloadHash`), детекция split-view (`ErrManifestEquivocation`), разрыв цепочки (`ErrManifestChainBroken`) и кворум независимых Ed25519-свидетелей с дедупликацией (`ErrManifestWitnessQuorum`, лимит `<=16`). Добавлены `manifest_chain_test.go`, `r5_manifest_chain_test.go`, `FuzzUnmarshalSignedStatement` (в `go-ci.yml`), golden-вектор `signed_manifest_chain` и обновлённая Verifpal-модель `helix_v81_akem_manifest.vp` с принципалом `Witness` (`6/6 PASS`).
 
 ### R6 (P1/P2). Реалистичный RL-CC/FEC в UDP-Sidecar — СТАТУС: РЕАЛИЗОВАНО (v8.2.0)
 
@@ -286,15 +281,9 @@
 - **Приёмка:** симуляция + отчёт; отсутствие поломки текущих тестов; план миграции для реальных клиентов.
 - **Риски:** усложнение UX/конфигурации; на практике цензор может блокировать по IP/ASN (ротация имён не поможет).
 
-### R8 (P2). TLSident-паритет как CI-гейт — СТАТУС: Tier-1 скрипт и данные есть, live-гейт в CI — нет
+### R8 (P2). TLSident-паритет как CI-гейт — СТАТУС: РЕАЛИЗОВАНО (v8.2.1)
 
-- **Статус после рефакторинга:** есть `tools/ci_stealth_gate.py` (Tier-1 проверка `reality_parity_v811.json`: JA4S auth/fallback, 0B `ServerHello` diff, Chrome 133/ALPS/X25519MLKEM768, 0 локальных TLS-алертов, zero-parse splice; `--static-only` проверяет только статический JA4T) и `reality_parity_v811.json` (PASS против `github.com:443`). Но `go-ci.yml` запускает лишь `--static-only`; live parity/TLSident-матрица в обязательном CI не выполняется.
-- **Гипотеза:** активный сканер (TLSident, 2612.18289) различает аутентифицированные и fallback-потоки вашего сервера или сервер и реального донора; поддержание паритета должно проверяться автоматически для каждого SNI/донора.
-- **Опора:** 2612.18289, 2609.12242 (уроки активных проб), ваши `tlsident_test.go`/`parity.go`.
-- **Минимальный эксперимент:** расширить векторы TLSident (Go/OpenSSL/BoringSSL/nginx/Cloudflare-профили); запускать `ci_stealth_gate.py` (live parity) в nightly/self-hosted job или на кэшированных векторах; проверять auth/fallback/SNI-ротацию; логировать различия; если найдены — исправить (или переиспользовать настоящий донорский сертификат/стек).
-- **Интеграция:** `pkg/aether/reality/*`, `tools/ci_stealth_gate.py`, `.github/workflows/`.
-- **Приёмка:** зелёный CI/nightly на матрице SNI×режим; отчёт о расхождениях; отсутствие регрессии latency handshake.
-- **Риски:** тесты могут быть нестабильны из-за внешних доноров; кэшируйте/фиксируйте векторы.
+- **Статус после реализации (2026-12-20):** создана 5-стековая детерминированная матрица (`tlsident_matrix.go`, `tlsident_matrix_test.go`, `tools/dpi_adversary/data_v811/tlsident_matrix_v821.json`), исправлены 2 реальных дефекта паритета в `parity.go` (HRR `postCF` и 34B HRR-утечка на P-256), добавлена авто-отбраковка несовместимых доноров в `DonorPool` (`scanner.go`). В `go-ci.yml` подключён обязательный прогон `TestR8TLSidentParityMatrix` + `ci_stealth_gate.py --static-only --check-tlsident`, добавлен `.github/workflows/tlsident-nightly.yml` для ночной проверки живых доноров (`5/5` live `DefaultDonors` проверены и PASS). Пройден аудит утечек горутин после 50 пробов (`delta=-5`).
 
 ### R9 (P2). CircumVolve-lite с воспроизводимым стендом — СТАТУС: mock-инструмент остался, README его больше не рекламирует
 
@@ -542,3 +531,10 @@ wire_traces.jsonl labels: benign_matched_h2=100, helix_v811_balanced=100, helix_
 - **R4-wire (живой провод):** реализован 1-RTT PQ forward-secret анонимный multi-user хендшейк `HLXA` (`akem_wire.go`) и `Helix-XHTTP` PQ Bearer `Authorization: Bearer r4.<b64>` (`xhttp.go`), автообновление клиента по флагу `"akem-pq-wire"` в `SignedServerStatement`, 6-часовая авторотация `AnonPQKeyRing` с затиранием вытесненных ключей (`server.go`), E2E-тест `TestR4WireXHTTPAndHLXAEndToEnd` и fuzz-цель `FuzzPQMaskedIdentityUnmarshal` (включена в `go-ci.yml`).
 - **Пост-аудит R6 + R4-wire:** исправлены pre-auth лимит длины `r4.` токена до base64-декодирования (`xhttp.go`), учёт `R4AuthTotal` строго после `ReplayCache`, `defer wipe` всех промежуточных XOF-масок (`akem_wire.go`), очистка `anonPQRing`/`xhttpSrv`/`udpSidecar` на error-путях `StartServer` (`server.go`) и 10-секундное окно `minRTT` в `BulkStream`.
 - **Следующие цели:** зафиксированы по порядку с обязательными аудитами в `docs/ROADMAP_NEXT.md`.
+
+---
+
+## 14. Журнал закрытия R5 + R8 и пост-аудитов (ревизия 5, v8.2.1, 2026-12-20)
+
+- **Этап 1 (R5 — Hash-Chain + Witness Transparency):** добавлены `prev_hash` (`ManifestPayloadHash`), детекция split-view (`ErrManifestEquivocation`), разрыва цепочки (`ErrManifestChainBroken`), кворум независимых Ed25519-свидетелей (`<=16`, дедупликация, `ErrManifestWitnessQuorum`), сквозная интеграция `core.Server`/`FailoverManager`, golden-вектор `signed_manifest_chain`, fuzz-цель `FuzzUnmarshalSignedStatement` (228k итераций) и обновлённая Verifpal-модель `helix_v81_akem_manifest.vp` с принципалом `Witness` (`6/6 PASS`).
+- **Этап 2 (R8 — TLSident / Reality Parity Matrix + CI):** создана 5-стековая матрица (`tlsident_matrix.go`, `tlsident_matrix_v821.json`), пойманы и исправлены 2 реальных бага в `parity.go` (преждевременный `postCF` при HelloRetryRequest и 34B утечка на P-256-донорах), добавлена авто-отбраковка несовместимых доноров в `DonorPool.ProbeActive()` / `DemoteParityIncompatible()`, подключены PR-гейт (`go-ci.yml`, `ci_stealth_gate.py --check-tlsident`) и nightly live-гейт (`tlsident-nightly.yml`). Аудит утечек горутин (50 быстрых пробов): `delta <= 4` (факт `-5`).

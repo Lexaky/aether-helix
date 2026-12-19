@@ -1,0 +1,32 @@
+name: Nightly Live TLSident & Reality Parity Gate (R8)
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+jobs:
+  live-tlsident-parity:
+    name: Live Donor Pool & Tier-1 Reality Parity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run offline R8 multi-stack TLSident parity matrix & leak audit
+        run: go test -v -race -run TestR8TLSidentParityMatrix ./pkg/aether/reality
+
+      - name: Probe live DefaultDonors pool for 0x1301/JA4S parity
+        env:
+          AETHER_LIVE_TLSIDENT: "1"
+        run: go test -v -run TestR8LiveDonorPoolParity ./pkg/aether/reality
+
+      - name: Capture live Tier-1 Reality parity against github.com:443
+        run: go run ./tools/dpi_adversary/capture -mode parity -out /tmp/parity_nightly
+
+      - name: Enforce Tier-1 Reality Parity & R8 TLSident Matrix gate
+        run: python3 tools/ci_stealth_gate.py --parity /tmp/parity_nightly/reality_parity_v811.json --check-tlsident

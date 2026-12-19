@@ -13,7 +13,7 @@
 
 - **[docs/spec/WIRE_FORMAT.md](docs/spec/WIRE_FORMAT.md)** — байтовый формат `HLX9` / `HLC9` / `HLR6`, фрейминг `H14`, Bellare-Hoang `CTX` (`CMT-4`), `SPQR v2`, R4 PQ-FS `maskedUID`, Conflux `opAttachV2` / `CmdManifest`.
 - **[docs/spec/THREAT_MODEL.md](docs/spec/THREAT_MODEL.md)** — модель угроз, границы доверия и явный список ограничений (включая границу между R4 PQ-FS `maskedUID` и классическим 32B Reality `SessionID`).
-- **[docs/spec/test_vectors.json](docs/spec/test_vectors.json)** — детерминированные hex-тест-векторы (11 групп, автоматически проверяются `TestSpecGoldenVectors` в CI).
+- **[docs/spec/test_vectors.json](docs/spec/test_vectors.json)** — детерминированные hex-тест-векторы (12 групп, включая R4 PQ-AKEM и R5 hash-chain/witness манифест, автоматически проверяются `TestSpecGoldenVectors` в CI).
 - **[docs/spec/OPERATIONS.md](docs/spec/OPERATIONS.md)** — развёртывание `systemd`, `users.json`, ротация ключей, Caddy/Nginx/Cloudflare CDN для `XHTTP`.
 - **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** — воспроизводимые замеры рукопожатий, пропускной способности и BWO (`tools/bench/run_benchmarks.ps1`).
 - **[docs/formal/README.md](docs/formal/README.md)** — символьные модели Verifpal 1.6.9, ProVerif и Tamarin.
@@ -63,7 +63,8 @@
 
 ## CI и формальная верификация
 
-- **[.github/workflows/go-ci.yml](.github/workflows/go-ci.yml)**: `go vet`, сборка всех 3 продакшн-бинарей (Linux server, Windows PC, Android arm64 core), `go test -race`, 5 fuzz smoke-тестов (`FuzzHelixFrameDecode`, `FuzzSPQRShardDecode`, `FuzzPQMaskedIdentityUnmarshal`, `FuzzParseClientHello`, `FuzzVerifySessionID`), `govulncheck`, статическая проверка `JA4T`.
+- **[.github/workflows/go-ci.yml](.github/workflows/go-ci.yml)**: `go vet`, сборка всех 3 продакшн-бинарей (Linux server, Windows PC, Android arm64 core), `go test -race`, 6 fuzz smoke-тестов (`FuzzHelixFrameDecode`, `FuzzSPQRShardDecode`, `FuzzPQMaskedIdentityUnmarshal`, `FuzzUnmarshalSignedStatement`, `FuzzParseClientHello`, `FuzzVerifySessionID`), 5-стековая матрица R8 `TestR8TLSidentParityMatrix`, `govulncheck`, статическая проверка `JA4T` + `--check-tlsident`.
+- **[.github/workflows/tlsident-nightly.yml](.github/workflows/tlsident-nightly.yml)**: ночная live-проверка паритета `DefaultDonors` и Tier-1 `Reality` против живых доноров.
 - **[.github/workflows/formal-verify.yml](.github/workflows/formal-verify.yml)**: запускает все **6 моделей Verifpal 1.6.9** (`30/30` символьных запросов, включая `helix_v81_akem_privacy.vp` с `phase[1]` CRQC + `leaks sk_s`) и **ProVerif** (`helix_v76.pv`). Ограничения символьных моделей (идеализация фрейминга и классическая граница 32B Reality `SessionID`) явно описаны в [docs/formal/README.md](docs/formal/README.md) и [docs/spec/THREAT_MODEL.md](docs/spec/THREAT_MODEL.md).
 
 ---

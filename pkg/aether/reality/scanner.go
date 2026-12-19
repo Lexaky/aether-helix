@@ -713,19 +713,59 @@ func (p *DonorPool) ProbeActive() (*DonorProfile, bool) {
 	}
 	p.mu.Lock()
 	now := p.nowFn()
+	parityOK := pr.IsServerParityCompatible()
+	hasAlternate := len(p.entries) > 1
 	if idx < len(p.entries) && p.entries[idx].Addr == eAddr {
 		e := p.entries[idx]
 		e.Profile = pr
-		e.ParityCompatible = pr.IsServerParityCompatible()
-		e.Healthy = true
-		e.Failures = 0
-		e.failureTimes = nil
-		e.CooldownUntil = time.Time{}
-		e.LastError = nil
+		e.ParityCompatible = parityOK
 		e.LastProbedAt = now
+		if parityOK {
+			e.Healthy = true
+			e.Failures = 0
+			e.failureTimes = nil
+			e.CooldownUntil = time.Time{}
+			e.LastError = nil
+		} else {
+			// R8: Automatically demote active donor whose TLS stack broke 0x1301/JA4S parity!
+			e.Healthy = !hasAlternate
+			e.LastError = fmt.Errorf("donor %s broke TLS 1.3 0x1301/JA4S parity (cipher=0x%04x coalesced=%v)", eAddr, pr.CipherSuite, pr.CoalescedFlight)
+			if hasAlternate {
+				e.CooldownUntil = now.Add(p.cooldownBase)
+			}
+		}
 	}
 	p.mu.Unlock()
+	if !parityOK && hasAlternate {
+		return pr, false
+	}
 	return pr, true
+}
+
+// DemoteParityIncompatible marks addr as parity-incompatible, puts it in cooldown, and returns true
+// if addr is the currently active donor and alternate pool candidates exist (R8).
+func (p *DonorPool) DemoteParityIncompatible(addr string, reason error) bool {
+	if p == nil {
+		return false
+	}
+	key := strings.ToLower(strings.TrimSpace(addr))
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := p.nowFn()
+	for i, e := range p.entries {
+		if strings.ToLower(e.Addr) == key {
+			e.ParityCompatible = false
+			e.Healthy = false
+			if reason != nil {
+				e.LastError = reason
+			} else {
+				e.LastError = errors.New("donor parity incompatible")
+			}
+			e.CooldownUntil = now.Add(p.cooldownBase)
+			return i == p.activeIdx && len(p.entries) > 1
+		}
+	}
+	return false
 }
 
 // ProbeAndSelectInitial probes pool candidates starting from the primary entry (index 0) and
