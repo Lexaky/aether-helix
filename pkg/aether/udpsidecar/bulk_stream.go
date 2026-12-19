@@ -38,21 +38,27 @@ type bulkTxSlot struct {
 	oooHints int
 }
 
-// BulkConfig tunes the Brutal-like reliable UDP bulk stream.
+// BulkConfig tunes the Brutal/Olympus-paced reliable UDP bulk stream.
 type BulkConfig struct {
-	TargetMbps int  // Target send throughput in Mbps (e.g. 50 or 100)
-	EnableFEC  bool // Enable adaptive GF(2^8) proactive parity shards
+	TargetMbps    int  // Target send throughput in Mbps (e.g. 50 or 100)
+	EnableFEC     bool // Enable adaptive Hybrid GF(2^8) Block + SW-RLNC proactive parity
+	DisableRLCC   bool // Optional: force legacy fixed Brutal formula instead of Olympus RL-CC
+	DisableSWRLNC bool // Optional: force legacy block-only FEC instead of Hybrid SW-RLNC
 }
 
 // BulkStream implements a lossless, ordered io.ReadWriteCloser over an unreliable UDP packet transport
-// using Brutal CC pacing, Selective Repeat SACK, and adaptive GF(2^8) FEC.
+// using Olympus RL-CC (or Brutal) pacing, Selective Repeat SACK, and Hybrid Block + SW-RLNC FEC.
 type BulkStream struct {
-	flowID     uint32
-	sendRaw    func(pktType byte, flowID, subSeq uint32, payload []byte) error
-	targetBps  float64
-	enableFEC  bool
-	fecEnc     *fecEncoder
-	fecDec     *fecDecoder
+	flowID        uint32
+	sendRaw       func(pktType byte, flowID, subSeq uint32, payload []byte) error
+	targetBps     float64
+	enableFEC     bool
+	disableSWRLNC bool
+	fecEnc        *fecEncoder
+	fecDec        *fecDecoder
+	hybridFEC     *HybridFECController
+	rlncDec       *SWRLNCDecoder
+	rlcc          *OlympusController
 
 	// TX state
 	txMu          sync.Mutex
@@ -60,8 +66,11 @@ type BulkStream struct {
 	nextTxSeq     uint32 // starts at 1
 	txBase        uint32 // oldest unacked seq
 	unacked       map[uint32]*bulkTxSlot
-	lossPermille  atomic.Int32 // 0..350 (0%..35% clamped Brutal loss compensation)
+	lossPermille  atomic.Int32 // 0..350 (0%..35% clamped loss telemetry)
 	srttUs        atomic.Int64 // smoothed RTT in microseconds
+	minRTTUs      atomic.Int64 // running minimum RTT in microseconds
+	rlPacingMilli atomic.Int64 // Olympus RL-CC pacing multiplier * 1000 (default 1000)
+	rlccActive    atomic.Bool  // true once Olympus RL-CC has stepped on live ACK telemetry
 	paceNextNs    int64
 
 	// RX state
@@ -96,28 +105,45 @@ func NewBulkStream(flowID uint32, cfg BulkConfig, sendRaw func(pktType byte, flo
 		mbps = 500
 	}
 	bs := &BulkStream{
-		flowID:    flowID,
-		sendRaw:   sendRaw,
-		targetBps: float64(mbps) * 1_000_000.0 / 8.0,
-		enableFEC: cfg.EnableFEC,
-		fecEnc:    newFECEncoder(6),
-		fecDec:    newFECDecoder(256),
-		nextTxSeq: 1,
-		txBase:    1,
-		unacked:   make(map[uint32]*bulkTxSlot, 128),
-		rxNext:    1,
-		rxOOO:     make(map[uint32][]byte, 128),
-		closed:    make(chan struct{}),
+		flowID:        flowID,
+		sendRaw:       sendRaw,
+		targetBps:     float64(mbps) * 1_000_000.0 / 8.0,
+		enableFEC:     cfg.EnableFEC,
+		disableSWRLNC: cfg.DisableSWRLNC,
+		fecEnc:        newFECEncoder(6),
+		fecDec:        newFECDecoder(256),
+		hybridFEC:     NewHybridFECController(),
+		rlncDec:       NewSWRLNCDecoder(256),
+		nextTxSeq:     1,
+		txBase:        1,
+		unacked:       make(map[uint32]*bulkTxSlot, 128),
+		rxNext:        1,
+		rxOOO:         make(map[uint32][]byte, 128),
+		closed:        make(chan struct{}),
+	}
+	if !cfg.DisableRLCC {
+		bs.rlcc = NewOlympusController()
 	}
 	bs.srttUs.Store(60_000) // initial 60ms SRTT estimate
+	bs.rlPacingMilli.Store(1000)
 	bs.txCond = sync.NewCond(&bs.txMu)
 	bs.rxCond = sync.NewCond(&bs.rxMu)
 	go bs.maintenanceLoop()
 	return bs
 }
 
-// EffectiveRateBps returns the current Brutal-compensated pacing rate in bytes/sec.
+// EffectiveRateBps returns the current Olympus RL-CC (or cold-start Brutal) pacing rate in bytes/sec.
 func (b *BulkStream) EffectiveRateBps() float64 {
+	if b.rlcc != nil && b.rlccActive.Load() {
+		mult := float64(b.rlPacingMilli.Load()) / 1000.0
+		if mult < 0.35 {
+			mult = 0.35
+		}
+		if mult > 1.50 {
+			mult = 1.50
+		}
+		return b.targetBps * mult
+	}
 	loss := float64(b.lossPermille.Load()) / 1000.0
 	if loss < 0 {
 		loss = 0
@@ -130,6 +156,14 @@ func (b *BulkStream) EffectiveRateBps() float64 {
 		mult = 1.5
 	}
 	return b.targetBps * mult
+}
+
+// FECMode returns the currently active Hybrid Block / SW-RLNC FEC regime.
+func (b *BulkStream) FECMode() HybridFECMode {
+	if b == nil || b.hybridFEC == nil {
+		return HybridFECModeOff
+	}
+	return b.hybridFEC.Mode()
 }
 
 func (b *BulkStream) paceWait(pktBytes int) error {
@@ -209,18 +243,29 @@ func (b *BulkStream) Write(p []byte) (int, error) {
 		}
 		b.PktsSent.Add(1)
 
-		// Proactive adaptive GF(2^8) FEC when enabled and peer reports loss >= 2% (or initial warm block).
+		// Proactive Hybrid GF(2^8) Block / SW-RLNC FEC (arXiv:2610.28097 + 2610.35649).
 		if b.enableFEC {
-			lp := b.lossPermille.Load()
-			if lp >= 20 {
-				if lp >= 100 {
-					b.fecEnc.SetGroupSize(4)
-				} else {
-					b.fecEnc.SetGroupSize(6)
+			if !b.disableSWRLNC && b.hybridFEC != nil {
+				if isRLNC, gid, repair, ready := b.hybridFEC.OnSourceSent(seq, chunk); ready {
+					_ = b.paceWait(len(repair) + wireHeaderLen + aeadTagLen)
+					if isRLNC {
+						_ = b.sendRaw(pktBulkRLNC, b.flowID, gid, repair)
+					} else {
+						_ = b.sendRaw(pktBulkFEC, b.flowID, gid, repair)
+					}
 				}
-				if gid, parity, ready := b.fecEnc.AddData(seq, chunk); ready {
-					_ = b.paceWait(len(parity) + wireHeaderLen + aeadTagLen)
-					_ = b.sendRaw(pktBulkFEC, b.flowID, gid, parity)
+			} else {
+				lp := b.lossPermille.Load()
+				if lp >= 20 {
+					if lp >= 100 {
+						b.fecEnc.SetGroupSize(4)
+					} else {
+						b.fecEnc.SetGroupSize(6)
+					}
+					if gid, parity, ready := b.fecEnc.AddData(seq, chunk); ready {
+						_ = b.paceWait(len(parity) + wireHeaderLen + aeadTagLen)
+						_ = b.sendRaw(pktBulkFEC, b.flowID, gid, parity)
+					}
 				}
 			}
 		}
@@ -258,6 +303,13 @@ func (b *BulkStream) HandlePacket(pkt Packet) {
 				b.onDataPacket(seq, rec)
 			}
 		}
+	case pktBulkRLNC:
+		if b.rlncDec != nil {
+			for _, rp := range b.rlncDec.AddCoded(pkt.Payload) {
+				b.FECRecovered.Add(1)
+				b.onDataPacket(rp.Seq, rp.Data)
+			}
+		}
 	case pktBulkACK:
 		b.onAckPacket(pkt.Payload)
 	case pktBulkClose:
@@ -275,6 +327,10 @@ func (b *BulkStream) onDataPacket(seq uint32, data []byte) {
 	if b.fecDec != nil {
 		b.fecDec.RecordData(seq, data)
 	}
+	var cascaded []RecoveredPacket
+	if b.rlncDec != nil {
+		cascaded = b.rlncDec.AddSource(seq, data)
+	}
 	b.PktsRecv.Add(1)
 	b.ackDirty.Store(true)
 
@@ -289,6 +345,10 @@ func (b *BulkStream) onDataPacket(seq uint32, data []byte) {
 
 	if seq < b.rxNext {
 		b.rxMu.Unlock()
+		for _, rp := range cascaded {
+			b.FECRecovered.Add(1)
+			b.onDataPacket(rp.Seq, rp.Data)
+		}
 		return
 	}
 	if seq == b.rxNext {
@@ -303,7 +363,17 @@ func (b *BulkStream) onDataPacket(seq uint32, data []byte) {
 			_, _ = b.rxReady.Write(nextChunk)
 			b.rxNext++
 		}
+		rxFloor := b.rxNext
 		b.rxCond.Broadcast()
+		b.rxMu.Unlock()
+		if b.rlncDec != nil {
+			b.rlncDec.AdvanceDeliveryFloor(rxFloor)
+		}
+		for _, rp := range cascaded {
+			b.FECRecovered.Add(1)
+			b.onDataPacket(rp.Seq, rp.Data)
+		}
+		return
 	} else if len(b.rxOOO) < bulkMaxWindowPkts*2 {
 		if _, dup := b.rxOOO[seq]; !dup {
 			cp := make([]byte, len(data))
@@ -312,6 +382,10 @@ func (b *BulkStream) onDataPacket(seq uint32, data []byte) {
 		}
 	}
 	b.rxMu.Unlock()
+	for _, rp := range cascaded {
+		b.FECRecovered.Add(1)
+		b.onDataPacket(rp.Seq, rp.Data)
+	}
 }
 
 func (b *BulkStream) buildAckPayload() []byte {
@@ -363,6 +437,15 @@ func (b *BulkStream) onAckPacket(payload []byte) {
 				if rttUs > 0 {
 					cur := b.srttUs.Load()
 					b.srttUs.Store((cur*7 + rttUs) / 8)
+					for {
+						m := b.minRTTUs.Load()
+						if m > 0 && rttUs >= m {
+							break
+						}
+						if b.minRTTUs.CompareAndSwap(m, rttUs) {
+							break
+						}
+					}
 				}
 			}
 			delete(b.unacked, seq)
@@ -402,6 +485,35 @@ func (b *BulkStream) onAckPacket(payload []byte) {
 	}
 	b.txCond.Broadcast()
 	b.txMu.Unlock()
+
+	// Update Olympus RL-CC & Hybrid Block/SW-RLNC controller from ACK telemetry.
+	lossRate := float64(lossPM) / 1000.0
+	bursty := len(fastRetx) >= 2
+	var rlFec float64
+	var rlWin int
+	if b.rlcc != nil {
+		burstScore := 0.0
+		if bursty {
+			burstScore = 1.0
+		} else if len(fastRetx) == 1 {
+			burstScore = 0.5
+		}
+		act := b.rlcc.Step(CCState{
+			SRTTUs:        b.srttUs.Load(),
+			MinRTTUs:      b.minRTTUs.Load(),
+			LossRate:      lossRate,
+			Burstiness:    burstScore,
+			DeliveryRatio: 1.0 - lossRate,
+		})
+		b.rlPacingMilli.Store(int64(act.PacingMultiplier * 1000.0))
+		b.rlccActive.Store(true)
+		rlFec = act.FECRedundancy
+		rlWin = act.RLNCWindow
+	}
+	if b.hybridFEC != nil {
+		b.hybridFEC.AdvanceAck(cumAck)
+		b.hybridFEC.UpdateChannel(lossRate, bursty, rlFec, rlWin)
+	}
 
 	for _, slot := range fastRetx {
 		_ = b.sendRaw(pktBulkData, b.flowID, slot.seq, slot.data)

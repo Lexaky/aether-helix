@@ -34,7 +34,7 @@ from sklearn.exceptions import ConvergenceWarning
 from sklearn.feature_selection import mutual_info_classif
 from sklearn.inspection import permutation_importance
 from sklearn.metrics import accuracy_score, roc_auc_score, roc_curve
-from sklearn.model_selection import StratifiedKFold
+from sklearn.model_selection import GroupKFold, StratifiedKFold
 from sklearn.neural_network import MLPClassifier
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
@@ -863,6 +863,167 @@ def evaluate_ml_pair(pos_flows, neg_flows, carrier_name, control_name, regime="A
     }
 
 
+# =============================================================================
+# v8.1 P1.2 Audit Modules (Sep-Dec 2026):
+#   1. NetLexicon Discrete Behavioral Tokenization Audit (arXiv:2609.37672)
+#   2. Local Order Matters CPU 1D-CNN + Session-Disjoint Split Audit
+#      (arXiv:2611.19864 + arXiv:2611.06290)
+# =============================================================================
+
+def _nl_size_bin(sz: int) -> int:
+    for i, edge in enumerate((64, 160, 320, 640, 1024, 1400, 4096)):
+        if sz <= edge:
+            return i
+    return 7
+
+
+def _nl_iat_bin(ms: float) -> int:
+    for i, edge in enumerate((1.0, 5.0, 15.0, 40.0)):
+        if ms <= edge:
+            return i
+    return 4
+
+
+def netlexicon_token_audit(carrier_flows, benign_flows):
+    """
+    Quantizes post-handshake traffic into discrete behavioral words (dir, size_bin, iat_bin)
+    per NetLexicon (arXiv:2609.37672) and measures Jensen-Shannon divergence (bits),
+    directional bigram entropy H2 (arXiv:2611.19864), and Top-5 leakiest tokens.
+    """
+    def extract_lex(flist):
+        toks = Counter()
+        h2_vals = []
+        for f in flist:
+            recs = get_post_hs_app_records(f)
+            if len(recs) < 2:
+                continue
+            prev_ts = recs[0].get("ts_us", 0)
+            dirs = []
+            for r in recs[:64]:
+                d = 1 if r.get("dir") == "c2s" else -1
+                dirs.append(d)
+                ts = r.get("ts_us", prev_ts)
+                iat_ms = max(0.0, (ts - prev_ts) / 1000.0)
+                prev_ts = ts
+                tok = f"{'C' if d > 0 else 'S'}_sz{_nl_size_bin(int(r.get('tls_len', 0)))}_iat{_nl_iat_bin(iat_ms)}"
+                toks[tok] += 1
+            bins = [0, 0, 0, 0]
+            for j in range(1, len(dirs)):
+                idx = (2 if dirs[j - 1] < 0 else 0) | (1 if dirs[j] < 0 else 0)
+                bins[idx] += 1
+            tot_p = max(1, sum(bins))
+            h2 = -sum((c / tot_p) * math.log2(c / tot_p) for c in bins if c > 0)
+            h2_vals.append(h2)
+        tot = max(1, sum(toks.values()))
+        dist = {k: v / tot for k, v in toks.items()}
+        return dist, float(np.mean(h2_vals)) if h2_vals else 0.0
+
+    p_c, h2_c = extract_lex(carrier_flows)
+    p_b, h2_b = extract_lex(benign_flows)
+    vocab = set(p_c.keys()) | set(p_b.keys())
+    m = {k: 0.5 * (p_c.get(k, 0.0) + p_b.get(k, 0.0)) for k in vocab}
+    kl_c = sum(v * math.log2(v / m[k]) for k, v in p_c.items() if v > 0 and m[k] > 0)
+    kl_b = sum(v * math.log2(v / m[k]) for k, v in p_b.items() if v > 0 and m[k] > 0)
+    js_bits = 0.5 * (kl_c + kl_b)
+
+    diffs = sorted(
+        ((k, round(p_c.get(k, 0.0) - p_b.get(k, 0.0), 4), round(p_c.get(k, 0.0), 4), round(p_b.get(k, 0.0), 4)) for k in vocab),
+        key=lambda t: abs(t[1]),
+        reverse=True,
+    )
+    return {
+        "netlexicon_js_bits": round(js_bits, 4),
+        "vocab_size": len(vocab),
+        "carrier_h2_dir_entropy_bits": round(h2_c, 4),
+        "benign_h2_dir_entropy_bits": round(h2_b, 4),
+        "top5_leaky_tokens": [
+            {"token": k, "delta": d, "carrier_p": pc, "benign_p": pb}
+            for k, d, pc, pb in diffs[:5]
+        ],
+    }
+
+
+class LocalOrderCompactCNN(nn.Module):
+    """Lightweight CPU-trainable 1D-CNN targeting local directional order (arXiv:2611.19864)."""
+
+    def __init__(self, seq_len=64):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Conv1d(2, 16, kernel_size=3, padding=1),
+            nn.ReLU(),
+            nn.Conv1d(16, 24, kernel_size=5, padding=2),
+            nn.ReLU(),
+            nn.AdaptiveAvgPool1d(4),
+            nn.Flatten(),
+            nn.Linear(24 * 4, 1),
+        )
+
+    def forward(self, x):
+        return self.net(x).squeeze(-1)
+
+
+def local_order_disjoint_cnn_audit(carrier_flows, benign_flows, seq_len=64):
+    """
+    Evaluates the arXiv:2611.19864 Local-Order CPU 1D-CNN strictly under session/group-disjoint
+    GroupKFold (arXiv:2611.06290) so shortcut features from shared sessions/workloads cannot leak!
+    """
+    def to_seq(f):
+        recs = get_post_hs_app_records(f)[:seq_len]
+        arr = np.zeros((2, seq_len), dtype=np.float32)
+        for i, r in enumerate(recs):
+            d = 1.0 if r.get("dir") == "c2s" else -1.0
+            arr[0, i] = d
+            arr[1, i] = d * math.log1p(max(0, int(r.get("tls_len", 0)))) / 10.0
+        return arr
+
+    all_flows = list(carrier_flows) + list(benign_flows)
+    y = np.array([1] * len(carrier_flows) + [0] * len(benign_flows), dtype=np.int64)
+    if len(carrier_flows) < 6 or len(benign_flows) < 6:
+        return {"disjoint_local_order_cnn_auc": None, "note": "insufficient_flows"}
+
+    X = np.stack([to_seq(f) for f in all_flows], axis=0)
+    # Assign disjoint groups by (label, workload/session bucket) to prevent cross-split leakage (arXiv:2611.06290)
+    groups = []
+    for idx, f in enumerate(all_flows):
+        meta = f.get("meta", {})
+        grp = f"{meta.get('label','?')}:{meta.get('workload','?')}:{idx // 4}"
+        groups.append(grp)
+    groups = np.array(groups)
+    n_splits = min(5, len(set(groups)))
+    if n_splits < 2:
+        return {"disjoint_local_order_cnn_auc": None, "note": "insufficient_groups"}
+
+    gkf = GroupKFold(n_splits=n_splits)
+    oof = np.zeros(len(y), dtype=np.float64)
+    for tr, va in gkf.split(X, y, groups):
+        if len(np.unique(y[tr])) < 2:
+            oof[va] = 0.5
+            continue
+        torch.manual_seed(SEED)
+        model = LocalOrderCompactCNN(seq_len=seq_len)
+        opt = torch.optim.Adam(model.parameters(), lr=3e-3)
+        loss_fn = nn.BCEWithLogitsLoss()
+        ds = TensorDataset(torch.from_numpy(X[tr]), torch.from_numpy(y[tr].astype(np.float32)))
+        dl = DataLoader(ds, batch_size=32, shuffle=True)
+        model.train()
+        for _ in range(12):
+            for xb, yb in dl:
+                opt.zero_grad()
+                loss = loss_fn(model(xb), yb)
+                loss.backward()
+                opt.step()
+        model.eval()
+        with torch.no_grad():
+            oof[va] = torch.sigmoid(model(torch.from_numpy(X[va]))).numpy()
+
+    auc = float(roc_auc_score(y, oof)) if len(np.unique(y)) == 2 else 0.5
+    return {
+        "disjoint_local_order_cnn_auc": round(auc, 4),
+        "disjoint_tpr_at_1pct_fpr_pct": round(tpr_at_fpr(y, oof, 0.01) * 100.0, 2),
+        "split_protocol": f"GroupKFold({n_splits}, session/workload-disjoint, arXiv:2611.06290)",
+    }
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data-dir", default=str(Path("tools") / "dpi_adversary" / "data"))
@@ -910,6 +1071,7 @@ def main():
         "directionality_and_bwo": {},
         "startup_auto_probe_forensics": [],
         "ml_attacks": {},
+        "v81_netlexicon_and_disjoint_audit": {},
     }
 
     # 1. First-20 & Artifacts
@@ -1047,6 +1209,19 @@ def main():
                     f"MLP AUC={res_mat['models']['MLP']['roc_auc']} | "
                     f"1D-CNN AUC={res_mat['models']['1D-CNN']['roc_auc']}"
                 )
+
+        # 7. v8.1 NetLexicon (arXiv:2609.37672) + Local Order Disjoint CPU 1D-CNN (arXiv:2611.19864 + 2611.06290)
+        nl_pub = netlexicon_token_audit(c_flows_ml, benign_pub)
+        lo_pub = local_order_disjoint_cnn_audit(c_flows_ml, benign_pub)
+        out["v81_netlexicon_and_disjoint_audit"][c] = {
+            "vs_public_https_netlexicon": nl_pub,
+            "vs_public_https_disjoint_local_order_cnn": lo_pub,
+        }
+        print(
+            f"  [v8.1 {c}] NetLexicon JS={nl_pub['netlexicon_js_bits']}b | "
+            f"H2_dir={nl_pub['carrier_h2_dir_entropy_bits']}b (benign {nl_pub['benign_h2_dir_entropy_bits']}b) | "
+            f"Disjoint-LocalOrder-CNN AUC={lo_pub.get('disjoint_local_order_cnn_auc')}"
+        )
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)

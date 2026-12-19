@@ -1188,15 +1188,17 @@ func (e *ClientEngine) dialHelixLeg(cfg Config, preferred string) (io.ReadWriteC
 		}
 	}
 
-	for _, c := range order[2:] {
-		if runCtx.Err() != nil {
-			return nil, "", runCtx.Err()
+	if len(order) > 2 {
+		for _, c := range order[2:] {
+			if runCtx.Err() != nil {
+				return nil, "", runCtx.Err()
+			}
+			conn, err := e.dialSingleHelixCarrier(runCtx, cfg, c)
+			if err == nil {
+				return conn, c, nil
+			}
+			lastErr = err
 		}
-		conn, err := e.dialSingleHelixCarrier(runCtx, cfg, c)
-		if err == nil {
-			return conn, c, nil
-		}
-		lastErr = err
 	}
 	return nil, "", fmt.Errorf("all helix physical carriers failed: %w", lastErr)
 }
@@ -1449,7 +1451,65 @@ func (e *ClientEngine) ensureHelixContext(ctx context.Context) (*conflux.Session
 		close(fl.done)
 
 		if err == nil {
-			// Phase C: Optionally attach lightweight stateless Helix-UDP-Sidecar (LWO/CPS + GF256 FEC + Brutal bulk)
+			// v8.1: Install E2E Conflux control-plane extension handler for:
+			//   - CmdManifest (0x0E): Signed Server Statement (Swell ePrint 2026/2924) auto-updating pool/SNIs!
+			//   - CmdUDPMigrate (0x0F): Stork direct-UDP connection migration (arXiv:2610.06179) from Stage 2/3!
+			exitSpubB, _ := DecodeKey32(usedEp.EffectiveExitStaticPub(cfg))
+			exitPSK := usedEp.EffectiveExitPSK(cfg)
+			sess.SetControlExtensionHandler(func(targetSess *conflux.Session, cmd byte, payload []byte) {
+				switch cmd {
+				case conflux.CmdManifest:
+					stmt, uerr := helix_crypto.UnmarshalSignedStatement(payload)
+					if uerr != nil {
+						return
+					}
+					if applied, m, aerr := fm.ApplySignedManifest(stmt, exitSpubB); aerr == nil && applied {
+						e.Logf("Aether-Manifest v8.1 applied signed statement (epoch=%d, endpoints=%d, altSNIs=%d, caps=%v)",
+							m.Epoch, len(m.Endpoints), len(m.AltSNIs), m.Capabilities)
+					}
+				case conflux.CmdUDPMigrate:
+					if (!cfg.UDPFastPath && cfg.UDPBulkPacingMbps <= 0) || NormalizeStealthProfile(cfg.StealthProfile) == StealthDAITAMax {
+						return
+					}
+					offer, oerr := udpsidecar.UnmarshalMigrationOffer(payload)
+					if oerr != nil {
+						return
+					}
+					e.sessMu.Lock()
+					alreadyHealthy := e.udpSidecar != nil && e.udpSidecar.Healthy()
+					stillCurrent := e.stopGen.Load() == gen && e.helixSess == targetSess
+					e.sessMu.Unlock()
+					if !stillCurrent || alreadyHealthy {
+						return
+					}
+					mCtx, mCancel := context.WithTimeout(runCtx, 2*time.Second)
+					defer mCancel()
+					uc, rtt, merr := udpsidecar.AttachMigratedClient(mCtx, offer, targetSess, udpsidecar.ClientOptions{
+						ServerStaticPub: exitSpubB,
+						FallbackKey:     exitPSK,
+						EnableFEC:       true,
+						SendCPSWarmup:   true,
+					})
+					if merr != nil {
+						return
+					}
+					e.sessMu.Lock()
+					if e.stopGen.Load() != gen || e.helixSess != targetSess {
+						e.sessMu.Unlock()
+						_ = uc.Close()
+						return
+					}
+					if e.udpSidecar != nil {
+						_ = e.udpSidecar.Close()
+					}
+					e.udpSidecar = uc
+					e.sessMu.Unlock()
+					e.Logf("Stork v8.1 migrated UDP fast-path directly to Exit %s/udp (rtt=%dms, SW-RLNC+Olympus)",
+						offer.DirectAddr(), rtt.Milliseconds())
+				}
+			})
+
+			// Phase C: Optionally attach lightweight stateless Helix-UDP-Sidecar (LWO/CPS + SW-RLNC + Olympus bulk)
 			// on direct endpoints when enabled and NOT in DAITA-Max stealth profile!
 			wantUDP := (cfg.UDPFastPath || cfg.UDPBulkPacingMbps > 0) &&
 				NormalizeStealthProfile(cfg.StealthProfile) != StealthDAITAMax &&

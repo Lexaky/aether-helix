@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"crypto"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
@@ -12,6 +13,8 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/chacha20poly1305"
@@ -96,6 +99,11 @@ type Server struct {
 	anytlsSrv       *anytls_tcp.Server
 	Diag            *diag.Recorder
 	serverStaticPub []byte
+	manifestPub     ed25519.PublicKey
+	manifestPriv    ed25519.PrivateKey
+	manifestMu      sync.RWMutex
+	manifestWire    []byte
+	manifestEpoch   uint64
 	certPinHex      string
 	certPin         [32]byte
 	effectiveSNI    string
@@ -112,6 +120,50 @@ func (s *Server) ServerStaticPub() []byte {
 // ServerStaticPubB64 returns the base64url-encoded 32-byte server static public key (for aether:// spub=...).
 func (s *Server) ServerStaticPubB64() string {
 	return EncodeKey32(s.serverStaticPub)
+}
+
+// ManifestSignerPub returns the server's Ed25519 Signed Server Statement public key (ePrint 2026/2924).
+func (s *Server) ManifestSignerPub() ed25519.PublicKey {
+	if s == nil {
+		return nil
+	}
+	return append(ed25519.PublicKey(nil), s.manifestPub...)
+}
+
+// SignedManifestBytes returns the latest signed wire statement bytes pushed to clients on CmdManifest (0x0E).
+func (s *Server) SignedManifestBytes() []byte {
+	if s == nil {
+		return nil
+	}
+	s.manifestMu.RLock()
+	out := append([]byte(nil), s.manifestWire...)
+	s.manifestMu.RUnlock()
+	return out
+}
+
+// UpdateSignedManifest signs a fresh ServerManifest with monotonic Epoch+1 (Swell ePrint 2026/2924)
+// so new sessions automatically receive updated backup endpoints, AltSNIs, and XHTTP/UDP metadata.
+func (s *Server) UpdateSignedManifest(m helix_crypto.ServerManifest) ([]byte, error) {
+	if s == nil || len(s.manifestPriv) != ed25519.PrivateKeySize {
+		return nil, fmt.Errorf("server manifest signing key unavailable")
+	}
+	s.manifestMu.Lock()
+	defer s.manifestMu.Unlock()
+	if m.Epoch <= s.manifestEpoch {
+		m.Epoch = s.manifestEpoch + 1
+	}
+	m.ServerStaticPub = append([]byte(nil), s.serverStaticPub...)
+	stmt, err := helix_crypto.SignServerManifest(s.manifestPriv, m)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := stmt.Marshal()
+	if err != nil {
+		return nil, err
+	}
+	s.manifestEpoch = m.Epoch
+	s.manifestWire = raw
+	return append([]byte(nil), raw...), nil
 }
 
 // CertPinSHA256 returns the SHA-256 fingerprint of the server's outer Reality TLS SPKI pin.
@@ -410,8 +462,19 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 		HandleServerStreamFullWithOptions(st, "helix", rec, nil, proxyOpts)
 	})
 
-	// Phase C: Start lightweight zero-dependency Helix-UDP-Sidecar (LWO/CPS datagram fast-path + Brutal BulkStream).
+	// v8.1 P0.3 (Swell ePrint 2026/2924): Derive deterministic Ed25519 Signed Server Statement key
+	// from the server identity seed and prepare the initial Epoch=1 signed manifest!
+	manifestPub, manifestPriv, merr := helix_crypto.DeriveManifestSigningKey(seed)
+	if merr != nil {
+		srvCancel()
+		rec.Close()
+		return nil, fmt.Errorf("manifest key: %w", merr)
+	}
+	var srvRef atomic.Pointer[Server]
+
+	// Phase C: Start lightweight zero-dependency Helix-UDP-Sidecar (LWO/CPS + SW-RLNC + Olympus RL-CC + Stork).
 	var udpSidecarSrv *udpsidecar.Server
+	var udpSidecarActualPort uint16
 	if cfg.UDPSidecarPort >= 0 {
 		uPort := cfg.UDPSidecarPort
 		if uPort == 0 {
@@ -424,16 +487,42 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 			log.Printf("[Aether-UDP-Sidecar] disabled on :%d/udp (%v); TCP fallback active", uPort, uerr)
 		} else {
 			udpSidecarSrv = us
-			helixReg.SetSessionLifecycleHooks(
-				func(sess *conflux.Session, master [32]byte) {
-					_ = udpSidecarSrv.BindSession(sess, master)
-				},
-				func(sid [16]byte) {
-					udpSidecarSrv.UnbindSession(sid)
-				},
-			)
+			if ua, ok := us.Addr().(*net.UDPAddr); ok && ua.Port > 0 {
+				udpSidecarActualPort = uint16(ua.Port)
+			} else {
+				udpSidecarActualPort = uint16(uPort)
+			}
 		}
 	}
+
+	// Register session lifecycle hooks for UDP-Sidecar binding, Signed Server Statement push (CmdManifest),
+	// and Stork Direct-UDP Migration offer (CmdUDPMigrate, arXiv:2610.06179)!
+	helixReg.SetSessionLifecycleHooks(
+		func(sess *conflux.Session, master [32]byte) {
+			if udpSidecarSrv != nil {
+				_ = udpSidecarSrv.BindSession(sess, master)
+			}
+			// Push Signed Server Statement over E2E authenticated Conflux priority lane
+			if liveSrv := srvRef.Load(); liveSrv != nil {
+				if mw := liveSrv.SignedManifestBytes(); len(mw) > 0 {
+					_ = sess.SendControlExtension(conflux.CmdManifest, mw)
+				}
+			}
+			// Push Stork Direct-UDP Migration offer when Exit-VPS has a direct UDP-Sidecar listener!
+			if udpSidecarSrv != nil && strings.TrimSpace(cfg.PublicIP) != "" && udpSidecarActualPort > 0 {
+				if offer, oerr := udpsidecar.NewMigrationOffer(strings.TrimSpace(cfg.PublicIP), udpSidecarActualPort, 90*time.Second); oerr == nil {
+					if rawOffer, merr := offer.Marshal(); merr == nil {
+						_ = sess.SendControlExtension(conflux.CmdUDPMigrate, rawOffer)
+					}
+				}
+			}
+		},
+		func(sid [16]byte) {
+			if udpSidecarSrv != nil {
+				udpSidecarSrv.UnbindSession(sid)
+			}
+		},
+	)
 	if userStore != nil {
 		helixReg.SetUserCallbacks(userStore.TryAcquireSession, userStore.ReleaseSession)
 		userStore.OnRevoke(func(uid [8]byte) {
@@ -722,16 +811,28 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 		anytlsSrv:       anytlsSrv,
 		Diag:            rec,
 		serverStaticPub: srvPub,
+		manifestPub:     manifestPub,
+		manifestPriv:    manifestPriv,
 		certPinHex:      pinHex,
 		certPin:         certPin,
 		effectiveSNI:    cfg.SNI,
 		realityDonor:    activeDonor,
 	}
+	// Sign initial Epoch=1 Signed Server Statement (Swell ePrint 2026/2924) with current SNI pool & XHTTP/UDP metadata.
+	_, _ = srv.UpdateSignedManifest(helix_crypto.ServerManifest{
+		Epoch:         1,
+		AltSNIs:       srv.AllowedAltSNIs(),
+		DirectUDPHost: strings.TrimSpace(cfg.PublicIP),
+		DirectUDPPort: udpSidecarActualPort,
+		XHTTPPath:     xhttpSrv.BasePath(),
+		Capabilities:  []string{"swrlnc", "olympus-rlcc", "uniproxy", "stork", "h2wf", "netguise", "hlx91"},
+	})
+	srvRef.Store(srv)
 	rec.Record(diag.Event{
 		Carrier: "system",
 		Kind:    "server_started",
 		Detail: map[string]any{
-			"version":         "Aether-Helix v8.0",
+			"version":         "Aether-Helix v8.1",
 			"public_ip":       cfg.PublicIP,
 			"tcp_port":        cfg.TCPPort,
 			"sni":             cfg.SNI,
@@ -739,13 +840,13 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 			"donor_pool_size": poolSize,
 			"stealth_profile": cfg.StealthProfile,
 			"spub_prefix":     srv.ServerStaticPubB64()[:min(8, len(srv.ServerStaticPubB64()))],
-			"pq_algo":         "Helix-v8.0(O1Users+ZTBv2+UDPSidecar+XHTTP+HLX9+SPQRv2+CenShaper)",
+			"pq_algo":         "Helix-v8.1(SWRLNC+OlympusRLCC+UniProxy+NetGuise+Stork+SignedManifest+H2WF+HLX9.1)",
 			"carriers":        optSrv.Banner(),
 			"diag_log":        cfg.DiagLogPath,
 		},
 	})
 
-	log.Printf("[Aether-Helix v8.0 Server] READY -> Reality+O1Users+NoMPTCP+(:%d/tcp -> %s, pool=%d) | XHTTP=%s | UDP-Sidecar=%v | Stealth=%s | %s",
+	log.Printf("[Aether-Helix v8.1 Server] READY -> Reality+O1Users+NoMPTCP+(:%d/tcp -> %s, pool=%d) | XHTTP=%s(H2WF) | UDP-Sidecar=%v(SW-RLNC+Olympus+Stork) | Stealth=%s | %s",
 		cfg.TCPPort, activeDonor, poolSize, xhttpSrv.BasePath(), udpSidecarSrv != nil, cfg.StealthProfile, optSrv.Banner())
 	return srv, nil
 }

@@ -42,6 +42,9 @@ type boundServerSession struct {
 	replay    replayWindow
 	fecEnc    *fecEncoder
 	fecDec    *fecDecoder
+	rlncEnc   *SWRLNCEncoder
+	rlncDec   *SWRLNCDecoder
+	dgramCnt  atomic.Uint32
 	bulkMu    sync.Mutex
 	bulks     map[uint32]*BulkStream
 }
@@ -124,12 +127,14 @@ func (s *Server) BindSession(sess *conflux.Session, master [32]byte) error {
 		return err
 	}
 	bs := &boundServerSession{
-		sid:    sess.ID,
-		sess:   sess,
-		keys:   keys,
-		fecEnc: newFECEncoder(defaultDgramFECGroupSize),
-		fecDec: newFECDecoder(256),
-		bulks:  make(map[uint32]*BulkStream),
+		sid:     sess.ID,
+		sess:    sess,
+		keys:    keys,
+		fecEnc:  newFECEncoder(defaultDgramFECGroupSize),
+		fecDec:  newFECDecoder(256),
+		rlncEnc: NewSWRLNCEncoder(8),
+		rlncDec: NewSWRLNCDecoder(256),
+		bulks:   make(map[uint32]*BulkStream),
 	}
 
 	s.mu.Lock()
@@ -161,8 +166,11 @@ func (s *Server) BindSession(sess *conflux.Session, master [32]byte) error {
 			return false
 		}
 		if len(payload) <= maxFECSmallDgramBytes {
-			if gid, parity, ready := bs.fecEnc.AddData(seq, payload); ready {
-				_ = s.sendBound(bs, peer, pktDatagramFEC, flowID, gid, parity, false)
+			bs.rlncEnc.AddSource(seq, payload)
+			if bs.dgramCnt.Add(1)%4 == 0 {
+				if coded, ready := bs.rlncEnc.EmitCoded(); ready {
+					_ = s.sendBound(bs, peer, pktDatagramRLNC, flowID, seq, coded, false)
+				}
 			}
 		}
 		return true
@@ -257,9 +265,17 @@ func (s *Server) readLoop() {
 		switch pkt.Type {
 		case pktProbeReq:
 			_ = s.sendBound(bs, peer, pktProbeResp, pkt.FlowID, pkt.SubSeq, pkt.Payload, true)
+		case pktMigrateProbe:
+			// v8.1 Stork connection migration PATH_CHALLENGE -> PATH_RESPONSE:
+			// Peer has already proved possession of HLX9 SessionMaster via AEAD + anti-replay!
+			_ = s.sendBound(bs, peer, pktMigrateOK, pkt.FlowID, pkt.SubSeq, pkt.Payload, true)
 		case pktDatagram:
 			if len(pkt.Payload) <= maxFECSmallDgramBytes {
 				bs.fecDec.RecordData(pkt.SubSeq, pkt.Payload)
+				for _, rp := range bs.rlncDec.AddSource(pkt.SubSeq, pkt.Payload) {
+					s.FECRecovered.Add(1)
+					bs.sess.DeliverExternalDatagram(pkt.FlowID, rp.Seq, rp.Data)
+				}
 			}
 			bs.sess.DeliverExternalDatagram(pkt.FlowID, pkt.SubSeq, pkt.Payload)
 		case pktDatagramFEC:
@@ -267,7 +283,12 @@ func (s *Server) readLoop() {
 				s.FECRecovered.Add(1)
 				bs.sess.DeliverExternalDatagram(pkt.FlowID, recSeq, recPay)
 			}
-		case pktBulkData, pktBulkACK, pktBulkFEC, pktBulkClose:
+		case pktDatagramRLNC:
+			for _, rp := range bs.rlncDec.AddCoded(pkt.Payload) {
+				s.FECRecovered.Add(1)
+				bs.sess.DeliverExternalDatagram(pkt.FlowID, rp.Seq, rp.Data)
+			}
+		case pktBulkData, pktBulkACK, pktBulkFEC, pktBulkRLNC, pktBulkClose:
 			bs.bulkMu.Lock()
 			st := bs.bulks[pkt.FlowID]
 			isNew := false
@@ -352,6 +373,13 @@ type Client struct {
 	replay   replayWindow
 	fecEnc   *fecEncoder
 	fecDec   *fecDecoder
+	rlncEnc  *SWRLNCEncoder
+	rlncDec  *SWRLNCDecoder
+	dgramCnt atomic.Uint32
+
+	migrateMu   sync.Mutex
+	migrateWait map[uint32]chan []byte
+	migrated    atomic.Bool
 
 	bulkMu    sync.Mutex
 	bulks     map[uint32]*BulkStream
@@ -407,15 +435,18 @@ func AttachClient(ctx context.Context, serverUDPAddr string, sess *conflux.Sessi
 	_ = conn.SetWriteBuffer(2 << 20)
 
 	c := &Client{
-		sess:      sess,
-		conn:      conn,
-		keys:      keys,
-		enableFEC: opts.EnableFEC,
-		probeWait: make(map[uint32]chan time.Time),
-		fecEnc:    newFECEncoder(defaultDgramFECGroupSize),
-		fecDec:    newFECDecoder(256),
-		bulks:     make(map[uint32]*BulkStream),
-		closed:    make(chan struct{}),
+		sess:        sess,
+		conn:        conn,
+		keys:        keys,
+		enableFEC:   opts.EnableFEC,
+		probeWait:   make(map[uint32]chan time.Time),
+		migrateWait: make(map[uint32]chan []byte),
+		fecEnc:      newFECEncoder(defaultDgramFECGroupSize),
+		fecDec:      newFECDecoder(256),
+		rlncEnc:     NewSWRLNCEncoder(8),
+		rlncDec:     NewSWRLNCDecoder(256),
+		bulks:       make(map[uint32]*BulkStream),
+		closed:      make(chan struct{}),
 	}
 	c.lastUseNs.Store(time.Now().UnixNano())
 	if opts.SendCPSWarmup {
@@ -441,8 +472,11 @@ func AttachClient(ctx context.Context, serverUDPAddr string, sess *conflux.Sessi
 			return false
 		}
 		if c.enableFEC && len(payload) <= maxFECSmallDgramBytes {
-			if gid, parity, ready := c.fecEnc.AddData(seq, payload); ready {
-				_ = c.sendPacket(pktDatagramFEC, flowID, gid, parity, false)
+			c.rlncEnc.AddSource(seq, payload)
+			if c.dgramCnt.Add(1)%4 == 0 {
+				if coded, ready := c.rlncEnc.EmitCoded(); ready {
+					_ = c.sendPacket(pktDatagramRLNC, flowID, seq, coded, false)
+				}
 			}
 		}
 		return true
@@ -583,9 +617,25 @@ func (c *Client) readLoop() {
 				default:
 				}
 			}
+		case pktMigrateOK:
+			c.migrateMu.Lock()
+			ch := c.migrateWait[pkt.SubSeq]
+			c.migrateMu.Unlock()
+			if ch != nil {
+				cp := make([]byte, len(pkt.Payload))
+				copy(cp, pkt.Payload)
+				select {
+				case ch <- cp:
+				default:
+				}
+			}
 		case pktDatagram:
 			if len(pkt.Payload) <= maxFECSmallDgramBytes {
 				c.fecDec.RecordData(pkt.SubSeq, pkt.Payload)
+				for _, rp := range c.rlncDec.AddSource(pkt.SubSeq, pkt.Payload) {
+					c.FECRecovered.Add(1)
+					c.sess.DeliverExternalDatagram(pkt.FlowID, rp.Seq, rp.Data)
+				}
 			}
 			c.sess.DeliverExternalDatagram(pkt.FlowID, pkt.SubSeq, pkt.Payload)
 		case pktDatagramFEC:
@@ -593,7 +643,12 @@ func (c *Client) readLoop() {
 				c.FECRecovered.Add(1)
 				c.sess.DeliverExternalDatagram(pkt.FlowID, recSeq, recPay)
 			}
-		case pktBulkData, pktBulkACK, pktBulkFEC, pktBulkClose:
+		case pktDatagramRLNC:
+			for _, rp := range c.rlncDec.AddCoded(pkt.Payload) {
+				c.FECRecovered.Add(1)
+				c.sess.DeliverExternalDatagram(pkt.FlowID, rp.Seq, rp.Data)
+			}
+		case pktBulkData, pktBulkACK, pktBulkFEC, pktBulkRLNC, pktBulkClose:
 			c.bulkMu.Lock()
 			st := c.bulks[pkt.FlowID]
 			c.bulkMu.Unlock()

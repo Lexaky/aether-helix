@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"proto-lab/pkg/aether/helix_crypto"
 	"proto-lab/pkg/aether/observatory"
 )
 
@@ -47,14 +49,17 @@ type endpointState struct {
 // FailoverManager coordinates tiered multi-server selection, passive CUSUM/BOCPD health tracking,
 // event-driven burst probing, and hysteresis recovery back to Stage 1.
 type FailoverManager struct {
-	mu               sync.Mutex
-	baseCfg          Config
-	nodes            []*endpointState
-	activeIdx        int
-	probeTimeout     time.Duration
-	recoveryInterval time.Duration
-	lastRecoveryTry  time.Time
-	switchCount      int64
+	mu                sync.Mutex
+	baseCfg           Config
+	nodes             []*endpointState
+	activeIdx         int
+	probeTimeout      time.Duration
+	recoveryInterval  time.Duration
+	lastRecoveryTry   time.Time
+	switchCount       int64
+	manifestSignerPub ed25519.PublicKey
+	manifestEpoch     uint64
+	manifestAltSNIs   []string
 }
 
 // NewFailoverManager creates a tiered FailoverManager from cfg.NormalizedEndpoints().
@@ -405,4 +410,104 @@ func (fm *FailoverManager) SelectBestEndpoint(
 		lastErr = errors.New("all endpoints unreachable")
 	}
 	return -1, EndpointConfig{}, 0, fmt.Errorf("failover: all %d endpoints failed: %w", len(cands), lastErr)
+}
+
+// ApplySignedManifest verifies a SignedServerStatement (Swell ePrint 2026/2924) and dynamically
+// merges new backup endpoints & AltSNIs into the live FailoverManager without manual key re-import.
+// Enforces Ed25519 signature verification, TOFU pinning on first authenticated HLX9 session,
+// ServerStaticPub binding, strict monotonic anti-rollback Epoch, and ExpiresAt TTL.
+func (fm *FailoverManager) ApplySignedManifest(
+	stmt *helix_crypto.SignedServerStatement,
+	expectedServerStaticPub []byte,
+) (bool, helix_crypto.ServerManifest, error) {
+	if fm == nil || stmt == nil {
+		return false, helix_crypto.ServerManifest{}, errors.New("failover: nil manager or statement")
+	}
+	fm.mu.Lock()
+	pinned := fm.manifestSignerPub
+	minEp := fm.manifestEpoch
+	fm.mu.Unlock()
+
+	m, err := helix_crypto.VerifySignedManifest(stmt, pinned, expectedServerStaticPub, minEp, time.Now().Unix())
+	if err != nil {
+		return false, helix_crypto.ServerManifest{}, err
+	}
+
+	fm.mu.Lock()
+	defer fm.mu.Unlock()
+	if m.Epoch <= fm.manifestEpoch {
+		return false, m, nil
+	}
+	if len(fm.manifestSignerPub) == 0 {
+		fm.manifestSignerPub = append(ed25519.PublicKey(nil), stmt.SignerPub...)
+	}
+	fm.manifestEpoch = m.Epoch
+	if len(m.AltSNIs) > 0 {
+		fm.manifestAltSNIs = append([]string(nil), m.AltSNIs...)
+	}
+
+	// Merge any newly advertised backup/CDN/Bridge endpoints (deduplicated by host:port:tier).
+	seen := make(map[string]bool, len(fm.nodes))
+	for _, n := range fm.nodes {
+		k := fmt.Sprintf("%s:%d:%s", n.ep.ServerHost, n.ep.TCPPort, NormalizeTier(n.ep.Tier))
+		seen[k] = true
+	}
+	for _, me := range m.Endpoints {
+		if me.Host == "" {
+			continue
+		}
+		port := me.TCPPort
+		if port == 0 {
+			port = DefaultTCPPort
+		}
+		tier := NormalizeTier(me.Tier)
+		k := fmt.Sprintf("%s:%d:%s", me.Host, port, tier)
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		ep := EndpointConfig{
+			Name:          me.Name,
+			Tier:          tier,
+			ServerHost:    me.Host,
+			TCPPort:       port,
+			UDPPort:       me.UDPPort,
+			SNI:           me.SNI,
+			AltSNIs:       append([]string(nil), me.AltSNIs...),
+			Carrier:       CarrierMode(me.Carrier),
+			XHTTPPath:     me.XHTTPPath,
+			XHTTPDialIP:   me.XHTTPDialIP,
+			ExitStaticPub: me.ExitStaticPub,
+		}
+		cu, _ := observatory.NewCUSUMDetector(observatory.DefaultCUSUMConfig())
+		bo, _ := observatory.NewBOCPDDetector(observatory.DefaultBOCPDConfig())
+		fm.nodes = append(fm.nodes, &endpointState{
+			ep:    ep,
+			cusum: cu,
+			bocpd: bo,
+		})
+	}
+	return true, m, nil
+}
+
+// ManifestEpoch returns the highest verified Signed Server Statement epoch applied.
+func (fm *FailoverManager) ManifestEpoch() uint64 {
+	if fm == nil {
+		return 0
+	}
+	fm.mu.Lock()
+	e := fm.manifestEpoch
+	fm.mu.Unlock()
+	return e
+}
+
+// ManifestAltSNIs returns a copy of the latest verified AltSNIs pushed via Signed Server Statement.
+func (fm *FailoverManager) ManifestAltSNIs() []string {
+	if fm == nil {
+		return nil
+	}
+	fm.mu.Lock()
+	out := append([]string(nil), fm.manifestAltSNIs...)
+	fm.mu.Unlock()
+	return out
 }

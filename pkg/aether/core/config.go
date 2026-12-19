@@ -88,6 +88,7 @@ type EndpointConfig struct {
 // StealthProfile selects the Anti-ML traffic shaping budget.
 const (
 	StealthBalanced = "balanced"  // <=15% BWO, 0 ms added delay (recommended default)
+	StealthAdaptive = "adaptive"  // v8.1 (arXiv:2609.25787): Causal resource-aware mobile camouflage (<=12% BWO, 0..6ms)
 	StealthDAITAMax = "daita-max" // <=2.4x BWO heavy defense against 1D-CNN/DF/Proteus
 )
 
@@ -106,6 +107,8 @@ func NormalizeStealthProfile(p string) string {
 	switch strings.ToLower(strings.TrimSpace(p)) {
 	case StealthDAITAMax, "daita", "max", "paranoid":
 		return StealthDAITAMax
+	case StealthAdaptive, "mobile", "battery", "causal":
+		return StealthAdaptive
 	default:
 		return StealthBalanced
 	}

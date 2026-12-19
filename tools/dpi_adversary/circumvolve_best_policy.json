@@ -1,0 +1,135 @@
+{
+  "protocol": "Aether-Helix v8.1",
+  "engine": "CircumVolve (ACM CCS 2026)",
+  "llm_provider": "deepseek",
+  "llm_model": "deepseek-chat",
+  "llm_calls": 3,
+  "llm_offspring_synthesized": 12,
+  "generations": 4,
+  "best_policy": {
+    "name": "cv-g4-w1-tight-a",
+    "tlsrec_splits": [
+      32,
+      120,
+      168,
+      264
+    ],
+    "segment_delay_ms": 4.0,
+    "netguise_early_frames": 4,
+    "netguise_mtu_cap": 1200,
+    "netguise_byte_budget": 360,
+    "local_order_run_thresh": 2,
+    "micro_chaff_min_b": 48,
+    "micro_chaff_max_b": 144,
+    "h2wf_early_bursts": 8,
+    "h2wf_min_chunk": 1024,
+    "h2wf_max_chunk": 7168,
+    "xpadding_min": 28,
+    "xpadding_max": 124,
+    "cps_warmup_pkts": 2,
+    "swrlnc_window": 10,
+    "crossover_loss_p": 0.035
+  },
+  "best_metrics": {
+    "fitness": 0.6628,
+    "tspu_score": 1.0,
+    "early_ml_score": 0.5544,
+    "local_order_score": 1.0,
+    "netlexicon_score": 0.3697,
+    "netlexicon_js_bits": 0.6303,
+    "h2_entropy_bits": 1.9502,
+    "early_w1_bytes": 289.6,
+    "bwo_frac": 0.044,
+    "diagnostics": [
+      "EarlyML(NetGuise): mean early record W1 distance 290B too high (tune netguise_early_frames/mtu_cap/byte_budget)",
+      "NetLexicon: discrete behavioral JS divergence=0.630b too high (align micro_chaff & early window)",
+      "H2WF: tune h2wf_early_bursts (6..14), min/max chunk, and xpadding variance >=48B"
+    ]
+  },
+  "history": [
+    {
+      "generation": 1,
+      "best_name": "seed-baseline-v80",
+      "fitness": 0.6562,
+      "metrics": {
+        "fitness": 0.6562,
+        "tspu_score": 1.0,
+        "early_ml_score": 0.5804,
+        "local_order_score": 0.7971,
+        "netlexicon_score": 0.3863,
+        "netlexicon_js_bits": 0.6137,
+        "h2_entropy_bits": 1.371,
+        "early_w1_bytes": 272.8,
+        "bwo_frac": 0.0,
+        "diagnostics": [
+          "EarlyML(NetGuise): mean early record W1 distance 273B too high (tune netguise_early_frames/mtu_cap/byte_budget)",
+          "LocalOrder(1D-CNN): directional bigram entropy H2=1.37b < 1.40b (lower local_order_run_thresh)",
+          "NetLexicon: discrete behavioral JS divergence=0.614b too high (align micro_chaff & early window)"
+        ]
+      }
+    },
+    {
+      "generation": 2,
+      "best_name": "seed-baseline-v80",
+      "fitness": 0.6531,
+      "metrics": {
+        "fitness": 0.6531,
+        "tspu_score": 1.0,
+        "early_ml_score": 0.5804,
+        "local_order_score": 0.7971,
+        "netlexicon_score": 0.3643,
+        "netlexicon_js_bits": 0.6357,
+        "h2_entropy_bits": 1.371,
+        "early_w1_bytes": 272.8,
+        "bwo_frac": 0.0,
+        "diagnostics": [
+          "EarlyML(NetGuise): mean early record W1 distance 273B too high (tune netguise_early_frames/mtu_cap/byte_budget)",
+          "LocalOrder(1D-CNN): directional bigram entropy H2=1.37b < 1.40b (lower local_order_run_thresh)",
+          "NetLexicon: discrete behavioral JS divergence=0.636b too high (align micro_chaff & early window)"
+        ]
+      }
+    },
+    {
+      "generation": 3,
+      "best_name": "seed-baseline-v80",
+      "fitness": 0.6543,
+      "metrics": {
+        "fitness": 0.6543,
+        "tspu_score": 1.0,
+        "early_ml_score": 0.5804,
+        "local_order_score": 0.7971,
+        "netlexicon_score": 0.3732,
+        "netlexicon_js_bits": 0.6268,
+        "h2_entropy_bits": 1.371,
+        "early_w1_bytes": 272.8,
+        "bwo_frac": 0.0,
+        "diagnostics": [
+          "EarlyML(NetGuise): mean early record W1 distance 273B too high (tune netguise_early_frames/mtu_cap/byte_budget)",
+          "LocalOrder(1D-CNN): directional bigram entropy H2=1.37b < 1.40b (lower local_order_run_thresh)",
+          "NetLexicon: discrete behavioral JS divergence=0.627b too high (align micro_chaff & early window)"
+        ]
+      }
+    },
+    {
+      "generation": 4,
+      "best_name": "cv-g4-w1-tight-a",
+      "fitness": 0.6624,
+      "metrics": {
+        "fitness": 0.6624,
+        "tspu_score": 1.0,
+        "early_ml_score": 0.5544,
+        "local_order_score": 1.0,
+        "netlexicon_score": 0.3666,
+        "netlexicon_js_bits": 0.6334,
+        "h2_entropy_bits": 1.9502,
+        "early_w1_bytes": 289.6,
+        "bwo_frac": 0.0441,
+        "diagnostics": [
+          "EarlyML(NetGuise): mean early record W1 distance 290B too high (tune netguise_early_frames/mtu_cap/byte_budget)",
+          "NetLexicon: discrete behavioral JS divergence=0.633b too high (align micro_chaff & early window)",
+          "H2WF: tune h2wf_early_bursts (6..14), min/max chunk, and xpadding variance >=48B"
+        ]
+      }
+    }
+  ]
+}

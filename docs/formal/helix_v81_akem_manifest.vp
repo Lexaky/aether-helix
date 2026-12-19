@@ -1,0 +1,132 @@
+// =============================================================================
+// Aether-Helix v8.1 — Verifpal 1.6.9 Model 5/6:
+//   1. Transcript-Bound Multi-KEM Downgrade-Resilient Combiner (arXiv:2609.21273)
+//   2. E2E-Delivered Signed Server Statement Manifest Integrity (ePrint 2026/2924)
+//   3. Stork Direct-UDP Migration Nonce & Key Binding (arXiv:2610.06179)
+//   Under active attacker + Compromised User B (Phase 0) + CRQC & leaks sk_s, sec_a (Phase 1 HNDL!)
+//
+// Run: verifpal verify --fail-on-attack docs/formal/helix_v81_akem_manifest.vp
+// =============================================================================
+
+attacker[active]
+
+principal ExitServer[
+	knows private sk_s, sk_manifest, uid_a, sec_a, uid_b, sec_b
+	knows public dom_uid, dom_akem, dom_tb, dom_c2s, dom_s2c, dom_cmt, dom_mig
+	spub = PUBKEY[weak from phase 1](sk_s)
+	mpub = PUBKEY(sk_manifest)
+	// Compromised User B leaks credentials in Phase 0 -> must NOT link/break Alice!
+	leaks uid_b, sec_b
+]
+
+principal Alice[
+	knows private uid_a, sec_a, app_data_a
+	knows public dom_uid, dom_akem, dom_tb, dom_c2s, dom_s2c, dom_cmt, dom_mig
+]
+
+// Authenticated pre-shared / pinned server identity & manifest pubkey
+ExitServer -> Alice: [spub], [mpub]
+
+// Flight 1: Alice seals Anonymous AKEM identity + Flight-1 MAC binding ek_pq & KEM policy!
+principal Alice[
+	generates e_c, cli_x, dk_pq, cli_nonce, cli_offered_policy, cli_chosen_suite
+	g_ec = PUBKEY[weak from phase 1](e_c)
+	cli_pub_x = PUBKEY[weak from phase 1](cli_x)
+	ek_pq = PUBKEY(dk_pq)
+
+	// ePrint 2026/1926: Key-private masked UID
+	ss_akem_c = DH_KEX(spub, e_c)
+	mask_c = HKDF(ss_akem_c, HASH(g_ec, spub, cli_nonce), dom_uid)
+	masked_uid = AEAD_ENC(mask_c, cli_nonce, uid_a, HASH(g_ec, spub))
+
+	// Flight-1 HLX9.1 ClientAuth commits strictly to ek_pq, cli_pub_x, and offered/chosen KEM policy!
+	ss_es_c = DH_KEX(spub, cli_x)
+	policy_hdr_c = HASH(cli_offered_policy, cli_chosen_suite)
+	akem_key_c = HKDF(sec_a, HASH(ss_akem_c, ss_es_c, uid_a, cli_nonce), dom_akem)
+	akem_tag = MAC(akem_key_c, HASH(masked_uid, cli_pub_x, ek_pq, policy_hdr_c, HASH(g_ec, spub, cli_nonce)))
+]
+
+Alice -> ExitServer: g_ec, cli_nonce, masked_uid, akem_tag, cli_pub_x, ek_pq, cli_offered_policy, cli_chosen_suite
+
+// Flight 2: ExitServer opens AKEM in O(1), enforces Flight-1 MAC (blocking ek_pq/policy tampering!),
+// derives Transcript-Bound keys, and delivers Signed Manifest + Stork Offer inside E2E HLX9 AEAD!
+principal ExitServer[
+	ss_akem_s = DH_KEX(g_ec, sk_s)
+	mask_s = HKDF(ss_akem_s, HASH(g_ec, spub, cli_nonce), dom_uid)
+	dec_uid = AEAD_DEC(mask_s, cli_nonce, masked_uid, HASH(g_ec, spub))?
+	_ = ASSERT(dec_uid, uid_a)?
+
+	ss_es_s = DH_KEX(cli_pub_x, sk_s)
+	policy_hdr_s = HASH(cli_offered_policy, cli_chosen_suite)
+	akem_key_s = HKDF(sec_a, HASH(ss_akem_s, ss_es_s, dec_uid, cli_nonce), dom_akem)
+	_ = ASSERT(akem_tag, MAC(akem_key_s, HASH(masked_uid, cli_pub_x, ek_pq, policy_hdr_s, HASH(g_ec, spub, cli_nonce))))?
+
+	generates srv_x, r_pq, srv_nonce, stork_nonce, manifest_body
+	srv_pub_x = PUBKEY[weak from phase 1](srv_x)
+	ss_ee_s = DH_KEX(cli_pub_x, srv_x)
+	ss_pq_s, ct_pq = KEM_ENCAP(ek_pq, r_pq)
+
+	// arXiv:2609.21273: Transcript-Bound Multi-KEM Downgrade-Resilient Combiner (0B extra wire!)
+	th_s = HASH(cli_nonce, srv_nonce, cli_pub_x, srv_pub_x, HASH(ek_pq, ct_pq))
+	master_s = HKDF(sec_a, HASH(policy_hdr_s, ss_pq_s, ss_ee_s, ss_es_s, HASH(ct_pq, ek_pq, spub, th_s)), dom_tb)
+	k_c2s_s = HKDF(master_s, HASH(policy_hdr_s, th_s), dom_c2s)
+	k_s2c_s = HKDF(master_s, HASH(policy_hdr_s, th_s), dom_s2c)
+	srv_confirm = MAC(master_s, HASH(dom_cmt, policy_hdr_s, k_c2s_s, k_s2c_s, th_s))
+
+	// ePrint 2026/2924: Signed Server Statement delivered inside E2E HLX9 (Conflux CmdManifest 0x0E)
+	manifest_sig = SIGN(sk_manifest, HASH(spub, manifest_body))
+	enc_manifest = AEAD_ENC(k_s2c_s, srv_nonce, CONCAT(manifest_body, manifest_sig), HASH(th_s, srv_confirm))
+
+	// arXiv:2610.06179: Stork Direct-UDP Migration Key & Encrypted Offer (Conflux CmdUDPMigrate 0x0F)
+	k_udp_s = HKDF(master_s, HASH(th_s, srv_confirm), dom_mig)
+	enc_offer = AEAD_ENC(k_s2c_s, cli_nonce, stork_nonce, HASH(th_s, srv_confirm))
+]
+
+ExitServer -> Alice: srv_pub_x, ct_pq, srv_nonce, srv_confirm, enc_manifest, enc_offer
+
+// Flight 3: Alice verifies Transcript-Bound confirm, decrypts & verifies Ed25519 Signed Manifest,
+// and executes Stork 1-RTT direct UDP challenge!
+principal Alice[
+	ss_ee_c = DH_KEX(srv_pub_x, cli_x)
+	ss_pq_c = KEM_DECAP(dk_pq, ct_pq)
+	th_c = HASH(cli_nonce, srv_nonce, cli_pub_x, srv_pub_x, HASH(ek_pq, ct_pq))
+	master_c = HKDF(sec_a, HASH(policy_hdr_c, ss_pq_c, ss_ee_c, ss_es_c, HASH(ct_pq, ek_pq, spub, th_c)), dom_tb)
+	k_c2s_c = HKDF(master_c, HASH(policy_hdr_c, th_c), dom_c2s)
+	k_s2c_c = HKDF(master_c, HASH(policy_hdr_c, th_c), dom_s2c)
+	_ = ASSERT(srv_confirm, MAC(master_c, HASH(dom_cmt, policy_hdr_c, k_c2s_c, k_s2c_c, th_c)))?
+
+	// Decrypt E2E CmdManifest and verify Ed25519 Signed Server Statement!
+	dec_manifest_blob = AEAD_DEC(k_s2c_c, srv_nonce, enc_manifest, HASH(th_c, srv_confirm))?
+	dec_mbody, dec_msig = SPLIT(dec_manifest_blob)
+	_ = SIGNVERIF(mpub, HASH(spub, dec_mbody), dec_msig)?
+
+	// Decrypt Stork migration nonce and authenticate direct UDP path!
+	dec_stork_nonce = AEAD_DEC(k_s2c_c, cli_nonce, enc_offer, HASH(th_c, srv_confirm))?
+	k_udp_c = HKDF(master_c, HASH(th_c, srv_confirm), dom_mig)
+	stork_probe = AEAD_ENC(k_udp_c, cli_nonce, dec_stork_nonce, spub)
+	ct_app = AEAD_ENC(k_c2s_c, cli_nonce, app_data_a, HASH(th_c, srv_confirm))
+]
+
+Alice -> ExitServer: stork_probe, ct_app
+
+principal ExitServer[
+	got_stork = AEAD_DEC(k_udp_s, cli_nonce, stork_probe, spub)?
+	_ = ASSERT(got_stork, stork_nonce)?
+	dec_app = AEAD_DEC(k_c2s_s, cli_nonce, ct_app, HASH(th_s, srv_confirm))?
+]
+
+// Phase 1: CRQC breaks ALL classical X25519 keys AND Server's static key + Alice's secret leak later (HNDL!)
+phase[1]
+
+principal ExitServer[
+	leaks sk_s, sec_a
+]
+
+queries[
+	confidentiality? app_data_a
+	confidentiality? stork_nonce
+	confidentiality? k_udp_c
+	authentication? ExitServer -> Alice: srv_confirm
+	authentication? ExitServer -> Alice: enc_manifest
+	authentication? Alice -> ExitServer: stork_probe
+]

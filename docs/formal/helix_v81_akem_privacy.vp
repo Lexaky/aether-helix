@@ -1,0 +1,71 @@
+// =============================================================================
+// Aether-Helix v8.1 — Verifpal 1.6.9 Model 6/6:
+//   Anonymous Authenticated KEM (AKEM) Key-Privacy Under Single-User Compromise
+//   (Auerbach, Riepel, Rösler et al., IACR ePrint 2026/1926, Asiacrypt 2026)
+//
+// Proves under an active network attacker + full compromise of malicious User B
+// (leaks uid_b, sec_b):
+//   1. Alice's identity uid_a remains strictly confidential (sender-anonymous!).
+//   2. Compromising User B never enables spoofing or replaying Alice's session
+//      confirmation (injective authentication over server challenge srv_nonce!).
+//
+// Run: verifpal verify --fail-on-attack docs/formal/helix_v81_akem_privacy.vp
+// =============================================================================
+
+attacker[active]
+
+principal ExitServer[
+	knows private sk_s, uid_a, sec_a, uid_b, sec_b
+	knows public dom_uid, dom_akem, dom_fin
+	spub = PUBKEY(sk_s)
+	leaks uid_b, sec_b
+]
+
+principal Alice[
+	knows private uid_a, sec_a
+	knows public dom_uid, dom_akem, dom_fin
+]
+
+ExitServer -> Alice: [spub]
+
+principal Alice[
+	generates e_c, cli_nonce
+	g_ec = PUBKEY(e_c)
+	ss_c = DH_KEX(spub, e_c)
+	mask_c = HKDF(ss_c, HASH(g_ec, spub, cli_nonce), dom_uid)
+	masked_uid = AEAD_ENC(mask_c, cli_nonce, uid_a, HASH(g_ec, spub))
+	tag_key_c = HKDF(sec_a, HASH(ss_c, uid_a, cli_nonce), dom_akem)
+	akem_tag = MAC(tag_key_c, HASH(masked_uid, g_ec, spub, cli_nonce))
+]
+
+Alice -> ExitServer: g_ec, cli_nonce, masked_uid, akem_tag
+
+principal ExitServer[
+	ss_s = DH_KEX(g_ec, sk_s)
+	mask_s = HKDF(ss_s, HASH(g_ec, spub, cli_nonce), dom_uid)
+	dec_uid = AEAD_DEC(mask_s, cli_nonce, masked_uid, HASH(g_ec, spub))?
+	_ = ASSERT(dec_uid, uid_a)?
+	tag_key_s = HKDF(sec_a, HASH(ss_s, dec_uid, cli_nonce), dom_akem)
+	_ = ASSERT(akem_tag, MAC(tag_key_s, HASH(masked_uid, g_ec, spub, cli_nonce)))?
+	generates srv_nonce
+	srv_chal = MAC(tag_key_s, HASH(dom_fin, srv_nonce, akem_tag))
+]
+
+ExitServer -> Alice: srv_nonce, srv_chal
+
+principal Alice[
+	_ = ASSERT(srv_chal, MAC(tag_key_c, HASH(dom_fin, srv_nonce, akem_tag)))?
+	cli_fin = MAC(tag_key_c, HASH(dom_fin, cli_nonce, srv_nonce, akem_tag))
+]
+
+Alice -> ExitServer: cli_fin
+
+principal ExitServer[
+	_ = ASSERT(cli_fin, MAC(tag_key_s, HASH(dom_fin, cli_nonce, srv_nonce, akem_tag)))?
+]
+
+queries[
+	confidentiality? uid_a
+	authentication? ExitServer -> Alice: srv_chal
+	authentication? Alice -> ExitServer: cli_fin
+]

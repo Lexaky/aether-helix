@@ -8,6 +8,8 @@ type StealthProfile string
 const (
 	// ProfileBalanced targets <= 15% bandwidth overhead (BWO) and strictly 0 ms added delay.
 	ProfileBalanced StealthProfile = "balanced"
+	// ProfileAdaptive (v8.1, arXiv:2609.25787) runs causal resource-aware mobile camouflage (<= 12% BWO, 0..6ms adaptive jitter).
+	ProfileAdaptive StealthProfile = "adaptive"
 	// ProfileDAITAMax targets <= 2.4x BWO with 3-channel (size, 50ms dir-ratio, IAT) defense against 1D-CNN/DF/Laserbeak/Proteus.
 	ProfileDAITAMax StealthProfile = "daita-max"
 
@@ -22,6 +24,8 @@ func NormalizeProfile(raw string) StealthProfile {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "daita-max", "daita_max", "daitamax", "paranoid", "max":
 		return ProfileDAITAMax
+	case "adaptive", "mobile", "battery", "causal":
+		return ProfileAdaptive
 	default:
 		return ProfileBalanced
 	}

@@ -58,9 +58,11 @@ type MorphStats struct {
 	PayloadBytes      int64
 	WireBytes         int64
 	BWORatio          float64 // (WireBytes - PayloadBytes) / max(1, PayloadBytes)
-	CoverRecommended  int64
-	LastDirRatio50ms  float32
-	LastDelayMs       int
+	CoverRecommended      int64
+	LocalOrderDisruptions int64
+	CausalLeakageScore    float64
+	LastDirRatio50ms      float32
+	LastDelayMs           int
 }
 
 var (
@@ -352,6 +354,11 @@ type StreamMorpher struct {
 	sacH1  [sacH1Dim]int8
 	sacH2  [sacH2Dim]int8
 	sacOut [sacOutDim]int16
+
+	// Helix v8.1 P0.2 + P2.2: NetGuise Early-Window, Anti-Local-Order, and Causal Mobile Camouflage
+	netGuise   NetGuiseBudget
+	localOrder LocalOrderTracker
+	causal     *CausalCamouflageController
 }
 
 // NewStreamMorpher creates a Palette + INT8 SAC stream morpher with default ProfileBalanced.
@@ -372,6 +379,8 @@ func NewStreamMorpherWithProfile(isClient bool, profile StealthProfile) *StreamM
 		profile:   prof,
 		clusterID: cid,
 		rng:       rng,
+		netGuise:  newNetGuiseBudget(prof),
+		causal:    newCausalCamouflageController(),
 	}
 	if dp := ActiveDonorProfile(); dp.Valid() {
 		m.donorProf = dp
@@ -412,10 +421,11 @@ func (m *StreamMorpher) DonorProfile() *DonorTrafficProfile {
 	return p
 }
 
-// SetProfile switches the morpher stealth profile dynamically ("balanced" | "daita-max").
+// SetProfile switches the morpher stealth profile dynamically ("balanced" | "adaptive" | "daita-max").
 func (m *StreamMorpher) SetProfile(profile StealthProfile) {
 	m.mu.Lock()
 	m.profile = NormalizeProfile(string(profile))
+	m.netGuise = newNetGuiseBudget(m.profile)
 	m.mu.Unlock()
 }
 
@@ -464,9 +474,11 @@ func (m *StreamMorpher) Stats() MorphStats {
 		PayloadBytes:      m.cumPayloadBytes,
 		WireBytes:         m.cumWireBytes,
 		BWORatio:          bwo,
-		CoverRecommended:  m.coverRecommended,
-		LastDirRatio50ms:  m.lastDirRatio,
-		LastDelayMs:       m.lastAction.DelayMs,
+		CoverRecommended:      m.coverRecommended,
+		LocalOrderDisruptions: m.localOrder.disruptions,
+		CausalLeakageScore:    m.causal.LeakageScore(),
+		LastDirRatio50ms:      m.lastDirRatio,
+		LastDelayMs:           m.lastAction.DelayMs,
 	}
 }
 
@@ -480,6 +492,10 @@ func (m *StreamMorpher) ObserveInbound(wireBytes int, nowNs int64) {
 	}
 	m.mu.Lock()
 	m.win.recordRx(wireBytes, nowNs)
+	m.localOrder.Record(-1)
+	if m.causal != nil {
+		m.causal.Observe(wireBytes, false, nowNs)
+	}
 	m.mu.Unlock()
 }
 
@@ -1191,11 +1207,85 @@ func (m *StreamMorpher) NextFramePlanWithEarly(availPayload, overhead, maxPayloa
 		chunkLen, padLen, delayMs, coverTargetLen, splitFlush = m.chooseDAITAMaxLocked(
 			availPayload, overhead, maxBulkPay, isBulk, isInnerClientHello, isInnerServerFlight, slotWire, act,
 		)
+	} else if m.profile == ProfileAdaptive {
+		// v8.1 P2.2: Causal & Resource-Aware Mobile Camouflage (arXiv:2609.25787)
+		chunkLen, padLen, coverTargetLen, splitFlush = m.chooseBalancedLocked(
+			availPayload, overhead, maxBulkPay, isBulk, shapeEarly, isInnerClientHello, isInnerServerFlight, slotWire, act,
+		)
+		delayMs = 0
+		if m.causal != nil {
+			ca := m.causal.Decide(availPayload, isBulk, nowNs, m.rng)
+			if ca.Active {
+				if ca.SplitChunk && chunkLen > 420 {
+					chunkLen = 220 + localRandIntn(m.rng, 260)
+					splitFlush = true
+				}
+				padLen = m.clampBalancedPadLocked(chunkLen, overhead, padLen+ca.PadBytes)
+				delayMs = ca.DelayMs
+			}
+		}
 	} else {
 		chunkLen, padLen, coverTargetLen, splitFlush = m.chooseBalancedLocked(
 			availPayload, overhead, maxBulkPay, isBulk, shapeEarly, isInnerClientHello, isInnerServerFlight, slotWire, act,
 		)
 		delayMs = 0 // Strict ProfileBalanced invariant: 0 ms added delay!
+	}
+
+	// v8.1 P0.2 (NetGuise arXiv:2610.27456): Target-conditioned budgeted early-window morphing
+	// over the first 16 records under hard MTU & byte budgets (strictly 0ms delay in Balanced!).
+	// Skip already-split inner TLS handshake fragments (USENIX'24) so NetGuise never re-inflates them.
+	if !isBulk && !splitFlush && !isInnerClientHello && !isInnerServerFlight && m.frameCount < int64(m.netGuise.MaxFrames) {
+		baseWire := overhead + chunkLen + padLen
+		maxAdd := maxPayload - chunkLen - padLen
+		if remSlot := maxWireSlot - baseWire; remSlot < maxAdd {
+			maxAdd = remSlot
+		}
+		if m.profile == ProfileBalanced || m.profile == ProfileAdaptive {
+			effPay := m.cumPayloadBytes + int64(chunkLen)
+			if effPay < 2048 {
+				effPay = 2048
+			}
+			ngCap := int(float64(effPay)*1.10) - int(m.cumWireBytes) - baseWire
+			if ngCap < 0 {
+				ngCap = 0
+			}
+			if ngCap < maxAdd {
+				maxAdd = ngCap
+			}
+		}
+		if ngPad, ngDelay, ok := m.netGuise.ComputeEarlyPad(baseWire, slotWire, maxAdd, m.rng); ok {
+			if m.profile == ProfileBalanced || m.profile == ProfileAdaptive {
+				padLen = m.clampBalancedPadLocked(chunkLen, overhead, padLen+ngPad)
+			} else {
+				padLen = m.clampDAITAMaxPadLocked(chunkLen, overhead, padLen+ngPad)
+			}
+			if m.profile != ProfileBalanced && ngDelay > delayMs {
+				delayMs = ngDelay
+			}
+		}
+	}
+
+	// v8.1 P0.2 (Anti-Local-Order arXiv:2611.19864): Track directional order and trigger
+	// compact micro-chaff disruption whenever monotone TX runs expose local order to CPU 1D-CNNs!
+	m.localOrder.Record(+1)
+	if coverTargetLen == 0 {
+		if cov, disrupt := m.localOrder.RecommendDisruption(m.frameCount, isBulk, m.profile, m.rng); disrupt {
+			effPay := m.cumPayloadBytes + int64(chunkLen)
+			if effPay < 2048 {
+				effPay = 2048
+			}
+			bwoMult := 1.0 + BalancedBWOCap
+			if m.profile == ProfileDAITAMax {
+				bwoMult = DAITAMaxBWOMult
+			} else if m.profile == ProfileAdaptive {
+				bwoMult = 1.0 + causalAdaptiveBWOCap
+			}
+			if float64(m.cumWireBytes+int64(overhead+chunkLen+padLen+cov)) <= float64(effPay)*bwoMult {
+				coverTargetLen = cov
+				m.coverRecommended++
+				m.localOrder.MarkDisrupted(m.frameCount)
+			}
+		}
 	}
 
 	if chunkLen < 1 {
@@ -1214,6 +1304,9 @@ func (m *StreamMorpher) NextFramePlanWithEarly(availPayload, overhead, maxPayloa
 	wireBytes := overhead + chunkLen + padLen
 	// CODE-P2-02: Record ONLY the actual transmitted frame wireBytes into the 50ms 3-channel window!
 	m.win.recordTx(wireBytes, nowNs)
+	if m.causal != nil {
+		m.causal.Observe(wireBytes, true, nowNs)
+	}
 	m.frameCount++
 	m.cumPayloadBytes += int64(chunkLen)
 	m.cumWireBytes += int64(wireBytes)

@@ -41,6 +41,8 @@ const (
 	cmdParity       byte = 0x09 // Cross-Path Systematic GF(2^8) RLNC parity frame sent on alternate leg
 	cmdWindowUpdate byte = 0x0A // AUD-05: Credit-based flow control (win==0 acts as Zero-Window Probe!)
 	cmdDATAGRAM     byte = 0x0B // v7.5 (M-10): Unreliable session-level UDP datagram [streamID=flowID, seq=0]
+	CmdManifest     byte = 0x0E // v8.1 (Swell ePrint 2026/2924): Signed Server Statement (auto-updating pool/SNI manifest)
+	CmdUDPMigrate   byte = 0x0F // v8.1 (Stork arXiv:2610.06179): Authenticated direct-UDP migration offer from Exit-VPS
 
 	muxHdrSize                = 1 + 4 + 4 + 8 + 8 + 2 // 27 bytes: cmd(1) + streamID(4) + streamSeq(4) + seq(8) + ack(8) + len(2)
 	maxMuxPayload             = 15750                 // 27 + 15750 = 15777 <= 15935B -> fits in 1 exact 16000B Helix-Cell!
@@ -1330,6 +1332,8 @@ type SessionConfig struct {
 	MaxSessionRxBytes int64                                            // Hard session RX slab cap (0 = 32 MiB desktop / 16 MiB LowMemoryMode)
 	LowMemoryMode     bool                                             // Android low-RAM mode: 8 MiB stream / 16 MiB session auto-tune caps
 	OnDatagram        func(sess *Session, flowID uint32, payload []byte) // Invoked on incoming cmdDATAGRAM without a registered *DatagramFlow
+	// v8.1 (P1.1 UniProxy, ACM CoNEXT 2026 Best Paper): disable unified cross-flow scheduler (enabled by default!)
+	DisableUniProxy bool
 }
 
 func (c SessionConfig) withDefaults() SessionConfig {
@@ -1946,23 +1950,33 @@ type Session struct {
 	// Optional fast-path outgoing datagram sender (Phase C Helix-UDP-Sidecar);
 	// returns true if sent over native UDP fast-path, false to fall back to TCP cmdDATAGRAM.
 	dgramFastPath atomic.Pointer[func(flowID uint32, seq uint32, payload []byte) bool]
+	// v8.1: Control-plane extension handler (CmdManifest 0x0E, CmdUDPMigrate 0x0F) + early arrival/TX buffers.
+	ctrlExtHandler   atomic.Pointer[func(sess *Session, cmd byte, payload []byte)]
+	ctrlExtMu        sync.Mutex
+	pendingCtrlExt   []struct {
+		cmd     byte
+		payload []byte
+	}
+	pendingTxCtrlExt []muxFrame
 
 	// Unexported test hooks (always nil in production -> zero overhead)
 	testDropRxFrame      func(muxFrame) bool
 	testDropWindowUpdate func(muxFrame) bool
 
 	// Telemetry
-	Handovers           atomic.Int64
-	Rotations           atomic.Int64
-	ZeroRTTResumes      atomic.Int64
-	FramesReplayed      atomic.Int64
-	RTORetransmits      atomic.Int64
-	RACKRetransmits     atomic.Int64
-	StallEvents         atomic.Int64
-	WindowUpdatesSent   atomic.Int64
-	CoverCellsSent      atomic.Int64
-	SYNCoalesced        atomic.Int64
-	RLNCRecovered       atomic.Int64
+	Handovers                 atomic.Int64
+	Rotations                 atomic.Int64
+	ZeroRTTResumes            atomic.Int64
+	FramesReplayed            atomic.Int64
+	RTORetransmits            atomic.Int64
+	RACKRetransmits           atomic.Int64
+	StallEvents               atomic.Int64
+	WindowUpdatesSent         atomic.Int64
+	CoverCellsSent            atomic.Int64
+	SYNCoalesced              atomic.Int64
+	RLNCRecovered             atomic.Int64
+	UniProxyInteractiveRouted atomic.Int64
+	UniProxyBulkStriped       atomic.Int64
 	STORMP0Mirrored     atomic.Int64
 	DatagramsSent       atomic.Int64
 	DatagramsRecv       atomic.Int64
@@ -2300,6 +2314,54 @@ func (s *Session) SetDatagramFastPath(fn func(flowID uint32, seq uint32, payload
 	}
 	f := fn
 	s.dgramFastPath.Store(&f)
+}
+
+// SetControlExtensionHandler installs a callback for v8.1 session control-plane extensions
+// (CmdManifest 0x0E for Signed Server Statements and CmdUDPMigrate 0x0F for Stork UDP offers)
+// and immediately replays any early frames that arrived during the initial attach handshake!
+func (s *Session) SetControlExtensionHandler(fn func(sess *Session, cmd byte, payload []byte)) {
+	if s == nil {
+		return
+	}
+	if fn == nil {
+		s.ctrlExtHandler.Store(nil)
+		return
+	}
+	f := fn
+	s.ctrlExtMu.Lock()
+	s.ctrlExtHandler.Store(&f)
+	pending := s.pendingCtrlExt
+	s.pendingCtrlExt = nil
+	s.ctrlExtMu.Unlock()
+	for _, p := range pending {
+		go f(s, p.cmd, p.payload)
+	}
+}
+
+// SendControlExtension emits a v8.1 session control-plane extension frame (CmdManifest / CmdUDPMigrate)
+// over the priority control lane. If invoked before the first leg finishes attaching (e.g. inside
+// onSessionMaster), it buffers cleanly and flushes immediately once registerLeg attaches the leg.
+func (s *Session) SendControlExtension(cmd byte, payload []byte) bool {
+	if s == nil || s.IsClosed() || len(payload) > maxMuxPayload {
+		return false
+	}
+	if cmd != CmdManifest && cmd != CmdUDPMigrate {
+		return false
+	}
+	cp := make([]byte, len(payload))
+	copy(cp, payload)
+	f := muxFrame{cmd: cmd, streamID: 0, payload: cp}
+	if s.dispatchControlFrame(f) {
+		return true
+	}
+	s.ctrlExtMu.Lock()
+	if len(s.pendingTxCtrlExt) < 8 {
+		s.pendingTxCtrlExt = append(s.pendingTxCtrlExt, f)
+		s.ctrlExtMu.Unlock()
+		return true
+	}
+	s.ctrlExtMu.Unlock()
+	return false
 }
 
 // DeliverExternalDatagram injects a decrypted datagram received on an external UDP fast-path
@@ -3634,6 +3696,15 @@ func (s *Session) registerLeg(hs *helix_crypto.Stream, carrierName string, zeroR
 	go s.txLegLoop(al)
 	go s.rxLegLoop(al)
 
+	// v8.1: Flush any queued CmdManifest / CmdUDPMigrate control extensions pushed during onSessionMaster!
+	s.ctrlExtMu.Lock()
+	pendingTx := s.pendingTxCtrlExt
+	s.pendingTxCtrlExt = nil
+	s.ctrlExtMu.Unlock()
+	for _, pf := range pendingTx {
+		_ = al.tryEnqueueCtrl(pf)
+	}
+
 	// Re-announce flow-control windows after handover/new leg so dropped window updates never stall!
 	if legNum > 1 {
 		if !s.broadcastAllWindowUpdates() {
@@ -4665,6 +4736,12 @@ func (s *Session) pickLegBLEST(f muxFrame) *activeLeg {
 	// Stage 2: LW-MTS Front-Burst Multipath Splitting (first K=20..40 frames of each new stream)
 	if lwCand := s.pickLegLWMTSSplitLocked(f, minRTT); lwCand != nil {
 		return lwCand
+	}
+
+	// v8.1 P1.1: UniProxy Unified Cross-Flow Multipath Scheduler (ACM CoNEXT 2026 Best Paper)
+	// Isolates interactive/short flows from bulk queueing while striping bulk across unqueued BDP!
+	if !s.cfg.DisableUniProxy {
+		return s.pickLegUniProxyLocked(f)
 	}
 
 	// Asymmetric Split-Path for small control frames when LW-MTS is disabled or not applicable
@@ -5814,6 +5891,27 @@ func (s *Session) rxLegLoop(al *activeLeg) {
 		if f.cmd == cmdACK {
 			if len(f.payload) >= 10 && f.payload[0] == sackMagic {
 				s.processSACK(peerAck, f.payload)
+			}
+			f.release()
+			continue
+		}
+		if f.cmd == CmdManifest || f.cmd == CmdUDPMigrate {
+			cp := make([]byte, len(f.payload))
+			copy(cp, f.payload)
+			s.ctrlExtMu.Lock()
+			hp := s.ctrlExtHandler.Load()
+			if hp != nil && *hp != nil {
+				fn := *hp
+				s.ctrlExtMu.Unlock()
+				go fn(s, f.cmd, cp)
+			} else {
+				if len(s.pendingCtrlExt) < 8 {
+					s.pendingCtrlExt = append(s.pendingCtrlExt, struct {
+						cmd     byte
+						payload []byte
+					}{cmd: f.cmd, payload: cp})
+				}
+				s.ctrlExtMu.Unlock()
 			}
 			f.release()
 			continue

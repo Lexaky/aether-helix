@@ -105,6 +105,7 @@ type serverSession struct {
 	downReady  chan struct{}
 	downDone   chan struct{}
 	downClosed bool
+	h2wf       *H2WFShaper
 
 	lastActUnix atomic.Int64
 	closeOnce   sync.Once
@@ -119,6 +120,7 @@ func newServerSession(sidHex string, uid [8]byte, sec string, hasUser bool) *ser
 		upOOO:      make(map[uint64][]byte, 16),
 		downReady:  make(chan struct{}),
 		downDone:   make(chan struct{}),
+		h2wf:       NewH2WFShaper(DefaultH2WFConfig()),
 	}
 	ss.upCond = sync.NewCond(&ss.upMu)
 	ss.lastActUnix.Store(time.Now().Unix())
@@ -212,12 +214,26 @@ func (s *serverSession) Write(p []byte) (int, error) {
 	if s.downClosed || s.downWriter == nil {
 		return 0, io.ErrClosedPipe
 	}
-	n, err := s.downWriter.Write(p)
-	if err == nil && s.downFlush != nil {
-		s.downFlush.Flush()
+	// v8.1 (arXiv:2609.05119): HTTP/2 native WF-shaping splits early downlink writes into
+	// varied DATA sub-chunks with individual Flush() calls mimicking multiplexed H2 resources.
+	chunks, delay := s.h2wf.PlanDownlinkChunks(len(p))
+	off := 0
+	for i, csz := range chunks {
+		n, err := s.downWriter.Write(p[off : off+csz])
+		off += n
+		if err != nil {
+			s.lastActUnix.Store(time.Now().Unix())
+			return off, err
+		}
+		if s.downFlush != nil {
+			s.downFlush.Flush()
+		}
+		if delay > 0 && i+1 < len(chunks) {
+			time.Sleep(delay)
+		}
 	}
 	s.lastActUnix.Store(time.Now().Unix())
-	return n, err
+	return off, nil
 }
 
 func (s *serverSession) Close() error {
@@ -529,6 +545,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store, no-transform")
 		w.Header().Set("X-Accel-Buffering", "no")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		ApplyResponsePaddingHeader(w.Header())
 		var eb [8]byte
 		_, _ = rand.Read(eb[:])
 		w.Header().Set("ETag", `"`+hex.EncodeToString(eb[:])+`"`)
@@ -576,6 +593,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.PostsHandled.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
+		ApplyResponsePaddingHeader(w.Header())
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"ok":true}`))
 
@@ -693,6 +711,7 @@ type clientStream struct {
 
 	seqMu   sync.Mutex
 	nextSeq uint64
+	h2wf    *H2WFShaper
 
 	closed    chan struct{}
 	closeOnce sync.Once
@@ -825,6 +844,7 @@ func Dial(ctx context.Context, opts DialOptions) (io.ReadWriteCloser, error) {
 		downBody:    resp.Body,
 		downCancel:  downCancel,
 		xmuxCreated: time.Now(),
+		h2wf:        NewH2WFShaper(DefaultH2WFConfig()),
 		closed:      make(chan struct{}),
 	}, nil
 }
@@ -861,7 +881,11 @@ func (c *clientStream) Write(p []byte) (int, error) {
 			return written, io.ErrClosedPipe
 		default:
 		}
-		end := written + defaultChunkBytes
+		step := c.h2wf.NextUploadChunkSize(len(p)-written, defaultChunkBytes)
+		if step <= 0 {
+			step = defaultChunkBytes
+		}
+		end := written + step
 		if end > len(p) {
 			end = len(p)
 		}

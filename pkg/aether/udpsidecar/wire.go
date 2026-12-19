@@ -36,14 +36,18 @@ const (
 	dirServerToClient byte = 0x02
 
 	// Packet types
-	pktProbeReq    byte = 0x01 // Client -> Server RTT/loss probe
-	pktProbeResp   byte = 0x02 // Server -> Client RTT/loss probe reply
-	pktDatagram    byte = 0x03 // Unreliable cmdDATAGRAM fast-path (games/VoIP/DNS)
-	pktDatagramFEC byte = 0x04 // GF(2^8) parity shard for small datagrams (0-RTT recovery)
-	pktBulkData    byte = 0x10 // Brutal-paced reliable bulk data chunk
-	pktBulkACK     byte = 0x11 // Cumulative ACK + 64-bit SACK + loss telemetry
-	pktBulkFEC     byte = 0x12 // Proactive GF(2^8) parity for Brutal bulk stream
-	pktBulkClose   byte = 0x13 // Graceful bulk stream teardown
+	pktProbeReq     byte = 0x01 // Client -> Server RTT/loss probe
+	pktProbeResp    byte = 0x02 // Server -> Client RTT/loss probe reply
+	pktDatagram     byte = 0x03 // Unreliable cmdDATAGRAM fast-path (games/VoIP/DNS)
+	pktDatagramFEC  byte = 0x04 // GF(2^8) systematic parity shard for small datagrams (v8.0 compat)
+	pktDatagramRLNC byte = 0x05 // v8.1: Sliding-Window RLNC coded packet for small datagrams (arXiv:2610.28097)
+	pktMigrateProbe byte = 0x06 // v8.1: Stork connection migration PATH_CHALLENGE (arXiv:2610.06179)
+	pktMigrateOK    byte = 0x07 // v8.1: Stork connection migration PATH_RESPONSE
+	pktBulkData     byte = 0x10 // Brutal/Olympus-paced reliable bulk data chunk
+	pktBulkACK      byte = 0x11 // Cumulative ACK + 64-bit SACK + loss/queue telemetry
+	pktBulkFEC      byte = 0x12 // Proactive GF(2^8) systematic parity for bulk stream (v8.0 compat)
+	pktBulkClose    byte = 0x13 // Graceful bulk stream teardown
+	pktBulkRLNC     byte = 0x14 // v8.1: Sliding-Window RLNC coded repair packet for bulk stream
 )
 
 // SessionKeys holds the directional AEAD ciphers, O(1) session token, and LWO obfuscation seed.
