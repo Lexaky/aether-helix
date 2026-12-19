@@ -1,0 +1,120 @@
+// =============================================================================
+// Aether-Helix v8.0 — Verifpal 1.6.9 Model 4/4:
+//   Phase A O(1) Per-User Masked-UserID Isolation + Phase B/D E2E HLX9
+//   Zero-Trust Bridge & CDN Isolation
+//
+// Proves under active attacker + Compromised Malicious User B (leaks uid_b,
+// sec_b, spub, and bridge/CDN outer link) + phase[1] CRQC:
+//   1. Compromising User B's full credentials (uid_b, sec_b) + Bridge/CDN
+//      MITM NEVER reveals Alice's masked UserID (uid_a) or breaks Alice's
+//      HLX9 session keys (k_c2s_a, k_s2c_a) or payload (app_secret_a)!
+//   2. Even if an attacker learns spub and attempts to spoof Alice over
+//      Reality O(1) SessionID or XHTTP CDN Bearer, Alice's server confirm
+//      and client auth preserve injective authentication!
+//   3. Zero-Trust Bridge / Cloudflare CDN (modeled as full active attacker
+//      controlling the outer transport!) learns zero E2E plaintext even under
+//      phase[1] CRQC + leaks sk_s, sec_a (post-quantum HNDL confidentiality!).
+//
+// Run: verifpal verify --fail-on-attack docs/formal/helix_v80_multiuser.vp
+// =============================================================================
+
+attacker[active]
+
+principal ExitServer[
+	knows private sk_s, uid_a, sec_a, uid_b, sec_b
+	knows public dom_uid, dom_sid, dom_xwing, dom_c2s, dom_s2c, dom_conf, dom_auth
+	spub = PUBKEY[weak from phase 1](sk_s)
+	// Malicious / revoked User B's entire credentials are leaked to the attacker in Phase 0!
+	leaks uid_b, sec_b
+]
+
+principal Alice[
+	knows private uid_a, sec_a, app_secret_a
+	knows public dom_uid, dom_sid, dom_xwing, dom_c2s, dom_s2c, dom_conf, dom_auth
+]
+
+ExitServer -> Alice: [spub]
+
+// Flight 1: Alice seals O(1) masked-UserID Reality SessionID + E2E HLX9 X-Wing (runs cleanly over Direct, ZTB v2, or Cloudflare XHTTP!)
+principal Alice[
+	generates e_c_a, ch_rand_a, cli_x_a, dk_pq_a, cli_nonce_a
+	g_ec_a = PUBKEY[weak from phase 1](e_c_a)
+	cli_pub_x_a = PUBKEY[weak from phase 1](cli_x_a)
+	ek_pq_a = PUBKEY(dk_pq_a)
+
+	// O(1) Reality SessionID: masked_uid_a || AEAD(auth_key_a, ts)
+	ss_outer_a = DH_KEX(spub, e_c_a)
+	uid_mask_a = HKDF(ss_outer_a, ch_rand_a, dom_uid)
+	masked_uid_a = AEAD_ENC(uid_mask_a, ch_rand_a, uid_a, g_ec_a)
+	sid_key_a = HKDF(sec_a, HASH(ss_outer_a, ch_rand_a, uid_a), dom_sid)
+	sid_tag_a = MAC(sid_key_a, HASH(ch_rand_a, g_ec_a, masked_uid_a))
+
+	// E2E HLX9 ClientHello (bound strictly to ExitServer spub + Alice's independent sec_a!)
+	ss_es_a = DH_KEX(spub, cli_x_a)
+	cli_auth_a = MAC(sec_a, HASH(dom_auth, ss_es_a, cli_pub_x_a, HASH(spub, ek_pq_a, cli_nonce_a)))
+]
+
+Alice -> ExitServer: g_ec_a, ch_rand_a, masked_uid_a, sid_tag_a, cli_pub_x_a, ek_pq_a, cli_nonce_a, cli_auth_a
+
+principal ExitServer[
+	// O(1) unmask of uid_a -> O(1) lookup -> verify per-user sid_tag_a
+	ss_outer_s = DH_KEX(g_ec_a, sk_s)
+	uid_mask_s = HKDF(ss_outer_s, ch_rand_a, dom_uid)
+	dec_uid_a = AEAD_DEC(uid_mask_s, ch_rand_a, masked_uid_a, g_ec_a)?
+	_ = ASSERT(dec_uid_a, uid_a)?
+	sid_key_s = HKDF(sec_a, HASH(ss_outer_s, ch_rand_a, dec_uid_a), dom_sid)
+	_ = ASSERT(sid_tag_a, MAC(sid_key_s, HASH(ch_rand_a, g_ec_a, masked_uid_a)))?
+
+	// Verify E2E HLX9 ClientAuth using Alice's independent sec_a (isolated from leaked sec_b!)
+	ss_es_s = DH_KEX(cli_pub_x_a, sk_s)
+	_ = ASSERT(cli_auth_a, MAC(sec_a, HASH(dom_auth, ss_es_s, cli_pub_x_a, HASH(spub, ek_pq_a, cli_nonce_a))))?
+
+	generates srv_x_a, r_pq_a, srv_nonce_a
+	srv_pub_x_a = PUBKEY[weak from phase 1](srv_x_a)
+	ss_ee_s = DH_KEX(cli_pub_x_a, srv_x_a)
+	ss_pq_s, ct_pq_a = KEM_ENCAP(ek_pq_a, r_pq_a)
+
+	th_s = HASH(cli_nonce_a, srv_nonce_a, cli_pub_x_a, srv_pub_x_a, HASH(ek_pq_a, ct_pq_a))
+	master_s = HKDF(sec_a, HASH(ss_pq_s, ss_ee_s, ss_es_s, HASH(ct_pq_a, ek_pq_a, cli_pub_x_a, srv_pub_x_a, spub), th_s), dom_xwing)
+	k_c2s_s = HKDF(master_s, th_s, dom_c2s)
+	k_s2c_s = HKDF(master_s, th_s, dom_s2c)
+	srv_confirm_a = MAC(master_s, HASH(dom_conf, k_c2s_s, k_s2c_s, th_s))
+]
+
+ExitServer -> Alice: srv_pub_x_a, ct_pq_a, srv_nonce_a, srv_confirm_a
+
+principal Alice[
+	ss_ee_c = DH_KEX(srv_pub_x_a, cli_x_a)
+	ss_pq_c = KEM_DECAP(dk_pq_a, ct_pq_a)
+	th_c = HASH(cli_nonce_a, srv_nonce_a, cli_pub_x_a, srv_pub_x_a, HASH(ek_pq_a, ct_pq_a))
+	master_c = HKDF(sec_a, HASH(ss_pq_c, ss_ee_c, ss_es_a, HASH(ct_pq_a, ek_pq_a, cli_pub_x_a, srv_pub_x_a, spub), th_c), dom_xwing)
+	k_c2s_c = HKDF(master_c, th_c, dom_c2s)
+	k_s2c_c = HKDF(master_c, th_c, dom_s2c)
+	_ = ASSERT(srv_confirm_a, MAC(master_c, HASH(dom_conf, k_c2s_c, k_s2c_c, th_c)))?
+	// Only accepted keys (strictly post-srv_confirm verification!) are promoted into active stream state.
+	accepted_k_c2s_c = HKDF(k_c2s_c, srv_confirm_a, dom_c2s)
+	accepted_k_s2c_c = HKDF(k_s2c_c, srv_confirm_a, dom_s2c)
+	ct_app_a = AEAD_ENC(accepted_k_c2s_c, cli_nonce_a, app_secret_a, th_c)
+]
+
+Alice -> ExitServer: ct_app_a
+
+principal ExitServer[
+	accepted_k_c2s_s = HKDF(k_c2s_s, srv_confirm_a, dom_c2s)
+	dec_app_a = AEAD_DEC(accepted_k_c2s_s, cli_nonce_a, ct_app_a, th_s)?
+]
+
+// Phase 1: CRQC breaks ALL classical X25519 keys AND Server's static key + Alice's secret leak later (HNDL test!)
+phase[1]
+
+principal ExitServer[
+	leaks sk_s, sec_a
+]
+
+queries[
+	confidentiality? app_secret_a
+	confidentiality? accepted_k_c2s_c
+	confidentiality? accepted_k_s2c_c
+	authentication? ExitServer -> Alice: srv_confirm_a
+	authentication? Alice -> ExitServer: ct_app_a
+]

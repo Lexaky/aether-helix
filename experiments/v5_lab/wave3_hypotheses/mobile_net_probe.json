@@ -1,0 +1,20 @@
+{
+  "timestamp": "2026-12-17T07:09:10Z",
+  "n10_pure_tcp_syn_rtt_ms": {
+    "github.com": 191.8,
+    "nl.wikipedia.org": 198.4,
+    "vk.com": 157.6,
+    "vps_2.26.137.58:8080": 199.8,
+    "www.apple.com": 174.9,
+    "www.cloudflare.com": 156.7,
+    "ya.ru": 150.8
+  },
+  "h2_port8080_scope_check": "PASS_HTTP_REPLY(128B)",
+  "cloudflare_direct_status": "3.85 Mbps (OK(2097152B))",
+  "h16_autotune_mbps": 6.327061293839221,
+  "h16_pinned_1mb_mbps": 7.3359555586604825,
+  "h15_direct_1stream_mbps": 6.327061293839221,
+  "h15_direct_2stream_mbps": 8.171092265543036,
+  "h15_direct_4stream_mbps": 7.526163502863949,
+  "h15_target": "mirror.yandex.ru"
+}

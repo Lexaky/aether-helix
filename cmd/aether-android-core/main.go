@@ -1,0 +1,80 @@
+package main
+
+import (
+	"flag"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"runtime/debug"
+	"strings"
+	"syscall"
+	"time"
+
+	"proto-lab/pkg/aether/core"
+)
+
+func main() {
+	// Android Optimization: bound Go heap to 48 MiB to prevent Android LMK kills and smooth GC pauses!
+	debug.SetMemoryLimit(48 << 20)
+	debug.SetGCPercent(100)
+
+	apiSock := flag.String("api-sock", "", "Required private Unix domain socket path for JSON control API (chmod 0600, SO_PEERCRED)")
+	tunSock := flag.String("tun-sock", "", "Optional private Unix domain socket path to receive Android VpnService TUN fd via SCM_RIGHTS")
+	cronetSock := flag.String("cronet-sock", "", "Optional private Unix domain socket path for :vpn CronetCarrier bidirectional stream bridge")
+	flag.Parse()
+
+	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+
+	// AUD-06: Fail closed unless both private Unix control socket and session AETHER_API_TOKEN are provided.
+	if strings.TrimSpace(*apiSock) == "" {
+		log.Fatal("[SEC] -api-sock is required (TCP loopback control API is permanently disabled)")
+	}
+	apiToken := strings.TrimSpace(os.Getenv("AETHER_API_TOKEN"))
+	if len(apiToken) < 16 {
+		log.Fatal("[SEC] AETHER_API_TOKEN env var (>=16 chars) is required")
+	}
+
+	engine := core.NewClientEngine()
+	engine.SetLowMemoryMode(true)
+	tunMgr := newTunManager(engine)
+	if strings.TrimSpace(*tunSock) != "" {
+		if err := tunMgr.StartListener(*tunSock); err != nil {
+			log.Printf("[WARN] tun-sock listener failed (%s): %v", *tunSock, err)
+		}
+	}
+
+	var cronet *cronetBridge
+	if strings.TrimSpace(*cronetSock) != "" {
+		cronet = newCronetBridge(*cronetSock, apiToken)
+		if cronet.AttachToEngine(engine) {
+			engine.Logf("CronetCarrier Unix bridge wired at %s", *cronetSock)
+		}
+	}
+
+	ctrlLn, err := newControlUnixListener(*apiSock, uint32(os.Getuid()))
+	if err != nil {
+		log.Fatalf("[SEC] control unix socket init failed: %v", err)
+	}
+
+	mux := newControlMux(engine, tunMgr, cronet)
+	srv := &http.Server{
+		Handler:           requireAPIToken(apiToken, mux),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	go func() {
+		log.Printf("[Aether Android Core v7.6] Control API listening on unix://%s (0600, SO_PEERCRED uid=%d + AETHER_API_TOKEN)", *apiSock, os.Getuid())
+		if err := srv.Serve(ctrlLn); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("control api serve: %v", err)
+		}
+	}()
+
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	<-sig
+	tunMgr.Close()
+	engine.Stop()
+	_ = srv.Close()
+	_ = ctrlLn.Close()
+}

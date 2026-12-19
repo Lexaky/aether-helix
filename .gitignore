@@ -1,0 +1,60 @@
+# Compiled binaries & build outputs
+bin/
+dist/
+*.exe
+*.test
+*.so
+*.dll
+*.dylib
+*.apk
+*.aab
+*.wasm
+*_linux
+*_arm64
+tools/leak_audit/profiles/
+
+# Android build artifacts & signing keys (NEVER commit keystores!)
+android/build/
+android/app/libs_jni/
+*.jks
+*.keystore
+*.p12
+
+# Local secrets, identity keys, user stores, and env files
+*.key
+*.key.tls
+*.key.rsa
+*.pem
+users.json
+aether-users.json
+*.env
+.env
+
+# Packet captures, diagnostic bundles, logs & temporary experiment outputs
+bundles/
+*.pcap
+*.pcapng
+*.log
+*.jsonl
+results.json
+audit_report.json
+deep_audit_report.json
+ml_v2_audit.json
+ml_v2_meta.json
+stage_a_audit.json
+stage_a_meta.json
+stage_bc_audit.json
+stage_b_meta.json
+stage_c_meta.json
+stage_d_e2e.json
+supplemental_results.json
+tspu_anatomy.json
+$c
+$m
+
+# Python bytecode & OS clutter
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+Thumbs.db

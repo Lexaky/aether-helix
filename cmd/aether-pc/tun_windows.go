@@ -1,0 +1,1161 @@
+//go:build windows
+
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	tun "github.com/sagernet/sing-tun"
+	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/control"
+	"github.com/sagernet/sing/common/logger"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/common/x/list"
+	"golang.org/x/sys/windows"
+
+	"proto-lab/pkg/aether/core"
+	"proto-lab/pkg/aether/netutil"
+)
+
+// isElevatedFn is overridable in unit tests so non-admin error handling is verified deterministically
+// regardless of whether the test process runs elevated.
+var isElevatedFn = isProcessElevatedWindows
+
+func isProcessElevatedWindows() bool {
+	return windows.GetCurrentProcessToken().IsElevated()
+}
+
+func windowsSystem32Dir() string {
+	if sysDir, err := windows.GetSystemDirectory(); err == nil && sysDir != "" {
+		return sysDir
+	}
+	if root := os.Getenv("SystemRoot"); root != "" {
+		return filepath.Join(root, "System32")
+	}
+	return `C:\Windows\System32`
+}
+
+// findWintunDLL checks whether an external wintun.dll exists next to the executable or in System32.
+// Note: sing-tun v0.9.6 also embeds wintun.dll in memory via memmod, so an external DLL is only
+// required if in-memory loading is blocked by host security policy.
+func findWintunDLL(exeDir, system32Dir string) string {
+	candidates := []string{}
+	if exeDir != "" {
+		candidates = append(candidates, filepath.Join(exeDir, "wintun.dll"))
+	}
+	if system32Dir != "" {
+		candidates = append(candidates, filepath.Join(system32Dir, "wintun.dll"))
+	}
+	for _, p := range candidates {
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			return p
+		}
+	}
+	return ""
+}
+
+func checkWinTunPrereqs(elevated bool) error {
+	if !elevated {
+		return errors.New(errMsgWinTunAdmin)
+	}
+	return nil
+}
+
+func formatWinTunStartError(stage string, err error, externalDLL string) error {
+	if err == nil {
+		return nil
+	}
+	if externalDLL == "" {
+		return fmt.Errorf("%s [%s: %w]", errMsgWinTunAdmin, stage, err)
+	}
+	return fmt.Errorf("%s (wintun.dll найден: %s) [%s: %w]", errMsgWinTunAdmin, externalDLL, stage, err)
+}
+
+func isIPv6ConfigError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "ipv6") || strings.Contains(msg, "af_inet6")
+}
+
+func isWFPStartError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "fwpm") || strings.Contains(msg, "bfe")
+}
+
+const tunPacketHeadroom = 128 // >= IPv6(40) + UDP(8) + sing-tun PacketOffset; avoids realloc/copy in sing-tun WritePacket
+
+var winUDPBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 65536)
+		return &b
+	},
+}
+
+type winPhysicalIfState struct {
+	ifMon    tun.DefaultInterfaceMonitor
+	ifFinder *control.DefaultInterfaceFinder
+	stackCtx context.Context
+}
+
+type winTunFactory struct {
+	newTun   func(opts tun.Options) (tun.Tun, error)
+	newStack func(stack string, opts tun.StackOptions) (tun.Stack, error)
+}
+
+func defaultWinTunFactory() winTunFactory {
+	return winTunFactory{
+		newTun: func(opts tun.Options) (tun.Tun, error) {
+			return tun.New(opts)
+		},
+		newStack: tun.NewStack,
+	}
+}
+
+func startWinTunWithFallbacks(
+	stackCtx context.Context,
+	baseOpts tun.Options,
+	handler tun.Handler,
+	ifFinder control.InterfaceFinder,
+	dllPath string,
+	factory winTunFactory,
+	logf func(format string, args ...any),
+) (tun.Tun, tun.Stack, tun.Options, error) {
+	if factory.newTun == nil {
+		factory.newTun = func(opts tun.Options) (tun.Tun, error) {
+			return tun.New(opts)
+		}
+	}
+	if factory.newStack == nil {
+		factory.newStack = tun.NewStack
+	}
+	tryOnce := func(opts tun.Options) (tun.Tun, tun.Stack, string, error) {
+		rawTun, nerr := factory.newTun(opts)
+		if nerr != nil {
+			return nil, nil, "create wintun adapter", nerr
+		}
+		stackOpts := tun.StackOptions{
+			Context:                stackCtx,
+			Tun:                    rawTun,
+			TunOptions:             opts,
+			UDPTimeout:             udpSessionIdleTimeout,
+			ICMPTimeout:            30 * time.Second,
+			Handler:                handler,
+			Logger:                 logger.NOP(),
+			ForwarderBindInterface: false,
+			InterfaceFinder:        ifFinder,
+		}
+		st, serr := factory.newStack("system", stackOpts)
+		if serr != nil {
+			_ = rawTun.Close()
+			return nil, nil, "init system stack", serr
+		}
+		if rerr := rawTun.Start(); rerr != nil {
+			_ = st.Close()
+			_ = rawTun.Close()
+			return nil, nil, "apply routes", rerr
+		}
+		if serr := st.Start(); serr != nil {
+			_ = st.Close()
+			_ = rawTun.Close()
+			return nil, nil, "start system stack", serr
+		}
+		return rawTun, st, "", nil
+	}
+
+	tryWithIPv6Fallback := func(opts tun.Options) (tun.Tun, tun.Stack, tun.Options, error) {
+		rawTun, st, stage, err := tryOnce(opts)
+		if err != nil && len(opts.Inet6Address) > 0 && isIPv6ConfigError(err) {
+			if logf != nil {
+				logf("Windows TUN: IPv6 unavailable during %s (%v), retrying IPv4-only", stage, err)
+			}
+			opts.Inet6Address = nil
+			opts.Inet6RouteExcludeAddress = nil
+			rawTun, st, stage, err = tryOnce(opts)
+		}
+		if err != nil {
+			return nil, nil, opts, formatWinTunStartError(stage, err, dllPath)
+		}
+		return rawTun, st, opts, nil
+	}
+
+	rawTun, st, effOpts, err := tryWithIPv6Fallback(baseOpts)
+	if err != nil && baseOpts.StrictRoute && isWFPStartError(err) {
+		if logf != nil {
+			logf("Windows TUN: WFP StrictRoute unavailable (%v), retrying with AutoRoute only", err)
+		}
+		retryOpts := effOpts
+		retryOpts.StrictRoute = false
+		rawTun, st, effOpts, err = tryWithIPv6Fallback(retryOpts)
+	}
+	if err != nil {
+		return nil, nil, effOpts, err
+	}
+	return rawTun, st, effOpts, nil
+}
+
+type tunManager struct {
+	engine    *core.ClientEngine
+	dns       *dnsCache
+	dnsPool   *persistentDNSTunnel
+	directIPs *directIPTable
+	dnsSem    chan struct{}
+
+	lifecycleMu sync.Mutex
+	stackCtx    context.Context
+	stackCancel context.CancelFunc
+	stack       tun.Stack
+	rawTun      tun.Tun
+	netMon      tun.NetworkUpdateMonitor
+	ifMon       tun.DefaultInterfaceMonitor
+	ifMonCb     *list.Element[tun.DefaultInterfaceUpdateCallback]
+
+	physIf              atomic.Pointer[winPhysicalIfState]
+	exclusions          atomic.Pointer[tunRouteExclusions]
+	active              atomic.Bool
+	strictRouteDisabled atomic.Bool
+	ipv6Disabled        atomic.Bool
+	outerDNSRR          atomic.Uint32
+}
+
+func newTunManager(engine *core.ClientEngine) *tunManager {
+	var dialFn func(ctx context.Context, target string) (io.ReadWriteCloser, error)
+	if engine != nil {
+		dialFn = engine.DialTargetContext
+	}
+	return &tunManager{
+		engine:    engine,
+		dns:       newDNSCache(),
+		dnsPool:   newPersistentDNSTunnel(dialFn, defaultDNSUpstreams, defaultDNSTimeout),
+		directIPs: newDirectIPTable(),
+		dnsSem:    make(chan struct{}, maxConcurrentDNS),
+	}
+}
+
+func (m *tunManager) Active() bool { return m.active.Load() }
+
+// Warning returns an explicit user-visible warning when Windows TUN degraded to
+// StrictRoute=false (SMHNR DNS leak risk) or IPv4-only mode (AAAA filtering active).
+func (m *tunManager) Warning() string {
+	if !m.active.Load() {
+		return ""
+	}
+	return formatTunWarning(m.strictRouteDisabled.Load(), m.ipv6Disabled.Load())
+}
+
+// CheckPrereqs verifies Windows elevation requirements without mutating any adapter or route.
+func (m *tunManager) CheckPrereqs() error {
+	return checkWinTunPrereqs(isElevatedFn())
+}
+
+func (m *tunManager) ResetNetwork() {
+	m.directIPs.Clear()
+	m.dnsPool.Reset()
+	m.lifecycleMu.Lock()
+	st := m.stack
+	m.lifecycleMu.Unlock()
+	if st != nil {
+		st.ResetNetwork()
+	}
+}
+
+func (m *tunManager) udpRelayActive() bool {
+	return m.engine != nil && m.engine.UDPRelayEnabled()
+}
+
+// Start creates and activates the Windows WinTun adapter (sing-tun system stack) with strict
+// server-IP & LAN route exclusions so outer Helix traffic never loops into TUN.
+// On ANY error, all partially created resources/routes/monitors are rolled back cleanly.
+func (m *tunManager) Start(cfg core.Config) error {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+
+	// 1. Safe privilege check BEFORE touching any routes or WinTun adapter.
+	if err := checkWinTunPrereqs(isElevatedFn()); err != nil {
+		return err
+	}
+
+	exeDir := ""
+	if exePath, err := os.Executable(); err == nil {
+		exeDir = filepath.Dir(exePath)
+	}
+	dllPath := findWintunDLL(exeDir, windowsSystem32Dir())
+
+	// 2. Resolve ServerHost to IPv4/IPv6 BEFORE creating TUN to prevent routing loops!
+	excl, err := buildTunRouteExclusions(context.Background(), cfg, nil)
+	if err != nil {
+		return err
+	}
+
+	// Tear down any previous TUN instance cleanly before starting a fresh one.
+	m.stopLocked()
+
+	// 3. Start Windows network & default-interface monitors (required by sing-tun AutoRoute
+	// AND used to bind direct split-tunnel sockets to the physical NIC via IP_UNICAST_IF).
+	ifFinder := control.NewDefaultInterfaceFinder()
+	netMon, err := tun.NewNetworkUpdateMonitor(logger.NOP())
+	if err != nil {
+		return formatWinTunStartError("network monitor", err, dllPath)
+	}
+	ifMon, err := tun.NewDefaultInterfaceMonitor(netMon, logger.NOP(), tun.DefaultInterfaceMonitorOptions{
+		InterfaceFinder: ifFinder,
+	})
+	if err != nil {
+		_ = netMon.Close()
+		return formatWinTunStartError("interface monitor", err, dllPath)
+	}
+	if err := netMon.Start(); err != nil {
+		_ = netMon.Close()
+		return formatWinTunStartError("start network monitor", err, dllPath)
+	}
+	if err := ifMon.Start(); err != nil {
+		_ = ifMon.Close()
+		_ = netMon.Close()
+		return formatWinTunStartError("start interface monitor", err, dllPath)
+	}
+	cleanupMonitors := func() {
+		_ = ifMon.Close()
+		_ = netMon.Close()
+	}
+
+	tunOpts := tun.Options{
+		Name:                     winTunName,
+		MTU:                      winTunMTU,
+		Inet4Address:             []netip.Prefix{tunIPv4Prefix},
+		Inet6Address:             []netip.Prefix{tunIPv6Prefix},
+		AutoRoute:                true,
+		StrictRoute:              true,
+		DNSMode:                  tun.DNSModeHijack,
+		Inet4RouteExcludeAddress: excl.Inet4,
+		Inet6RouteExcludeAddress: excl.Inet6,
+		InterfaceFinder:          ifFinder,
+		InterfaceMonitor:         ifMon,
+		Logger:                   logger.NOP(),
+	}
+
+	// Pre-install exclusions, physical interface pointers, and physical-NIC outer dialer
+	// BEFORE applying WinTun routes so multi-IP / DNS round-robin Helix legs NEVER loop into TUN (M-12).
+	stackCtx, cancel := context.WithCancel(context.Background())
+	m.exclusions.Store(excl)
+	m.physIf.Store(&winPhysicalIfState{ifMon: ifMon, ifFinder: ifFinder, stackCtx: stackCtx})
+	if m.engine != nil {
+		m.engine.SetOuterDialer(m.dialOuterBypassTUN)
+	}
+
+	var logf func(string, ...any)
+	if m.engine != nil {
+		logf = m.engine.Logf
+	}
+	rawTun, st, effOpts, err := startWinTunWithFallbacks(
+		stackCtx,
+		tunOpts,
+		&winTunHandler{mgr: m},
+		ifFinder,
+		dllPath,
+		defaultWinTunFactory(),
+		logf,
+	)
+	if err != nil {
+		cancel()
+		if m.engine != nil {
+			m.engine.SetOuterDialer(nil)
+		}
+		m.physIf.Store(nil)
+		m.exclusions.Store(nil)
+		cleanupMonitors()
+		return err
+	}
+
+	cbElem := ifMon.RegisterCallback(func(di *control.Interface, _ int) {
+		if di != nil && strings.EqualFold(di.Name, winTunName) {
+			return
+		}
+		m.ResetNetwork()
+		if m.engine != nil {
+			m.engine.TriggerNetworkHandover()
+		}
+	})
+
+	m.stackCtx = stackCtx
+	m.stackCancel = cancel
+	m.stack = st
+	m.rawTun = rawTun
+	m.netMon = netMon
+	m.ifMon = ifMon
+	m.ifMonCb = cbElem
+	m.strictRouteDisabled.Store(!effOpts.StrictRoute)
+	m.ipv6Disabled.Store(len(effOpts.Inet6Address) == 0)
+	m.active.Store(true)
+
+	if m.engine != nil {
+		srvStrs := make([]string, 0, len(excl.ServerAddrs))
+		for _, a := range excl.ServerAddrs {
+			srvStrs = append(srvStrs, a.String())
+		}
+		physName := "auto"
+		if name, idx, _, ok := m.defaultPhysicalInterface(); ok {
+			physName = fmt.Sprintf("%s#%d", name, idx)
+		}
+		dllNote := "embedded"
+		if dllPath != "" {
+			dllNote = dllPath
+		}
+		m.engine.Logf("Windows L3 TUN ACTIVE (%s, MTU=%d, system stack, wintun=%s, bypass=%s, strict=%v, ipv6=%v, excluded_srv=[%s], split=%v, udp_relay=%v)",
+			winTunName, winTunMTU, dllNote, physName, effOpts.StrictRoute, len(effOpts.Inet6Address) > 0, strings.Join(srvStrs, ","), cfg.SplitTunnel, m.udpRelayActive())
+		if warn := m.Warning(); warn != "" {
+			m.engine.Logf("WARN: %s", warn)
+		}
+	}
+	return nil
+}
+
+// Stop tears down Windows TUN cleanly, closing the WinTun adapter (which removes all routes
+// attached to the adapter LUID, closes any WFP StrictRoute filters, and flushes Windows DNS cache).
+func (m *tunManager) Stop() {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+	m.stopLocked()
+}
+
+func (m *tunManager) stopLocked() {
+	wasActive := m.active.Swap(false)
+	m.strictRouteDisabled.Store(false)
+	m.ipv6Disabled.Store(false)
+	if m.engine != nil {
+		m.engine.SetOuterDialer(nil)
+	}
+	m.directIPs.Clear()
+	m.dns.Clear()
+	m.dnsPool.Reset()
+	m.physIf.Store(nil)
+	m.exclusions.Store(nil)
+
+	if m.ifMon != nil && m.ifMonCb != nil {
+		m.ifMon.UnregisterCallback(m.ifMonCb)
+		m.ifMonCb = nil
+	}
+	if m.stackCancel != nil {
+		m.stackCancel()
+		m.stackCancel = nil
+	}
+	m.stackCtx = nil
+	if m.stack != nil {
+		_ = m.stack.Close()
+		m.stack = nil
+	}
+	if m.rawTun != nil {
+		_ = m.rawTun.Close()
+		m.rawTun = nil
+	}
+	if m.ifMon != nil {
+		_ = m.ifMon.Close()
+		m.ifMon = nil
+	}
+	if m.netMon != nil {
+		_ = m.netMon.Close()
+		m.netMon = nil
+	}
+	if wasActive && m.engine != nil {
+		m.engine.Logf("Windows TUN stopped cleanly; routes & DNS cache restored")
+	}
+}
+
+func (m *tunManager) defaultPhysicalInterface() (name string, index int, finder control.InterfaceFinder, ok bool) {
+	st := m.physIf.Load()
+	if st == nil || st.ifMon == nil || st.ifFinder == nil {
+		return "", -1, nil, false
+	}
+	di := st.ifMon.DefaultInterface()
+	if di == nil || di.Index <= 0 || strings.EqualFold(di.Name, winTunName) {
+		return "", -1, nil, false
+	}
+	return di.Name, di.Index, st.ifFinder, true
+}
+
+// dialDirectBypassTUN dials a direct TCP or UDP socket explicitly bound to the physical
+// Windows default interface via IP_UNICAST_IF / IPV6_UNICAST_IF so direct Split-Tunnel
+// traffic to public RU IPs or RU DNS servers NEVER loops back into WinTun.
+func (m *tunManager) dialDirectBypassTUN(ctx context.Context, network, addr string) (net.Conn, error) {
+	name, idx, finder, ok := m.defaultPhysicalInterface()
+	if !ok {
+		return nil, errors.New("physical default interface unavailable")
+	}
+	d := netutil.DisableMultipathTCPDialer(&net.Dialer{
+		Timeout:   8 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control:   control.BindToInterface(finder, name, idx),
+	})
+	return d.DialContext(ctx, network, addr)
+}
+
+// dialOuterBypassTUN is installed via engine.SetOuterDialer while Windows TUN is active.
+// It binds ALL outer Helix server connections (including multi-IP / DNS round-robin legs)
+// strictly to the physical Windows NIC via IP_UNICAST_IF / IPV6_UNICAST_IF so outer legs
+// can NEVER loop back into WinTun even when DNS rotates server IPs (M-12 / Code-F-05).
+func (m *tunManager) dialOuterBypassTUN(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, splitErr := net.SplitHostPort(addr)
+	ipLiteral, ipErr := netip.ParseAddr(strings.Trim(host, "[]"))
+	isLiteral := splitErr == nil && ipErr == nil
+
+	name, idx, finder, ok := m.defaultPhysicalInterface()
+	if !ok {
+		// During a transient default-interface flap, only permit literal IPs already in
+		// WinTun's OS route exclusion table so we never create a routing loop.
+		if isLiteral {
+			if excl := m.exclusions.Load(); excl != nil && excl.Contains(ipLiteral.Unmap()) {
+				d := netutil.DisableMultipathTCPDialer(&net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second})
+				return d.DialContext(ctx, network, addr)
+			}
+		}
+		return nil, errors.New("physical default interface unavailable for outer TUN dial")
+	}
+
+	ctrl := control.BindToInterface(finder, name, idx)
+	d := netutil.DisableMultipathTCPDialer(&net.Dialer{
+		Timeout:   8 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control:   ctrl,
+	})
+	if isLiteral {
+		return d.DialContext(ctx, network, addr)
+	}
+
+	// Hostname server: resolve via physical-NIC-bound DNS (avoiding WinTun DNS hijack deadlock)
+	// and dial the resulting IP strictly over the physical NIC.
+	d.Resolver = &net.Resolver{
+		PreferGo: true,
+		Dial: func(rctx context.Context, rnet, raddr string) (net.Conn, error) {
+			target := raddr
+			dialNet := rnet
+			if rh, _, err := net.SplitHostPort(raddr); err == nil {
+				if rip, err := netip.ParseAddr(strings.Trim(rh, "[]")); err == nil && rip.IsLoopback() {
+					n := m.outerDNSRR.Add(1) - 1
+					target = defaultDNSUpstreams[int(n)%len(defaultDNSUpstreams)]
+					if strings.HasPrefix(dialNet, "tcp") {
+						dialNet = "tcp4"
+					} else {
+						dialNet = "udp4"
+					}
+				}
+			}
+			nd := netutil.DisableMultipathTCPDialer(&net.Dialer{
+				Timeout: 2 * time.Second,
+				Control: ctrl,
+			})
+			return nd.DialContext(rctx, dialNet, target)
+		},
+	}
+	conn, err := d.DialContext(ctx, network, addr)
+	if err == nil {
+		return conn, nil
+	}
+
+	// Fallback if physical UDP/53 is blocked on ISP/captive network: try pre-resolved
+	// server IPs saved before TUN started, still strictly bound to the physical NIC.
+	if excl := m.exclusions.Load(); excl != nil && splitErr == nil && port != "" {
+		var lastErr error = err
+		for _, srvIP := range excl.ServerAddrs {
+			if ctx != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			c, derr := netutil.DisableMultipathTCPDialer(&net.Dialer{
+				Timeout:   8 * time.Second,
+				KeepAlive: 30 * time.Second,
+				Control:   ctrl,
+			}).DialContext(ctx, network, net.JoinHostPort(srvIP.String(), port))
+			if derr == nil {
+				return c, nil
+			}
+			lastErr = derr
+		}
+		return nil, lastErr
+	}
+	return nil, err
+}
+
+func (m *tunManager) bridgeDirectTCP(ctx context.Context, local net.Conn, dstAddr netip.Addr, target string) {
+	// If destination is already excluded from WinTun's routing table (e.g. RFC1918 LAN),
+	// delegate directly to engine.BridgeDirect so multi-homed LANs work and counters update.
+	if excl := m.exclusions.Load(); excl != nil && excl.Contains(dstAddr) {
+		m.engine.BridgeDirect(local, target)
+		return
+	}
+	// Public Split-Tunnel direct IP (e.g. .ru website): bind socket to physical NIC via
+	// IP_UNICAST_IF so Windows never routes it back into WinTun!
+	netName := "tcp4"
+	if dstAddr.Is6() {
+		netName = "tcp6"
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	remote, err := m.dialDirectBypassTUN(dialCtx, netName, target)
+	cancel()
+	if err != nil {
+		// If no physical interface is known right now (e.g. interface flap), fall back
+		// safely to Helix tunnel rather than dropping or looping!
+		if _, _, _, hasPhys := m.defaultPhysicalInterface(); !hasPhys {
+			m.engine.Bridge(local, target)
+			return
+		}
+		_ = local.Close()
+		return
+	}
+	pipeConnsContext(ctx, local, remote)
+}
+
+// writePooledPacket copies payload into a sing pooled buffer with FrontHeadroom reserved
+// so sing-tun can prepend IP+UDP headers in-place without extra allocation/copy (M-11 / M-23).
+func writePooledPacket(writer N.PacketWriter, payload []byte, dst M.Socksaddr) error {
+	headroom := tunPacketHeadroom
+	if fh := N.CalculateFrontHeadroom(writer); fh > headroom {
+		headroom = fh
+	}
+	b := buf.NewSize(headroom + len(payload))
+	b.Advance(headroom)
+	if _, err := b.Write(payload); err != nil {
+		b.Release()
+		return err
+	}
+	return writer.WritePacket(b, dst)
+}
+
+func (m *tunManager) handleDNSPacket(query []byte, destination M.Socksaddr, writer N.PacketWriter) {
+	ipv6Off := m.ipv6Disabled.Load()
+	if ipv6Off && isDNSAAAAQuery(query) {
+		if nodata, ok := buildEmptyDNSNoErrorResponse(query); ok {
+			_ = writePooledPacket(writer, nodata, destination)
+			return
+		}
+	}
+
+	var sr *core.SplitRouter
+	if m.engine != nil {
+		sr = m.engine.SplitRouter()
+	}
+	splitOn := sr != nil && sr.Enabled()
+	wantDirect := false
+	if splitOn {
+		if qname := parseDNSQuestionName(query); qname != "" {
+			wantDirect = sr.MatchDomain(qname) == core.RouteDirect
+		}
+	}
+
+	if cached, hit := m.dns.get(query); hit {
+		if ipv6Off {
+			cached, _ = stripDNSAAAARecords(cached)
+		}
+		if splitOn {
+			if addrs, ttl := extractDNSAnswerIPs(cached); len(addrs) > 0 {
+				if wantDirect {
+					m.directIPs.MarkDirect(addrs, ttl, sr)
+				} else {
+					m.directIPs.Unmark(addrs)
+				}
+			}
+		}
+		_ = writePooledPacket(writer, cached, destination)
+		return
+	}
+
+	var parentCtx context.Context
+	if st := m.physIf.Load(); st != nil && st.stackCtx != nil {
+		parentCtx = st.stackCtx
+	} else {
+		parentCtx = context.Background()
+	}
+
+	var (
+		resp          []byte
+		err           error
+		usedDirectDNS bool
+	)
+	if wantDirect {
+		dctx, cancel := context.WithTimeout(parentCtx, 1500*time.Millisecond)
+		resp, err = directUDPDNSQueryWithDialer(dctx, query, defaultDirectDNSUpstreams, m.dialDirectBypassTUN)
+		cancel()
+		if err == nil && len(resp) >= 12 {
+			usedDirectDNS = true
+		}
+	}
+	if err != nil || len(resp) < 12 {
+		resp, err = m.dnsPool.QueryContext(parentCtx, query)
+		if err != nil || len(resp) < 12 {
+			return
+		}
+	}
+	if ipv6Off {
+		resp, _ = stripDNSAAAARecords(resp)
+	}
+	if splitOn {
+		if addrs, ttl := extractDNSAnswerIPs(resp); len(addrs) > 0 {
+			if wantDirect {
+				if usedDirectDNS {
+					m.directIPs.MarkDirect(addrs, ttl, sr)
+				}
+			} else {
+				m.directIPs.Unmark(addrs)
+			}
+		}
+	}
+	if !wantDirect || usedDirectDNS {
+		m.dns.put(query, resp)
+	}
+	_ = writePooledPacket(writer, resp, destination)
+}
+
+// ---- sing-tun Handler Implementation ----
+
+type winTunHandler struct {
+	mgr *tunManager
+}
+
+var _ tun.Handler = (*winTunHandler)(nil)
+
+func (h *winTunHandler) JudgeFlow(network uint8, _ netip.AddrPort, destination netip.AddrPort, _ []byte) tun.FlowVerdict {
+	return tun.FlowVerdict{
+		Action: decideFlowAction(network, destination.Port(), h.mgr.udpRelayActive()),
+	}
+}
+
+func (h *winTunHandler) NewDNSPacket(payload []byte, _ M.Socksaddr, destination M.Socksaddr, writer N.PacketWriter) {
+	if len(payload) < 12 || len(payload) > dnsMaxMsgSize {
+		return
+	}
+	// Copy payload synchronously before returning to sing-tun's reusable packet buffer.
+	query := append([]byte(nil), payload...)
+	select {
+	case h.mgr.dnsSem <- struct{}{}:
+		go func() {
+			defer func() { <-h.mgr.dnsSem }()
+			h.mgr.handleDNSPacket(query, destination, writer)
+		}()
+	default:
+	}
+}
+
+func (h *winTunHandler) NewConnectionEx(ctx context.Context, conn net.Conn, _ M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	defer func() {
+		if onClose != nil {
+			onClose(nil)
+		}
+	}()
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetNoDelay(true)
+	}
+	target := destination.String()
+	dstAddr := destination.Addr.Unmap()
+	sr := h.mgr.engine.SplitRouter()
+	if sr != nil && sr.Enabled() {
+		if sr.IsForceProxyIP(dstAddr) {
+			h.mgr.engine.Bridge(conn, target)
+			return
+		}
+		if sr.MatchIP(dstAddr) == core.RouteDirect {
+			h.mgr.bridgeDirectTCP(ctx, conn, dstAddr, target)
+			return
+		}
+		if destination.Port == 443 || destination.Port == 8443 {
+			sni, wrapped, err := peekClientHelloSNI(conn, sniPeekTimeout)
+			if err != nil {
+				_ = conn.Close()
+				return
+			}
+			if decideTCPRoute(sr, h.mgr.directIPs, dstAddr, sni) == core.RouteDirect {
+				h.mgr.bridgeDirectTCP(ctx, wrapped, dstAddr, target)
+			} else {
+				h.mgr.engine.Bridge(wrapped, target)
+			}
+			return
+		}
+		if h.mgr.directIPs.Contains(dstAddr) {
+			h.mgr.bridgeDirectTCP(ctx, conn, dstAddr, target)
+			return
+		}
+	}
+	h.mgr.engine.Bridge(conn, target)
+}
+
+func (h *winTunHandler) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	defer func() {
+		_ = conn.Close()
+		if onClose != nil {
+			onClose(nil)
+		}
+	}()
+	if !h.mgr.udpRelayActive() {
+		return
+	}
+
+	var flowFamily uint8
+	if source.IsIP() {
+		if source.Addr.Unmap().Is4() {
+			flowFamily = 4
+		} else {
+			flowFamily = 6
+		}
+	} else if destination.IsIP() {
+		if destination.Addr.Unmap().Is4() {
+			flowFamily = 4
+		} else {
+			flowFamily = 6
+		}
+	}
+
+	sr := h.mgr.engine.SplitRouter()
+	sessionCtx, sessionCancel := context.WithCancel(ctx)
+	defer sessionCancel()
+
+	base := newSingPacketRelay(conn, flowFamily, int(winTunMTU))
+	splitRelay := newWinUDPSplitRelay(sessionCtx, sessionCancel, h.mgr, sr, base, udpSessionIdleTimeout)
+	defer splitRelay.Close()
+
+	// Wire decideUDPRoute cleanly:
+	// - Excluded direct UDP (LAN / RFC1918 / custom excluded CIDRs): handled by core's direct UDP socket.
+	// - Public direct UDP (.ru / DNS-learned direct IPs): intercepted in splitRelay and sent via
+	//   a physical-NIC-bound UDP socket (IP_UNICAST_IF / IPV6_UNICAST_IF) to prevent TUN loops!
+	// - Proxy UDP: forwarded through Helix tunnel (cmdDATAGRAM / CmdRelayUDP).
+	isDirect := func(dst core.UDPAddr) bool {
+		if !dst.Addr.IsValid() {
+			return false
+		}
+		addr := dst.Addr.Unmap()
+		if decideUDPRoute(sr, h.mgr.directIPs, addr) != core.RouteDirect {
+			return false
+		}
+		excl := h.mgr.exclusions.Load()
+		return excl != nil && excl.Contains(addr)
+	}
+	// Pass idleTimeout=0 to BridgeUDPWithRoute because splitRelay runs a unified idle watchdog
+	// covering ALL three paths (physical-NIC direct, LAN direct, and Helix tunnel).
+	_ = h.mgr.engine.BridgeUDPWithRoute(sessionCtx, splitRelay, isDirect, 0)
+}
+
+// winUDPSplitRelay wraps singPacketRelay to route public direct Split-Tunnel UDP packets
+// (such as .ru gaming/VoIP/STUN) over a physical-NIC-bound UDP socket (IP_UNICAST_IF) while
+// keeping LAN/excluded direct and proxied UDP flows in core.BridgeUDPWithRoute.
+type winUDPSplitRelay struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	mgr    *tunManager
+	sr     *core.SplitRouter
+	base   *singPacketRelay
+
+	writeMu   sync.Mutex
+	physMu    sync.Mutex
+	physConn  net.PacketConn
+	physV6    bool
+	physWg    sync.WaitGroup
+	closed    bool
+	closeOnce sync.Once
+	lastAct   atomic.Int64
+	stopIdle  func()
+}
+
+var _ core.PacketRelay = (*winUDPSplitRelay)(nil)
+
+func newWinUDPSplitRelay(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	mgr *tunManager,
+	sr *core.SplitRouter,
+	base *singPacketRelay,
+	idleTimeout time.Duration,
+) *winUDPSplitRelay {
+	r := &winUDPSplitRelay{
+		ctx:    ctx,
+		cancel: cancel,
+		mgr:    mgr,
+		sr:     sr,
+		base:   base,
+	}
+	r.lastAct.Store(time.Now().UnixNano())
+	if idleTimeout > 0 {
+		r.stopIdle = startWinUDPIdleWatchdog(ctx, cancel, idleTimeout, &r.lastAct)
+	}
+	return r
+}
+
+func startWinUDPIdleWatchdog(ctx context.Context, cancel context.CancelFunc, idleTimeout time.Duration, lastAct *atomic.Int64) func() {
+	var once sync.Once
+	done := make(chan struct{})
+	stop := func() { once.Do(func() { close(done) }) }
+	checkEvery := idleTimeout / 3
+	if checkEvery < 500*time.Millisecond {
+		checkEvery = 500 * time.Millisecond
+	}
+	if checkEvery > 5*time.Second {
+		checkEvery = 5 * time.Second
+	}
+	go func() {
+		t := time.NewTicker(checkEvery)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if time.Since(time.Unix(0, lastAct.Load())) >= idleTimeout {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	return stop
+}
+
+func (r *winUDPSplitRelay) ensurePhysUDPConn(isV6 bool) (net.PacketConn, error) {
+	r.physMu.Lock()
+	if r.closed || r.ctx.Err() != nil {
+		r.physMu.Unlock()
+		return nil, net.ErrClosed
+	}
+	if r.physConn != nil {
+		if r.physV6 != isV6 {
+			r.physMu.Unlock()
+			return nil, errors.New("udp address family mismatch on physical socket")
+		}
+		pc := r.physConn
+		r.physMu.Unlock()
+		return pc, nil
+	}
+	r.physMu.Unlock()
+
+	name, idx, finder, ok := r.mgr.defaultPhysicalInterface()
+	if !ok {
+		return nil, errors.New("physical default interface unavailable")
+	}
+	udpNet, bindAddr := "udp4", "0.0.0.0:0"
+	if isV6 {
+		udpNet, bindAddr = "udp6", "[::]:0"
+	}
+	lc := net.ListenConfig{
+		Control: control.BindToInterface(finder, name, idx),
+	}
+	pc, err := lc.ListenPacket(r.ctx, udpNet, bindAddr)
+	if err != nil {
+		return nil, err
+	}
+
+	r.physMu.Lock()
+	if r.closed || r.ctx.Err() != nil {
+		r.physMu.Unlock()
+		_ = pc.Close()
+		return nil, net.ErrClosed
+	}
+	if r.physConn != nil {
+		existing := r.physConn
+		r.physMu.Unlock()
+		_ = pc.Close()
+		return existing, nil
+	}
+	r.physConn = pc
+	r.physV6 = isV6
+	r.physWg.Add(1)
+	r.physMu.Unlock()
+
+	go func(conn net.PacketConn) {
+		defer r.physWg.Done()
+		bp := winUDPBufPool.Get().(*[]byte)
+		defer winUDPBufPool.Put(bp)
+		pktBuf := *bp
+		for {
+			rn, fromAddr, rerr := conn.ReadFrom(pktBuf)
+			if rerr != nil {
+				if r.ctx.Err() != nil || errors.Is(rerr, net.ErrClosed) {
+					return
+				}
+				continue
+			}
+			r.lastAct.Store(time.Now().UnixNano())
+			ua, ok := fromAddr.(*net.UDPAddr)
+			if !ok {
+				continue
+			}
+			ap := ua.AddrPort()
+			if !ap.IsValid() {
+				continue
+			}
+			src := core.UDPAddrFromAddrPort(netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()))
+			_ = r.WritePacket(pktBuf[:rn], src)
+		}
+	}(pc)
+
+	return pc, nil
+}
+
+func (r *winUDPSplitRelay) ReadPacket(p []byte) (int, core.UDPAddr, error) {
+	for {
+		n, dst, err := r.base.ReadPacket(p)
+		if err != nil {
+			return 0, core.UDPAddr{}, err
+		}
+		r.lastAct.Store(time.Now().UnixNano())
+
+		if r.sr != nil && r.sr.Enabled() && dst.Addr.IsValid() {
+			addr := dst.Addr.Unmap()
+			if decideUDPRoute(r.sr, r.mgr.directIPs, addr) == core.RouteDirect {
+				excl := r.mgr.exclusions.Load()
+				if excl == nil || !excl.Contains(addr) {
+					// Public direct Split-Tunnel UDP (.ru / DNS-learned direct IP):
+					// send via physical-NIC-bound UDP socket so it NEVER loops into WinTun.
+					if ap, ok := dst.AddrPort(); ok {
+						if pc, derr := r.ensurePhysUDPConn(addr.Is6()); derr == nil {
+							_, _ = pc.WriteTo(p[:n], net.UDPAddrFromAddrPort(netip.AddrPortFrom(addr, ap.Port())))
+							continue
+						}
+					}
+					// If physical NIC is temporarily unavailable, fall through to Helix tunnel
+					// (isDirect returns false for non-excluded IPs -> safe tunnel fallback, zero loop).
+				}
+			}
+		}
+		return n, dst, nil
+	}
+}
+
+func (r *winUDPSplitRelay) WritePacket(payload []byte, src core.UDPAddr) error {
+	r.lastAct.Store(time.Now().UnixNano())
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
+	return r.base.WritePacket(payload, src)
+}
+
+func (r *winUDPSplitRelay) Close() error {
+	var baseErr error
+	r.closeOnce.Do(func() {
+		if r.stopIdle != nil {
+			r.stopIdle()
+		}
+		r.physMu.Lock()
+		r.closed = true
+		pc := r.physConn
+		r.physConn = nil
+		r.physMu.Unlock()
+		if pc != nil {
+			_ = pc.Close()
+		}
+		baseErr = r.base.Close()
+		r.physWg.Wait()
+	})
+	return baseErr
+}
+
+// singPacketRelay adapts sing-tun's N.PacketConn to core.PacketRelay cleanly.
+type singPacketRelay struct {
+	conn       N.PacketConn
+	flowFamily uint8 // 4 = IPv4, 6 = IPv6, 0 = accept either valid IP
+	mtu        int   // default int(winTunMTU)
+	headroom   int   // reserved front headroom for sing-tun IP+UDP header prepend
+}
+
+var _ core.PacketRelay = (*singPacketRelay)(nil)
+
+func newSingPacketRelay(conn N.PacketConn, flowFamily uint8, mtu int) *singPacketRelay {
+	if mtu <= 0 {
+		mtu = int(winTunMTU)
+	}
+	headroom := tunPacketHeadroom
+	if conn != nil {
+		if fh := N.CalculateFrontHeadroom(conn); fh > headroom {
+			headroom = fh
+		}
+	}
+	return &singPacketRelay{
+		conn:       conn,
+		flowFamily: flowFamily,
+		mtu:        mtu,
+		headroom:   headroom,
+	}
+}
+
+func (r *singPacketRelay) ReadPacket(p []byte) (int, core.UDPAddr, error) {
+	b := buf.With(p)
+	dst, err := r.conn.ReadPacket(b)
+	if err != nil {
+		return 0, core.UDPAddr{}, err
+	}
+	n := b.Len()
+	if b.Start() != 0 && n > 0 {
+		copy(p[:n], b.Bytes())
+	}
+	var ua core.UDPAddr
+	if dst.IsIP() {
+		ua = core.UDPAddrFromAddrPort(dst.AddrPort())
+	} else {
+		ua = core.UDPAddrFromHostPort(dst.Fqdn, dst.Port)
+	}
+	return n, ua, nil
+}
+
+func (r *singPacketRelay) WritePacket(payload []byte, src core.UDPAddr) error {
+	ap, ok := src.AddrPort()
+	if !ok || !ap.Addr().IsValid() {
+		// Non-IP (e.g. ATYP=3 domain) cannot be encoded in an L3 TUN IP header; drop cleanly.
+		return nil
+	}
+	srcAddr := ap.Addr().Unmap()
+
+	// Guard against IPv4/IPv6 family mismatch corrupting sing-tun's IP header (M-23 / Code-F-13).
+	if r.flowFamily == 4 && !srcAddr.Is4() {
+		return nil
+	}
+	if r.flowFamily == 6 && !srcAddr.Is6() {
+		return nil
+	}
+
+	// Drop single jumbo UDP packets exceeding TUN MTU cleanly instead of failing WritePacket
+	// and triggering bridgeCancel() for the entire UDP session (M-23 / Code-F-13).
+	mtu := r.mtu
+	if mtu <= 0 {
+		mtu = int(winTunMTU)
+	}
+	hdrOverhead := 28 // IPv4(20) + UDP(8)
+	if srcAddr.Is6() {
+		hdrOverhead = 48 // IPv6(40) + UDP(8)
+	}
+	if len(payload) > mtu-hdrOverhead {
+		return nil
+	}
+
+	headroom := r.headroom
+	if headroom <= 0 {
+		headroom = tunPacketHeadroom
+		if fh := N.CalculateFrontHeadroom(r.conn); fh > headroom {
+			headroom = fh
+		}
+	}
+	b := buf.NewSize(headroom + len(payload))
+	b.Advance(headroom)
+	if _, err := b.Write(payload); err != nil {
+		b.Release()
+		return err
+	}
+	dst := M.SocksaddrFromNetIP(netip.AddrPortFrom(srcAddr, ap.Port()))
+	return r.conn.WritePacket(b, dst)
+}
+
+func (r *singPacketRelay) Close() error {
+	return r.conn.Close()
+}

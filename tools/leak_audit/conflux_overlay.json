@@ -1,0 +1,5 @@
+{
+  "Replace": {
+    "pkg/aether/conflux/leak_audit_overlay_test.go": "tools/leak_audit/conflux_overlay_test.go"
+  }
+}

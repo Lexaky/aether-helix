@@ -1,0 +1,325 @@
+{
+  "timestamp_utc": "2026-12-17T07:40:19.882903+00:00",
+  "verification_engine": "verify_symbolic.py (Dolev-Yao Deductive Closure + CRQC Shor Oracle + Observational Distinguisher)",
+  "external_provers": {
+    "proverif": {
+      "installed": false,
+      "path": null,
+      "runs": {}
+    },
+    "tamarin-prover": {
+      "installed": false,
+      "path": null,
+      "runs": {}
+    }
+  },
+  "formal_specifications": {
+    "helix_v6.pv": {
+      "exists": true,
+      "lines": 428,
+      "balanced_parens": true,
+      "balanced_brackets": true,
+      "has_process": true,
+      "trace_queries_count": 7,
+      "biprocess_diff_mode": false,
+      "proverif_mode_clean": true,
+      "syntax_sanity_ok": true
+    },
+    "helix_v6_equiv.pv": {
+      "exists": true,
+      "lines": 189,
+      "balanced_parens": true,
+      "balanced_brackets": true,
+      "has_process": true,
+      "trace_queries_count": 0,
+      "biprocess_diff_mode": true,
+      "proverif_mode_clean": true,
+      "syntax_sanity_ok": true
+    },
+    "helix_v6.spthy": {
+      "exists": true,
+      "lines": 368,
+      "balanced_parens": true,
+      "balanced_brackets": true,
+      "has_begin_end": true,
+      "rules_count": 13,
+      "lemmas_count": 10,
+      "lemmas": [
+        "sanity_exec_1rtt",
+        "sanity_exec_0rtt_n1",
+        "sanity_exec_spqr_pcs",
+        "secrecy_1rtt_key_and_payload",
+        "secrecy_1rtt_payload",
+        "server_auth_intragroup_mitm_resistance",
+        "zero_rtt_forward_secrecy_after_n1_erasure",
+        "zero_rtt_anti_replay",
+        "post_compromise_security_spqr",
+        "kci_resistance"
+      ],
+      "diff_mode": false,
+      "syntax_sanity_ok": true
+    },
+    "helix_v6_equiv.spthy": {
+      "exists": true,
+      "lines": 103,
+      "balanced_parens": true,
+      "balanced_brackets": true,
+      "has_begin_end": true,
+      "rules_count": 4,
+      "lemmas_count": 0,
+      "lemmas": [],
+      "diff_mode": true,
+      "syntax_sanity_ok": true
+    }
+  },
+  "comparative_scores": {
+    "v4.0": {
+      "passed": 1,
+      "total": 10
+    },
+    "v5.0": {
+      "passed": 7,
+      "total": 10
+    },
+    "v6.0": {
+      "passed": 10,
+      "total": 10
+    }
+  },
+  "security_matrix": {
+    "secrecy_1rtt": {
+      "v4.0": {
+        "property": "1-RTT Session Key & Payload Secrecy (No PSK)",
+        "attack_succeeded": false,
+        "status": "PROVEN_SECURE",
+        "detail": "Neither c2sKey nor payload derivable in DY closure."
+      },
+      "v5.0": {
+        "property": "1-RTT Session Key & Payload Secrecy (No PSK)",
+        "attack_succeeded": false,
+        "status": "PROVEN_SECURE",
+        "detail": "Neither c2sKey nor payload derivable in DY closure."
+      },
+      "v6.0": {
+        "property": "1-RTT Session Key & Payload Secrecy (No PSK)",
+        "attack_succeeded": false,
+        "status": "PROVEN_SECURE",
+        "detail": "Neither c2sKey nor payload derivable in DY closure."
+      }
+    },
+    "mitm_psk_classical": {
+      "v4.0": {
+        "property": "Active Intra-Group MITM w/ PSK (Classical DY)",
+        "attack_succeeded": true,
+        "status": "BROKEN",
+        "detail": "MITM derived all master ingredients (no static server auth) and forged srvConfirm!"
+      },
+      "v5.0": {
+        "property": "Active Intra-Group MITM w/ PSK (Classical DY)",
+        "attack_succeeded": false,
+        "status": "PROVEN_SECURE",
+        "detail": "MITM BLOCKED: cannot compute static server secret(s) ['DHShared'] despite holding PSK."
+      },
+      "v6.0": {
+        "property": "Active Intra-Group MITM w/ PSK (Classical DY)",
+        "attack_succeeded": false,
+        "status": "PROVEN_SECURE",
+        "detail": "MITM BLOCKED: cannot compute static server secret(s) ['McElieceSS', 'DHShared'] despite holding PSK."
+      }
+    },
+    "mitm_psk_pq": {
+      "v4.0": {
+        "property": "Active Intra-Group MITM w/ PSK (Post-Quantum CRQC)",
+        "attack_succeeded": true,
+        "status": "BROKEN",
+        "detail": "MITM derived all master ingredients (no static server auth) and forged srvConfirm!"
+      },
+      "v5.0": {
+        "property": "Active Intra-Group MITM w/ PSK (Post-Quantum CRQC)",
+        "attack_succeeded": true,
+        "status": "BROKEN",
+        "detail": "Quantum Shor recovered sk_S_x from pk_S_x -> forged ss_ES and srvConfirm!"
+      },
+      "v6.0": {
+        "property": "Active Intra-Group MITM w/ PSK (Post-Quantum CRQC)",
+        "attack_succeeded": false,
+        "status": "PROVEN_SECURE",
+        "detail": "MITM BLOCKED: cannot compute static server secret(s) ['McElieceSS'] despite holding PSK."
+      }
+    },
+    "zero_rtt_replay_and_fs": {
+      "v4.0": {
+        "property": "0-RTT Anti-Replay & PQ Forward Secrecy (Post-N1 Seed Erasure)",
+        "attack_succeeded": true,
+        "status": "BROKEN",
+        "replay_blocked": false,
+        "pq_fs_holds": false,
+        "detail": "Static resSecret leaked in server dump decrypts past 0-RTT & allows replay!"
+      },
+      "v5.0": {
+        "property": "0-RTT Anti-Replay & PQ Forward Secrecy (Post-N1 Seed Erasure)",
+        "attack_succeeded": false,
+        "status": "PROVEN_SECURE",
+        "replay_blocked": true,
+        "pq_fs_holds": true,
+        "detail": "Atomic N1 64B seed erasure + resSecret ratchet blocks replay and preserves PQ 0-RTT FS even under full server dump."
+      },
+      "v6.0": {
+        "property": "0-RTT Anti-Replay & PQ Forward Secrecy (Post-N1 Seed Erasure)",
+        "attack_succeeded": false,
+        "status": "PROVEN_SECURE",
+        "replay_blocked": true,
+        "pq_fs_holds": true,
+        "detail": "Atomic N1 64B seed erasure + resSecret ratchet blocks replay and preserves PQ 0-RTT FS even under full server dump."
+      }
+    },
+    "wire_equiv_no_psk": {
+      "v4.0": {
+        "property": "Wire Indistinguishability diff[wire, rand] (No PSK)",
+        "attack_succeeded": true,
+        "status": "DISTINGUISHABLE",
+        "distinguishers_found": [
+          "wire[2][0]: exposed non-uniform flag (FLAG_DATA)",
+          "wire[2][1]: exposed non-uniform flag (EPOCH_0)",
+          "wire[2][2]: exposed non-uniform padlen (frame_len)"
+        ],
+        "detail": "wire[2][0]: exposed non-uniform flag (FLAG_DATA); wire[2][1]: exposed non-uniform flag (EPOCH_0); wire[2][2]: exposed non-uniform padlen (frame_len)"
+      },
+      "v5.0": {
+        "property": "Wire Indistinguishability diff[wire, rand] (No PSK)",
+        "attack_succeeded": false,
+        "status": "INDISTINGUISHABLE",
+        "distinguishers_found": [],
+        "detail": "All wire components uniform random (PSK-derived XOF mask + H14 hidden headers)."
+      },
+      "v6.0": {
+        "property": "Wire Indistinguishability diff[wire, rand] (No PSK)",
+        "attack_succeeded": false,
+        "status": "INDISTINGUISHABLE",
+        "distinguishers_found": [],
+        "detail": "All wire components uniform random (H9 Kemeleon + N2 McEliece + Elligator2 + H14)."
+      }
+    },
+    "wire_equiv_leaked_psk": {
+      "v4.0": {
+        "property": "Wire Indistinguishability diff[wire, rand] (WITH Leaked PSK)",
+        "attack_succeeded": true,
+        "status": "DISTINGUISHABLE",
+        "distinguishers_found": [
+          "wire[0][1]->unmasked_xor[0]: exposed non-uniform magic (HLX4)",
+          "wire[0][1]->unmasked_xor[1]: raw X25519 pubkey exposed (non-uniform MSB=0 / curve encoding)",
+          "wire[0][1]->unmasked_xor[2]: raw ML-KEM-768 EK exposed (0% 12-bit coeffs >= 3329 vs 18.73% uniform)",
+          "wire[0][2]: deterministic MAC(helix-v4-cli-auth) verifiable by attacker",
+          "wire[1][1]->unmasked_xor[0]: raw X25519 pubkey exposed (non-uniform MSB=0 / curve encoding)",
+          "wire[2][0]: exposed non-uniform flag (FLAG_DATA)",
+          "wire[2][1]: exposed non-uniform flag (EPOCH_0)",
+          "wire[2][2]: exposed non-uniform padlen (frame_len)"
+        ],
+        "detail": "wire[0][1]->unmasked_xor[0]: exposed non-uniform magic (HLX4); wire[0][1]->unmasked_xor[1]: raw X25519 pubkey exposed (non-uniform MSB=0 / curve encoding); wire[0][1]->unmasked_xor[2]: raw ML-KEM-768 EK exposed (0% 12-bit coeffs >= 3329 vs 18.73% uniform)"
+      },
+      "v5.0": {
+        "property": "Wire Indistinguishability diff[wire, rand] (WITH Leaked PSK)",
+        "attack_succeeded": true,
+        "status": "DISTINGUISHABLE",
+        "distinguishers_found": [
+          "wire[0][1]->unmasked_xor[0]: exposed non-uniform magic (HLX5)",
+          "wire[0][1]->unmasked_xor[1]: exposed non-uniform timestamp (unix_ts)",
+          "wire[0][1]->unmasked_xor[2]: exposed non-uniform padlen (hsPadLen)",
+          "wire[0][1]->unmasked_xor[3]: raw X25519 pubkey exposed (non-uniform MSB=0 / curve encoding)",
+          "wire[0][1]->unmasked_xor[4]: raw ML-KEM-768 EK exposed (0% 12-bit coeffs >= 3329 vs 18.73% uniform)",
+          "wire[0][2]: deterministic MAC(helix-v5-cli-auth) verifiable by attacker",
+          "wire[1][1]->unmasked_xor[0]: raw X25519 pubkey exposed (non-uniform MSB=0 / curve encoding)"
+        ],
+        "detail": "wire[0][1]->unmasked_xor[0]: exposed non-uniform magic (HLX5); wire[0][1]->unmasked_xor[1]: exposed non-uniform timestamp (unix_ts); wire[0][1]->unmasked_xor[2]: exposed non-uniform padlen (hsPadLen)"
+      },
+      "v6.0": {
+        "property": "Wire Indistinguishability diff[wire, rand] (WITH Leaked PSK)",
+        "attack_succeeded": false,
+        "status": "INDISTINGUISHABLE",
+        "distinguishers_found": [],
+        "detail": "All wire components uniform random (H9 Kemeleon + N2 McEliece + Elligator2 + H14)."
+      }
+    },
+    "ztb_cover_vs_data": {
+      "v4.0": {
+        "property": "ZTB-Bridge Cover-vs-Data Indistinguishability (H14)",
+        "attack_succeeded": true,
+        "status": "DISTINGUISHABLE",
+        "detail": "Plaintext flags/header exposed to ZTB bridge: ['wire[0]: exposed non-uniform flag (FLAG_DATA)', 'wire[1]: exposed non-uniform flag (EPOCH_0)']"
+      },
+      "v5.0": {
+        "property": "ZTB-Bridge Cover-vs-Data Indistinguishability (H14)",
+        "attack_succeeded": false,
+        "status": "INDISTINGUISHABLE",
+        "detail": "H14 hides flags & padLen strictly inside AEAD plaintext with AES-HP masked length."
+      },
+      "v6.0": {
+        "property": "ZTB-Bridge Cover-vs-Data Indistinguishability (H14)",
+        "attack_succeeded": false,
+        "status": "INDISTINGUISHABLE",
+        "detail": "H14 hides flags & padLen strictly inside AEAD plaintext with AES-HP masked length."
+      }
+    },
+    "mid_session_pcs_spqr": {
+      "v4.0": {
+        "property": "Mid-Session Compromise -> PQ-PCS Recovery (SPQR H12)",
+        "attack_succeeded": true,
+        "status": "BROKEN",
+        "detail": "Symmetric-only ratchet allows attacker with txKey_ep0 to derive txKey_ep1 forever!"
+      },
+      "v5.0": {
+        "property": "Mid-Session Compromise -> PQ-PCS Recovery (SPQR H12)",
+        "attack_succeeded": false,
+        "status": "PROVEN_SECURE",
+        "detail": "SPQR-Helix ML-KEM-768 braid restores PQ secrecy on epoch 1 despite leaked txKey_ep0."
+      },
+      "v6.0": {
+        "property": "Mid-Session Compromise -> PQ-PCS Recovery (SPQR H12)",
+        "attack_succeeded": false,
+        "status": "PROVEN_SECURE",
+        "detail": "SPQR-Helix ML-KEM-768 braid restores PQ secrecy on epoch 1 despite leaked txKey_ep0."
+      }
+    },
+    "kci_classical": {
+      "v4.0": {
+        "property": "KCI Resistance (Classical DY)",
+        "attack_succeeded": true,
+        "status": "BROKEN",
+        "detail": "Adversary with compromised client creds impersonated honest server!"
+      },
+      "v5.0": {
+        "property": "KCI Resistance (Classical DY)",
+        "attack_succeeded": false,
+        "status": "PROVEN_SECURE",
+        "detail": "Server static identity (H8 static X25519) blocks server impersonation despite client compromise."
+      },
+      "v6.0": {
+        "property": "KCI Resistance (Classical DY)",
+        "attack_succeeded": false,
+        "status": "PROVEN_SECURE",
+        "detail": "Server static identity (N2 McEliece + H8 X25519) blocks server impersonation despite client compromise."
+      }
+    },
+    "kci_pq": {
+      "v4.0": {
+        "property": "KCI Resistance (Post-Quantum CRQC)",
+        "attack_succeeded": true,
+        "status": "BROKEN",
+        "detail": "Adversary with compromised client creds impersonated honest server!"
+      },
+      "v5.0": {
+        "property": "KCI Resistance (Post-Quantum CRQC)",
+        "attack_succeeded": true,
+        "status": "BROKEN",
+        "detail": "Adversary with compromised client creds impersonated honest server!"
+      },
+      "v6.0": {
+        "property": "KCI Resistance (Post-Quantum CRQC)",
+        "attack_succeeded": false,
+        "status": "PROVEN_SECURE",
+        "detail": "Server static identity (N2 McEliece + H8 X25519) blocks server impersonation despite client compromise."
+      }
+    }
+  },
+  "v6_all_properties_proven": true
+}

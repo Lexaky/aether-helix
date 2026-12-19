@@ -1,0 +1,383 @@
+(* =============================================================================
+ * Aether-Helix v7.5 — ProVerif Applied Pi-Calculus Formal Model
+ *
+ * Encodes:
+ *   - Reality v7.5 ECDH-bound SessionID & AuthedCert (M-01 / OC-01 / OC-02)
+ *   - Outer TLS 1.3 RFC 5705 EKM oracle with pq in {pq_true, pq_false} + QuantumBreak()
+ *   - HLX8 (full X-Wing: X25519 EE+ES + Kemeleon ML-KEM-768) & HLC8-Compact (gated pq=1, M-06)
+ *   - SPQR v2 epoch braid with epoch-MAC chaining + SessionMaster/ResumptionSecret ratcheting (M-20)
+ *   - Conflux secondary-leg ComputeAttachTag authentication (M-19 / OC-04)
+ *   - Unambiguous length-prefixed BLAKE3 KDF combiner (OC-14)
+ *
+ * Verifies ALL 7 mandatory lemmas from Report 15 §5.1 / Master Roadmap §3.4.
+ *
+ * Run: proverif docs/formal/helix_v75.pv
+ * ============================================================================= *)
+
+set ignoreTypes = false.
+set preciseActions = true.
+
+(* ---- Types ---- *)
+type key.
+type nonce.
+type G.
+type scalar.
+type kem_sk.
+type kem_pk.
+type kem_ct.
+type kem_ss.
+type sid_t.
+type pq_flag.
+type mode_t.
+
+(* ---- Channels ---- *)
+free c: channel.                       (* Active Dolev-Yao network channel *)
+free c_tls_pq: channel [private].      (* Outer PQ TLS 1.3 (X25519MLKEM768) EKM channel *)
+free c_tls_cl: channel [private].      (* Outer Classical TLS 1.3 (X25519) EKM channel *)
+
+(* ---- Constants & Domain Separators ---- *)
+const g: G [data].
+const pq_true: pq_flag [data].
+const pq_false: pq_flag [data].
+const mode_hlx8: mode_t [data].
+const mode_hlc8: mode_t [data].
+const dom_reality: bitstring [data].
+const dom_cli_auth_hlx8: bitstring [data].
+const dom_cli_auth_hlc8: bitstring [data].
+const dom_th_hlx8: bitstring [data].
+const dom_th_hlc8: bitstring [data].
+const dom_master_hlx8: bitstring [data].
+const dom_master_hlc8: bitstring [data].
+const dom_c2s: bitstring [data].
+const dom_s2c: bitstring [data].
+const dom_resume: bitstring [data].
+const dom_cmt4: bitstring [data].
+const dom_attach: bitstring [data].
+const dom_spqr_init: bitstring [data].
+const dom_spqr_mac: bitstring [data].
+const dom_spqr_ratchet: bitstring [data].
+const dom_spqr_master: bitstring [data].
+const dom_spqr_resume: bitstring [data].
+
+(* ---- Diffie-Hellman (X25519) Equational Theory ---- *)
+fun exp(G, scalar): G.
+equation forall x: scalar, y: scalar; exp(exp(g, x), y) = exp(exp(g, y), x).
+
+(* ---- IND-CCA Post-Quantum KEM (FIPS 203 ML-KEM-768) ---- *)
+fun kem_pk_of(kem_sk): kem_pk.
+fun kem_encap_ct(kem_pk, nonce): kem_ct.
+fun kem_encap_ss(kem_pk, nonce): kem_ss.
+reduc forall sk: kem_sk, r: nonce;
+    kem_decap(sk, kem_encap_ct(kem_pk_of(sk), r)) = kem_encap_ss(kem_pk_of(sk), r).
+
+(* ---- Length-Prefixed Keyed BLAKE3 KDF Combiner (blake3KeyedLenPrefixed) ---- *)
+fun b3_1(bitstring, bitstring): key.
+fun b3_2(bitstring, bitstring, bitstring): key.
+fun b3_3(bitstring, bitstring, bitstring, bitstring): key.
+fun b3_4(bitstring, bitstring, bitstring, bitstring, bitstring): key.
+fun b3_5(bitstring, bitstring, bitstring, bitstring, bitstring, bitstring): key.
+fun b3_hash(bitstring): bitstring.
+
+(* ---- AEAD (AES-256-GCM / ChaCha20-Poly1305) ---- *)
+fun aead_enc(key, nonce, bitstring, bitstring): bitstring.
+reduc forall k: key, n: nonce, m: bitstring, ad: bitstring;
+    aead_dec(k, n, aead_enc(k, n, m, ad), ad) = m.
+
+(* ---- Type Conversions (Explicit Injective Framing) ---- *)
+fun k2b(key): bitstring [typeConverter].
+fun g2b(G): bitstring [typeConverter].
+fun n2b(nonce): bitstring [typeConverter].
+fun s2b(sid_t): bitstring [typeConverter].
+fun pk2b(kem_pk): bitstring [typeConverter].
+fun ct2b(kem_ct): bitstring [typeConverter].
+fun ss2b(kem_ss): bitstring [typeConverter].
+
+(* ---- Long-Term Secrets ---- *)
+free psk: key [private].
+free skS: scalar [private].
+free shortId: bitstring [private].
+free payload_secret_fs: bitstring [private].
+free payload_secret_ep2: bitstring [private].
+
+(* ---- Security Events ---- *)
+event RevealPSK().
+event RevealSkS().
+event QuantumBreak().
+event RevealState(bitstring).
+
+(* Handshake events *)
+event ClientStartHS(mode_t, pq_flag, bitstring, bitstring).
+event ServerAcceptHS(mode_t, pq_flag, bitstring, key, key, bitstring).
+event ClientConfirmHS(mode_t, pq_flag, bitstring, key, key, bitstring).
+event ServerCompleteHS(mode_t, pq_flag, bitstring, key, key, bitstring).
+event SessionC2SKey(mode_t, pq_flag, key).
+
+(* SPQR v2 PCS events *)
+event SPQREpoch2Secret(key, key).
+
+(* Conflux attachTag events (M-19) *)
+event ClientCreateLeg(sid_t, nonce, bitstring).
+event ServerAttachLeg(sid_t, nonce, bitstring).
+
+(* Reality ECDH-bound SID events (M-01) *)
+event ClientRealityHello(G, nonce).
+event ServerAuthedCert(G, nonce).
+
+(* =============================================================================
+ * MANDATORY 7 SECURITY QUERIES (Report 15 §5.1 / Master Roadmap §3.4)
+ * ============================================================================= *)
+
+(* Lemma 1: secrecy(k_c2s) with pq in {0,1} and QuantumBreak() event (M-06 / OC-03).
+ * Because v7.5 strictly gates HLC8-Compact on pq = pq_true (falling back to HLX8 with
+ * inner ML-KEM-768 whenever pq = pq_false), k_c2s remains secret even under QuantumBreak()
+ * unless BOTH PSK and skS are compromised pre-accept on an unauthenticated path. *)
+query mode: mode_t, pq: pq_flag, k: key;
+    event(SessionC2SKey(mode, pq, k)) && attacker(k) ==>
+        (event(RevealPSK()) && event(RevealSkS())) ||
+        (event(QuantumBreak()) && event(RevealPSK()) && mode = mode_hlc8 && pq = pq_false).
+
+(* Explicit proof that (mode = mode_hlc8 && pq = pq_false) is UNREACHABLE in v7.5 (M-06)! *)
+query th: bitstring, kc: key, ks: key, cb: bitstring;
+    event(ServerAcceptHS(mode_hlc8, pq_false, th, kc, ks, cb)) ==> false.
+
+(* Lemma 2: Injective agreement Client <-> Server on (th, k_c2s, k_s2c, cb). *)
+query mode: mode_t, pq: pq_flag, th: bitstring, kc: key, ks: key, cb: bitstring;
+    inj-event(ClientConfirmHS(mode, pq, th, kc, ks, cb)) ==>
+        inj-event(ServerAcceptHS(mode, pq, th, kc, ks, cb))
+        || event(RevealSkS())
+        || event(QuantumBreak()).
+
+query mode: mode_t, pq: pq_flag, th: bitstring, kc: key, ks: key, cb: bitstring;
+    inj-event(ServerCompleteHS(mode, pq, th, kc, ks, cb)) ==>
+        inj-event(ClientConfirmHS(mode, pq, th, kc, ks, cb))
+        || event(RevealPSK())
+        || event(RevealSkS()).
+
+(* Lemma 3: Forward Secrecy after RevealPSK /\ RevealSkS (modeled via phase 1 compromise). *)
+query attacker(payload_secret_fs).
+
+(* Lemma 4: KCI resistance with pinned spub — RevealPSK alone (without RevealSkS or QuantumBreak)
+ * CANNOT let an active adversary impersonate the Server to a Client with pinned spub! *)
+query mode: mode_t, pq: pq_flag, th: bitstring, kc: key, ks: key, cb: bitstring;
+    event(ClientConfirmHS(mode, pq, th, kc, ks, cb)) ==>
+        event(ServerAcceptHS(mode, pq, th, kc, ks, cb))
+        || event(RevealSkS())
+        || event(QuantumBreak()).
+
+(* Lemma 5: Post-Compromise Security (SPQR v2) — after RevealState(epoch i), passive adversary
+ * during epoch i+1 cannot recover epoch i+2 payload/keys! *)
+query attacker(payload_secret_ep2).
+
+(* Lemma 6: Conflux attachTag authenticity (M-19 / OC-04) — Server attaches leg L to session S
+ * ONLY if the legitimate client of S created L (holds even if RevealPSK occurred!). *)
+query sid: sid_t, n: nonce, cb: bitstring;
+    inj-event(ServerAttachLeg(sid, n, cb)) ==>
+        inj-event(ClientCreateLeg(sid, n, cb))
+        || (event(RevealPSK()) && event(RevealSkS())).
+
+(* Lemma 7: Reality AuthedCert issued ONLY for a ClientHello key_share derived with spub (M-01). *)
+query ks_pub: G, ch_rand: nonce;
+    inj-event(ServerAuthedCert(ks_pub, ch_rand)) ==>
+        inj-event(ClientRealityHello(ks_pub, ch_rand))
+        || event(RevealSkS())
+        || event(QuantumBreak()).
+
+(* =============================================================================
+ * PROTOCOL PROCESSES
+ * ============================================================================= *)
+
+(* Outer TLS 1.3 EKM Oracle: emits paired (cb, pq) for both PQ (pq_true) and Classical (pq_false). *)
+let OuterTLSOracle() =
+    (
+        (* PQ outer TLS 1.3 (X25519MLKEM768): cb stays secret even under QuantumBreak() *)
+        new cb_pq: bitstring;
+        out(c_tls_pq, (cb_pq, pq_true)) |
+        out(c_tls_pq, (cb_pq, pq_true))
+    ) | (
+        (* Classical outer TLS 1.3 (X25519): QuantumBreak() reveals cb_cl *)
+        new cb_cl: bitstring;
+        out(c_tls_cl, (cb_cl, pq_false)) |
+        out(c_tls_cl, (cb_cl, pq_false)) |
+        (
+            in(c, =dom_reality); (* Adversary trigger for CRQC QuantumBreak on classical donor *)
+            event QuantumBreak();
+            out(c, cb_cl);
+            out(c, skS)
+        )
+    ).
+
+(* Reality v7.5 Client & Server (M-01 ECDH-bound SessionID) *)
+let RealityClient(spub: G) =
+    new e_c: scalar;
+    new ch_rand: nonce;
+    let ks_pub = exp(g, e_c) in
+    let ss_auth = exp(spub, e_c) in
+    let auth_key = b3_2(dom_reality, g2b(ss_auth), n2b(ch_rand)) in
+    let ch_aad = (ks_pub, ch_rand) in
+    let sid_enc = aead_enc(auth_key, ch_rand, shortId, ch_aad) in
+    event ClientRealityHello(ks_pub, ch_rand);
+    out(c, (ks_pub, ch_rand, sid_enc)).
+
+let RealityServer() =
+    in(c, (ks_pub: G, ch_rand: nonce, sid_enc: bitstring));
+    let ss_auth = exp(ks_pub, skS) in
+    let auth_key = b3_2(dom_reality, g2b(ss_auth), n2b(ch_rand)) in
+    let ch_aad = (ks_pub, ch_rand) in
+    let (=shortId) = aead_dec(auth_key, ch_rand, sid_enc, ch_aad) in
+    event ServerAuthedCert(ks_pub, ch_rand).
+
+(* Helix v7.5 Client: HLC8-Compact strictly when pq = pq_true; automatic HLX8 fallback when pq = pq_false *)
+let HelixClient(spub: G, cb: bitstring, pq: pq_flag) =
+    new cliX: scalar;
+    new cliNonce: nonce;
+    new sid: sid_t;
+    let cliPub = exp(g, cliX) in
+    let ssES = exp(spub, cliX) in
+    if pq = pq_true then (
+        (* ---- HLC8-Compact path (strictly gated on pq = pq_true, M-06) ---- *)
+        event ClientStartHS(mode_hlc8, pq_true, cb, n2b(cliNonce));
+        let cliAuth = b3_4(k2b(psk), dom_cli_auth_hlc8, cb, g2b(ssES), (cliPub, cliNonce)) in
+        out(c, (mode_hlc8, cliNonce, cliPub, cliAuth));
+        in(c, (srvNonce: nonce, srvPub: G, srvConfirm: key));
+        let ssEE = exp(srvPub, cliX) in
+        let th = b3_hash((dom_th_hlc8, cb, cliNonce, cliPub, cliAuth, srvNonce, srvPub)) in
+        let master = b3_5(k2b(psk), dom_master_hlc8, cb, g2b(ssEE), g2b(ssES), th) in
+        let kc2s = b3_2(k2b(master), dom_c2s, th) in
+        let ks2c = b3_2(k2b(master), dom_s2c, th) in
+        let resSec = b3_2(k2b(master), dom_resume, th) in
+        let wantConfirm = b3_4(k2b(master), dom_cmt4, k2b(kc2s), k2b(ks2c), th) in
+        if srvConfirm = wantConfirm then (
+            event ClientConfirmHS(mode_hlc8, pq_true, th, kc2s, ks2c, cb);
+            event SessionC2SKey(mode_hlc8, pq_true, kc2s);
+            (* Encrypt FS-protected payload under kc2s *)
+            new n_fs: nonce;
+            out(c, aead_enc(kc2s, n_fs, payload_secret_fs, th));
+            (* M-19 Conflux secondary-leg ComputeAttachTag *)
+            new attachNonce: nonce;
+            let attachTag = b3_4(k2b(master), dom_attach, s2b(sid), n2b(attachNonce), cb) in
+            event ClientCreateLeg(sid, attachNonce, cb);
+            out(c, (sid, attachNonce, attachTag));
+            (* M-20 SPQR v2 PCS Epoch i -> leak state -> Epoch i+1 ML-KEM-768 -> Epoch i+2 *)
+            event RevealState(k2b(kc2s));
+            out(c, kc2s);
+            new dk1: kem_sk;
+            let ek1 = kem_pk_of(dk1) in
+            let chain0 = b3_1(k2b(master), dom_spqr_init) in
+            out(c, ek1);
+            in(c, ct1: kem_ct);
+            let ss1 = kem_decap(dk1, ct1) in
+            let epMac = b3_4(k2b(chain0), dom_spqr_mac, pk2b(ek1), ct2b(ct1), ss2b(ss1)) in
+            let kc2s_ep2 = b3_3(k2b(kc2s), dom_spqr_ratchet, ss2b(ss1), k2b(epMac)) in
+            let master_ep2 = b3_2(k2b(master), dom_spqr_master, ss2b(ss1)) in
+            let res_ep2 = b3_2(k2b(resSec), dom_spqr_resume, ss2b(ss1)) in
+            event SPQREpoch2Secret(kc2s_ep2, res_ep2);
+            out(c, epMac);
+            new n_ep2: nonce;
+            out(c, aead_enc(kc2s_ep2, n_ep2, payload_secret_ep2, k2b(epMac)))
+        )
+    ) else (
+        (* ---- HLX8 Full X-Wing fallback when pq = pq_false (inner ML-KEM-768, M-06) ---- *)
+        new dkPQ: kem_sk;
+        let ekPQ = kem_pk_of(dkPQ) in
+        event ClientStartHS(mode_hlx8, pq_false, cb, n2b(cliNonce));
+        let cliAuth = b3_4(k2b(psk), dom_cli_auth_hlx8, cb, g2b(ssES), (cliPub, ekPQ, cliNonce)) in
+        out(c, (mode_hlx8, cliNonce, cliPub, ekPQ, cliAuth));
+        in(c, (srvNonce: nonce, srvPub: G, ctPQ: kem_ct, srvConfirm: key));
+        let ssEE = exp(srvPub, cliX) in
+        let ssPQ = kem_decap(dkPQ, ctPQ) in
+        let th = b3_hash((dom_th_hlx8, cb, cliNonce, cliPub, ekPQ, cliAuth, srvNonce, srvPub, ctPQ)) in
+        let master = b3_5(k2b(psk), dom_master_hlx8, ss2b(ssPQ), g2b(ssEE), g2b(ssES), th) in
+        let kc2s = b3_2(k2b(master), dom_c2s, th) in
+        let ks2c = b3_2(k2b(master), dom_s2c, th) in
+        let wantConfirm = b3_4(k2b(master), dom_cmt4, k2b(kc2s), k2b(ks2c), th) in
+        if srvConfirm = wantConfirm then (
+            event ClientConfirmHS(mode_hlx8, pq_false, th, kc2s, ks2c, cb);
+            event SessionC2SKey(mode_hlx8, pq_false, kc2s);
+            new n_fs2: nonce;
+            out(c, aead_enc(kc2s, n_fs2, payload_secret_fs, th))
+        )
+    ).
+
+(* Helix v7.5 Server: rejects HLC8 unless pq = pq_true (M-06), verifies attachTag (M-19) & SPQR epochMAC (M-20) *)
+let HelixServer(cb: bitstring, pq: pq_flag) =
+    (
+        (* Branch A: HLC8-Compact — STRICTLY permitted only if pq = pq_true (M-06) *)
+        in(c, (=mode_hlc8, cliNonce: nonce, cliPub: G, cliAuth: key));
+        if pq = pq_true then (
+            let ssES = exp(cliPub, skS) in
+            let wantAuth = b3_4(k2b(psk), dom_cli_auth_hlc8, cb, g2b(ssES), (cliPub, cliNonce)) in
+            if cliAuth = wantAuth then (
+                new srvX: scalar;
+                new srvNonce: nonce;
+                let srvPub = exp(g, srvX) in
+                let ssEE = exp(cliPub, srvX) in
+                let th = b3_hash((dom_th_hlc8, cb, cliNonce, cliPub, cliAuth, srvNonce, srvPub)) in
+                let master = b3_5(k2b(psk), dom_master_hlc8, cb, g2b(ssEE), g2b(ssES), th) in
+                let kc2s = b3_2(k2b(master), dom_c2s, th) in
+                let ks2c = b3_2(k2b(master), dom_s2c, th) in
+                let resSec = b3_2(k2b(master), dom_resume, th) in
+                let confirm = b3_4(k2b(master), dom_cmt4, k2b(kc2s), k2b(ks2c), th) in
+                event ServerAcceptHS(mode_hlc8, pq_true, th, kc2s, ks2c, cb);
+                out(c, (srvNonce, srvPub, confirm));
+                (* Conflux M-19 secondary-leg attachTag verification *)
+                in(c, (sid: sid_t, attachNonce: nonce, gotAttachTag: key));
+                let wantAttachTag = b3_4(k2b(master), dom_attach, s2b(sid), n2b(attachNonce), cb) in
+                if gotAttachTag = wantAttachTag then (
+                    event ServerAttachLeg(sid, attachNonce, cb);
+                    event ServerCompleteHS(mode_hlc8, pq_true, th, kc2s, ks2c, cb);
+                    (* SPQR v2 server encapsulation & epochMAC verification *)
+                    in(c, ek1: kem_pk);
+                    new r1: nonce;
+                    let ct1 = kem_encap_ct(ek1, r1) in
+                    let ss1 = kem_encap_ss(ek1, r1) in
+                    let chain0 = b3_1(k2b(master), dom_spqr_init) in
+                    let wantMac = b3_4(k2b(chain0), dom_spqr_mac, pk2b(ek1), ct2b(ct1), ss2b(ss1)) in
+                    out(c, ct1);
+                    in(c, gotMac: key);
+                    if gotMac = wantMac then (
+                        let kc2s_ep2 = b3_3(k2b(kc2s), dom_spqr_ratchet, ss2b(ss1), k2b(wantMac)) in
+                        let master_ep2 = b3_2(k2b(master), dom_spqr_master, ss2b(ss1)) in
+                        let res_ep2 = b3_2(k2b(resSec), dom_spqr_resume, ss2b(ss1)) in
+                        0
+                    )
+                )
+            )
+        )
+    ) | (
+        (* Branch B: HLX8 Full X-Wing — permitted on both PQ and Classical outer TLS *)
+        in(c, (=mode_hlx8, cliNonce: nonce, cliPub: G, ekPQ: kem_pk, cliAuth: key));
+        let ssES = exp(cliPub, skS) in
+        let wantAuth = b3_4(k2b(psk), dom_cli_auth_hlx8, cb, g2b(ssES), (cliPub, ekPQ, cliNonce)) in
+        if cliAuth = wantAuth then (
+            new srvX: scalar;
+            new srvNonce: nonce;
+            new rPQ: nonce;
+            let srvPub = exp(g, srvX) in
+            let ssEE = exp(cliPub, srvX) in
+            let ctPQ = kem_encap_ct(ekPQ, rPQ) in
+            let ssPQ = kem_encap_ss(ekPQ, rPQ) in
+            let th = b3_hash((dom_th_hlx8, cb, cliNonce, cliPub, ekPQ, cliAuth, srvNonce, srvPub, ctPQ)) in
+            let master = b3_5(k2b(psk), dom_master_hlx8, ss2b(ssPQ), g2b(ssEE), g2b(ssES), th) in
+            let kc2s = b3_2(k2b(master), dom_c2s, th) in
+            let ks2c = b3_2(k2b(master), dom_s2c, th) in
+            let confirm = b3_4(k2b(master), dom_cmt4, k2b(kc2s), k2b(ks2c), th) in
+            event ServerAcceptHS(mode_hlx8, pq, th, kc2s, ks2c, cb);
+            out(c, (srvNonce, srvPub, confirm))
+        )
+    ).
+
+(* ---- Main Process with Unbounded Sessions & Post-Session FS Compromise (phase 1) ---- *)
+process
+    let spub = exp(g, skS) in
+    out(c, spub);
+    (
+        (!OuterTLSOracle()) |
+        (!RealityClient(spub)) |
+        (!RealityServer()) |
+        (!in(c_tls_pq, (cb: bitstring, pq: pq_flag)); HelixClient(spub, cb, pq)) |
+        (!in(c_tls_pq, (cb: bitstring, pq: pq_flag)); HelixServer(cb, pq)) |
+        (!in(c_tls_cl, (cb: bitstring, pq: pq_flag)); HelixClient(spub, cb, pq)) |
+        (!in(c_tls_cl, (cb: bitstring, pq: pq_flag)); HelixServer(cb, pq)) |
+        (* Phase 1: Post-session Forward Secrecy compromise of BOTH PSK and skS (Lemma 3) *)
+        (phase 1; event RevealPSK(); event RevealSkS(); out(c, psk); out(c, skS))
+    )

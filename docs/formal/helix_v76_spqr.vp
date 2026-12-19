@@ -1,0 +1,74 @@
+// =============================================================================
+// Aether-Helix v7.6 — Verifpal 1.6.9 Model 3/3:
+//   SPQR v2 Post-Compromise Security & Epoch-MAC Chaining (Lemma 5 / M-20)
+//
+// Models full state compromise at phase[0] (leaks k_c2s_0, master_0, res_0),
+// followed by a passive SPQR v2 ML-KEM epoch i+1 braid that heals traffic key
+// k_c2s_ep2, SessionMaster_ep2, ResumptionSecret_ep2, and epoch-2 payload m_ep2!
+//
+// Run: verifpal verify --fail-on-attack docs/formal/helix_v76_spqr.vp
+// =============================================================================
+
+attacker[active]
+
+principal Client[
+	knows public dom_spqr_init, dom_spqr_mac, dom_spqr_key, dom_spqr_master, dom_spqr_res
+	generates k_c2s_0, master_0, res_0
+]
+
+Client -> Server: [k_c2s_0], [master_0], [res_0]
+
+// Full compromise of Epoch 0 session state (RevealState(epoch i))!
+principal Client[
+	leaks k_c2s_0, master_0, res_0
+]
+
+phase[1]
+
+// Epoch i+1 fresh ML-KEM SPQR braid (passive healing window)
+principal Client[
+	generates dk_spqr_ep1
+	ek_spqr_ep1 = PUBKEY(dk_spqr_ep1)
+	ep_chain_0_c = HKDF(master_0, dom_spqr_init, nil)
+]
+
+Client -> Server: [ek_spqr_ep1]
+
+principal Server[
+	knows public dom_spqr_init, dom_spqr_mac, dom_spqr_key, dom_spqr_master, dom_spqr_res
+	generates r_spqr_ep1
+	ss_spqr_ep1_s, ct_spqr_ep1 = KEM_ENCAP(ek_spqr_ep1, r_spqr_ep1)
+	ep_chain_0_s = HKDF(master_0, dom_spqr_init, nil)
+	epoch_mac_s = MAC(ep_chain_0_s, HASH(dom_spqr_mac, ek_spqr_ep1, ct_spqr_ep1, ss_spqr_ep1_s))
+]
+
+Server -> Client: [ct_spqr_ep1]
+
+principal Client[
+	ss_spqr_ep1_c = KEM_DECAP(dk_spqr_ep1, ct_spqr_ep1)
+	epoch_mac_c = MAC(ep_chain_0_c, HASH(dom_spqr_mac, ek_spqr_ep1, ct_spqr_ep1, ss_spqr_ep1_c))
+	k_c2s_ep2_c = HKDF(k_c2s_0, HASH(ss_spqr_ep1_c, epoch_mac_c), dom_spqr_key)
+	master_ep2_c = HKDF(master_0, ss_spqr_ep1_c, dom_spqr_master)
+	res_ep2_c = HKDF(res_0, ss_spqr_ep1_c, dom_spqr_res)
+	generates m_ep2, n_ep2
+	ct_ep2 = AEAD_ENC(k_c2s_ep2_c, n_ep2, m_ep2, epoch_mac_c)
+]
+
+Client -> Server: epoch_mac_c, n_ep2, ct_ep2
+
+principal Server[
+	_ = ASSERT(epoch_mac_c, epoch_mac_s)?
+	k_c2s_ep2_s = HKDF(k_c2s_0, HASH(ss_spqr_ep1_s, epoch_mac_s), dom_spqr_key)
+	master_ep2_s = HKDF(master_0, ss_spqr_ep1_s, dom_spqr_master)
+	res_ep2_s = HKDF(res_0, ss_spqr_ep1_s, dom_spqr_res)
+	m_ep2_d = AEAD_DEC(k_c2s_ep2_s, n_ep2, ct_ep2, epoch_mac_s)?
+]
+
+queries[
+	confidentiality? m_ep2
+	confidentiality? k_c2s_ep2_c
+	confidentiality? master_ep2_c
+	confidentiality? res_ep2_c
+	authentication? Client -> Server: ct_ep2
+	authentication? Client -> Server: epoch_mac_c
+]

@@ -1,0 +1,86 @@
+// =============================================================================
+// Aether-Helix v7.6 — Verifpal 1.6.9 Model 1/3:
+//   Outer Reality ECDH-Bound SessionID, AuthedCert, ClientFinished & PQ EKM
+//   (Lemma 7 / M-01 / M-06)
+//
+// Proves under active attacker + 2 concurrent sessions + phase[1] CRQC:
+//   - Outer PQ TLS 1.3 EKM (cb_pq_c) stays confidential even under CRQC + leaks sk_s, psk
+//   - Server AuthedCert (authed_cert_tag) & TLS 1.3 ClientFinished (client_finished)
+//     achieve full injective authentication across 2 concurrent sessions!
+//   - Note on 1st-flight reality_sid: in production pkg/aether/reality/reality.go,
+//     cross-session replay of (ch_rand, reality_sid) is rejected statefully by
+//     ReplayCache.CheckAndAdd(ch_rand) (modeled via Tamarin's Once restriction in
+//     helix_v76.spthy); here client_finished proves injective agreement with server nonce!
+//
+// Run: verifpal verify --fail-on-attack docs/formal/helix_v76_reality.vp
+// =============================================================================
+
+attacker[active]
+
+principal Server[
+	knows private sk_s, psk, short_id
+	knows public dom_reality, dom_ekm, dom_cf
+	spub = PUBKEY[weak from phase 1](sk_s)
+]
+
+principal Client[
+	knows private psk, short_id
+	knows public dom_reality, dom_ekm, dom_cf
+]
+
+Server -> Client: [spub]
+
+principal Client[
+	generates e_c_outer, ch_rand, dk_outer_pq
+	g_ec_outer = PUBKEY[weak from phase 1](e_c_outer)
+	ek_outer_pq = PUBKEY(dk_outer_pq)
+	outer_ss_auth = DH_KEX(spub, e_c_outer)
+	auth_key = HKDF(psk, HASH(outer_ss_auth, ch_rand), dom_reality)
+	ch_aad = HASH(ch_rand, g_ec_outer, ek_outer_pq)
+	reality_sid = AEAD_ENC(auth_key, ch_rand, short_id, ch_aad)
+]
+
+Client -> Server: g_ec_outer, ek_outer_pq, ch_rand, reality_sid
+
+principal Server[
+	outer_ss_auth_s = DH_KEX(g_ec_outer, sk_s)
+	auth_key_s = HKDF(psk, HASH(outer_ss_auth_s, ch_rand), dom_reality)
+	ch_aad_s = HASH(ch_rand, g_ec_outer, ek_outer_pq)
+	dec_short_id = AEAD_DEC(auth_key_s, ch_rand, reality_sid, ch_aad_s)?
+	_ = ASSERT(dec_short_id, short_id)?
+	generates e_s_outer, r_outer_pq
+	g_es_outer = PUBKEY[weak from phase 1](e_s_outer)
+	outer_ee_s = DH_KEX(g_ec_outer, e_s_outer)
+	outer_pq_ss_s, outer_pq_ct = KEM_ENCAP(ek_outer_pq, r_outer_pq)
+	cb_pq_s = HKDF(ch_rand, HASH(outer_ee_s, outer_pq_ss_s), dom_ekm)
+	authed_cert_tag = MAC(auth_key_s, HASH(g_ec_outer, g_es_outer, outer_pq_ct))
+]
+
+Server -> Client: g_es_outer, outer_pq_ct, authed_cert_tag
+
+principal Client[
+	_ = ASSERT(authed_cert_tag, MAC(auth_key, HASH(g_ec_outer, g_es_outer, outer_pq_ct)))?
+	outer_ee_c = DH_KEX(g_es_outer, e_c_outer)
+	outer_pq_ss_c = KEM_DECAP(dk_outer_pq, outer_pq_ct)
+	cb_pq_c = HKDF(ch_rand, HASH(outer_ee_c, outer_pq_ss_c), dom_ekm)
+	client_finished = MAC(cb_pq_c, HASH(dom_cf, ch_aad, g_es_outer, outer_pq_ct))
+]
+
+Client -> Server: client_finished
+
+principal Server[
+	want_cf = MAC(cb_pq_s, HASH(dom_cf, ch_aad_s, g_es_outer, outer_pq_ct))
+	_ = ASSERT(client_finished, want_cf)?
+]
+
+phase[1]
+
+principal Server[
+	leaks sk_s, psk
+]
+
+queries[
+	confidentiality? cb_pq_c
+	authentication? Server -> Client: authed_cert_tag
+	authentication? Client -> Server: client_finished
+]

@@ -1,0 +1,1784 @@
+{
+  "timestamp": "2026-12-18T18:03:37+10:00",
+  "suites": [
+    {
+      "suite_name": "live_wikipedia_default_donor",
+      "donor_addr": "en.wikipedia.org:443",
+      "probes": [
+        {
+          "probe_id": "P01_http1_get",
+          "description": "HTTP/1.1 plaintext GET on TLS port",
+          "helix_server": {
+            "target": "127.0.0.1:62038",
+            "bytes_sent": 61,
+            "bytes_recv": 0,
+            "first_byte_ms": 0,
+            "close_ms": 3000.389,
+            "close_kind": "timeout",
+            "err_detail": "read tcp 127.0.0.1:62242-\u003e127.0.0.1:62038: i/o timeout",
+            "has_ccs": false
+          },
+          "real_donor": {
+            "target": "en.wikipedia.org:443",
+            "bytes_sent": 0,
+            "bytes_recv": 0,
+            "first_byte_ms": 0,
+            "close_ms": 5000.47,
+            "close_kind": "dial_err",
+            "err_detail": "dial tcp [2a02:ec80:300:ed1a::1]:443: i/o timeout",
+            "has_ccs": false
+          },
+          "diff_notes": [
+            "close_kind mismatch: helix=timeout vs donor=dial_err",
+            "close_ms delta=-2000.1ms (helix=3000.4ms vs donor=5000.5ms)"
+          ]
+        },
+        {
+          "probe_id": "P02_tls12_ch",
+          "description": "TLS 1.2 ClientHello",
+          "helix_server": {
+            "target": "127.0.0.1:62038",
+            "bytes_sent": 232,
+            "bytes_recv": 4432,
+            "first_byte_ms": 856.522,
+            "close_ms": 1206.869,
+            "close_kind": "timeout",
+            "err_detail": "read tcp 127.0.0.1:62278-\u003e127.0.0.1:62038: i/o timeout",
+            "first_bytes_hex": "16030300610200005d0303c650e72394fe8950b77336a3e2d0abad465cdaefb4",
+            "first_bytes_ascii": "....a...]...P.#...P.s6.....F\\...Y2HDOWNGRD. .....@K.##...\u003c.kE/s?",
+            "server_hello_ja4s": "t120400_c02c_eaf502adc2b6",
+            "server_hello_len": 97,
+            "sh_cipher": "0xc02c",
+            "sh_group": "0x0000",
+            "has_ccs": false
+          },
+          "real_donor": {
+            "target": "en.wikipedia.org:443",
+            "bytes_sent": 232,
+            "bytes_recv": 4431,
+            "first_byte_ms": 223.281,
+            "close_ms": 573.675,
+            "close_kind": "timeout",
+            "err_detail": "read tcp 192.168.0.14:62281-\u003e185.15.59.224:443: i/o timeout",
+            "first_bytes_hex": "16030300610200005d030395823fe8e8f3b0c1a5224001ad242cbd7bf14eb248",
+            "first_bytes_ascii": "....a...]....?......\"@..$,.{.N.H.S.DOWNGRD. ...,gy..........K...",
+            "server_hello_ja4s": "t120400_c02c_eaf502adc2b6",
+            "server_hello_len": 97,
+            "sh_cipher": "0xc02c",
+            "sh_group": "0x0000",
+            "has_ccs": false
+          },
+          "diff_notes": [
+            "first_byte_ms delta=633.2ms (helix=856.5ms vs donor=223.3ms)",
+            "close_ms delta=633.2ms (helix=1206.9ms vs donor=573.7ms)"
+          ]
+        },
+        {
+          "probe_id": "P03_truncated_ch",
+          "description": "Truncated TLS 1.3 ClientHello (header=512B, sent=100B, wait 6.5s)",
+          "helix_server": {
+            "target": "127.0.0.1:62038",
+            "bytes_sent": 105,
+            "bytes_recv": 0,
+            "first_byte_ms": 0,
+            "close_ms": 6500.545,
+            "close_kind": "timeout",
+            "err_detail": "read tcp 127.0.0.1:62286-\u003e127.0.0.1:62038: i/o timeout",
+            "has_ccs": false
+          },
+          "real_donor": {
+            "target": "en.wikipedia.org:443",
+            "bytes_sent": 105,
+            "bytes_recv": 0,
+            "first_byte_ms": 0,
+            "close_ms": 6500.09,
+            "close_kind": "timeout",
+            "err_detail": "read tcp 192.168.0.14:62322-\u003e185.15.59.224:443: i/o timeout",
+            "has_ccs": false
+          },
+          "diff_notes": null
+        },
+        {
+          "probe_id": "P04a_first_valid_sid_vs_replay",
+          "description": "CCS'24 Replay Oracle: 1st send (Auth) vs 2nd send (Replayed SID -\u003e Fallback) on Helix Server",
+          "helix_server": {
+            "target": "127.0.0.1:62038",
+            "bytes_sent": 1758,
+            "bytes_recv": 5582,
+            "first_byte_ms": 885.374,
+            "close_ms": 1236.222,
+            "close_kind": "timeout",
+            "err_detail": "read tcp 127.0.0.1:62337-\u003e127.0.0.1:62038: i/o timeout",
+            "first_bytes_hex": "16030304ba020004b60303b7f46dc940b9b30e79badee50ec9711680dbbc0f70",
+            "first_bytes_ascii": ".............m.@...y.....q.....p.x......... ...93.DN9.$.B..+RH..",
+            "server_hello_ja4s": "t130200_1301_a56c5b993250",
+            "server_hello_len": 1210,
+            "sh_cipher": "0x1301(TLS_AES_128_GCM_SHA256)",
+            "sh_group": "X25519MLKEM768(0x11ec)",
+            "has_ccs": true,
+            "flight_app_lens": [
+              36,
+              4157,
+              95,
+              53
+            ]
+          },
+          "real_donor": {
+            "target": "127.0.0.1:62038",
+            "bytes_sent": 1758,
+            "bytes_recv": 0,
+            "first_byte_ms": 0,
+            "close_ms": 2500.106,
+            "close_kind": "timeout",
+            "err_detail": "read tcp 127.0.0.1:62344-\u003e127.0.0.1:62038: i/o timeout",
+            "has_ccs": false
+          },
+          "diff_notes": [
+            "JA4S mismatch: helix=\"t130200_1301_a56c5b993250\" vs donor=\"\"",
+            "ServerHello len mismatch: helix=1210B vs donor=0B",
+            "CipherSuite mismatch: helix=0x1301(TLS_AES_128_GCM_SHA256) vs donor=",
+            "KeyShare group mismatch: helix=X25519MLKEM768(0x11ec) vs donor=",
+            "CCS(0x14) mismatch: helix=true vs donor=false",
+            "ServerFlight 0x17 lens mismatch: helix=[36 4157 95 53] vs donor=[]",
+            "response presence mismatch: helix=5582B vs donor=0B",
+            "close_ms delta=-1263.9ms (helix=1236.2ms vs donor=2500.1ms)"
+          ]
+        },
+        {
+          "probe_id": "P04b_replayed_sid_vs_donor",
+          "description": "Replayed valid SessionID on Helix Server vs Real Donor",
+          "helix_server": {
+            "target": "127.0.0.1:62038",
+            "bytes_sent": 1758,
+            "bytes_recv": 0,
+            "first_byte_ms": 0,
+            "close_ms": 2500.106,
+            "close_kind": "timeout",
+            "err_detail": "read tcp 127.0.0.1:62344-\u003e127.0.0.1:62038: i/o timeout",
+            "has_ccs": false
+          },
+          "real_donor": {
+            "target": "en.wikipedia.org:443",
+            "bytes_sent": 1758,
+            "bytes_recv": 5584,
+            "first_byte_ms": 172.347,
+            "close_ms": 522.77,
+            "close_kind": "timeout",
+            "err_detail": "read tcp 192.168.0.14:62356-\u003e185.15.59.224:443: i/o timeout",
+            "first_bytes_hex": "16030304ba020004b603036494ff80601604d089be0840d8e27814e8141e8f69",
+            "first_bytes_ascii": "...........d...`......@..x.....i#..\u003c.,mDzy. ...93.DN9.$.B..+RH..",
+            "server_hello_ja4s": "t130200_1301_a56c5b993250",
+            "server_hello_len": 1210,
+            "sh_cipher": "0x1301(TLS_AES_128_GCM_SHA256)",
+            "sh_group": "X25519MLKEM768(0x11ec)",
+            "has_ccs": true,
+            "flight_app_lens": [
+              36,
+              4157,
+              97,
+              53
+            ]
+          },
+          "diff_notes": [
+            "JA4S mismatch: helix=\"\" vs donor=\"t130200_1301_a56c5b993250\"",
+            "ServerHello len mismatch: helix=0B vs donor=1210B",
+            "CipherSuite mismatch: helix= vs donor=0x1301(TLS_AES_128_GCM_SHA256)",
+            "KeyShare group mismatch: helix= vs donor=X25519MLKEM768(0x11ec)",
+            "CCS(0x14) mismatch: helix=false vs donor=true",
+            "ServerFlight 0x17 lens mismatch: helix=[] vs donor=[36 4157 97 53]",
+            "response presence mismatch: helix=0B vs donor=5584B",
+            "close_ms delta=1977.3ms (helix=2500.1ms vs donor=522.8ms)",
+            "AUTH_vs_REPLAY_ORACLE: JA4S mismatch: helix=\"t130200_1301_a56c5b993250\" vs donor=\"\"",
+            "AUTH_vs_REPLAY_ORACLE: ServerHello len mismatch: helix=1210B vs donor=0B",
+            "AUTH_vs_REPLAY_ORACLE: CipherSuite mismatch: helix=0x1301(TLS_AES_128_GCM_SHA256) vs donor=",
+            "AUTH_vs_REPLAY_ORACLE: KeyShare group mismatch: helix=X25519MLKEM768(0x11ec) vs donor=",
+            "AUTH_vs_REPLAY_ORACLE: CCS(0x14) mismatch: helix=true vs donor=false",
+            "AUTH_vs_REPLAY_ORACLE: ServerFlight 0x17 lens mismatch: helix=[36 4157 95 53] vs donor=[]",
+            "AUTH_vs_REPLAY_ORACLE: response presence mismatch: helix=5582B vs donor=0B",
+            "AUTH_vs_REPLAY_ORACLE: close_ms delta=-1263.9ms (helix=1236.2ms vs donor=2500.1ms)"
+          ]
+        },
+        {
+          "probe_id": "P05a_valid_sid_zero_keyshare",
+          "description": "Valid Reality SessionID + corrupted/zero X25519 \u0026 invalid ML-KEM-768 keyshare",
+          "helix_server": {
+            "target": "127.0.0.1:62038",
+            "bytes_sent": 1726,
+            "bytes_recv": 0,
+            "first_byte_ms": 0,
+            "close_ms": 293.791,
+            "close_kind": "tcp_rst",
+            "err_detail": "read tcp 127.0.0.1:62361-\u003e127.0.0.1:62038: wsarecv: An existing connection was forcibly closed by the remote host.",
+            "has_ccs": false
+          },
+          "real_donor": {
+            "target": "en.wikipedia.org:443",
+            "bytes_sent": 1726,
+            "bytes_recv": 7,
+            "first_byte_ms": 2908.766,
+            "close_ms": 2908.766,
+            "close_kind": "fin_eof",
+            "first_bytes_hex": "1503030002022f",
+            "first_bytes_ascii": "....../",
+            "alerts": [
+              {
+                "ts_us": 0,
+                "dir": "s2c",
+                "level": 2,
+                "desc": 47
+              }
+            ],
+            "has_ccs": false
+          },
+          "diff_notes": [
+            "close_kind mismatch: helix=tcp_rst vs donor=fin_eof",
+            "alerts mismatch: helix=[] vs donor=[{0 s2c 2 47}]",
+            "response presence mismatch: helix=0B vs donor=7B",
+            "close_ms delta=-2615.0ms (helix=293.8ms vs donor=2908.8ms)"
+          ]
+        },
+        {
+          "probe_id": "P05b_valid_sid_badlen_keyshare",
+          "description": "Valid Reality SessionID + malformed key_share length field",
+          "helix_server": {
+            "target": "127.0.0.1:62038",
+            "bytes_sent": 1758,
+            "bytes_recv": 0,
+            "first_byte_ms": 0,
+            "close_ms": 725.91,
+            "close_kind": "tcp_rst",
+            "err_detail": "read tcp 127.0.0.1:62394-\u003e127.0.0.1:62038: wsarecv: An existing connection was forcibly closed by the remote host.",
+            "has_ccs": false
+          },
+          "real_donor": {
+            "target": "en.wikipedia.org:443",
+            "bytes_sent": 0,
+            "bytes_recv": 0,
+            "first_byte_ms": 0,
+            "close_ms": 5000.2,
+            "close_kind": "dial_err",
+            "err_detail": "dial tcp [2a02:ec80:300:ed1a::1]:443: i/o timeout",
+            "has_ccs": false
+          },
+          "diff_notes": [
+            "close_kind mismatch: helix=tcp_rst vs donor=dial_err",
+            "close_ms delta=-4274.3ms (helix=725.9ms vs donor=5000.2ms)"
+          ]
+        },
+        {
+          "probe_id": "P06_valid_sid_wrong_sni",
+          "description": "Valid Reality SessionID + wrong SNI (wrong-probe-host.invalid)",
+          "helix_server": {
+            "target": "127.0.0.1:62038",
+            "bytes_sent": 1798,
+            "bytes_recv": 5584,
+            "first_byte_ms": 2251.12,
+            "close_ms": 2601.572,
+            "close_kind": "timeout",
+            "err_detail": "read tcp 127.0.0.1:62561-\u003e127.0.0.1:62038: i/o timeout",
+            "first_bytes_hex": "16030304ba020004b60303ca5785ed1641b96d4200f8929ddfd5f903084b8bac",
+            "first_bytes_ascii": "............W...A.mB.........K...).B..oo.1. S.~.smo....pe..I...D",
+            "server_hello_ja4s": "t130200_1301_a56c5b993250",
+            "server_hello_len": 1210,
+            "sh_cipher": "0x1301(TLS_AES_128_GCM_SHA256)",
+            "sh_group": "X25519MLKEM768(0x11ec)",
+            "has_ccs": true,
+            "flight_app_lens": [
+              36,
+              4157,
+              97,
+              53
+            ]
+          },
+          "real_donor": {
+            "target": "en.wikipedia.org:443",
+            "bytes_sent": 0,
+            "bytes_recv": 0,
+            "first_byte_ms": 0,
+            "close_ms": 5000.15,
+            "close_kind": "dial_err",
+            "err_detail": "dial tcp [2a02:ec80:300:ed1a::1]:443: i/o timeout",
+            "has_ccs": false
+          },
+          "diff_notes": [
+            "close_kind mismatch: helix=timeout vs donor=dial_err",
+            "JA4S mismatch: helix=\"t130200_1301_a56c5b993250\" vs donor=\"\"",
+            "ServerHello len mismatch: helix=1210B vs donor=0B",
+            "CipherSuite mismatch: helix=0x1301(TLS_AES_128_GCM_SHA256) vs donor=",
+            "KeyShare group mismatch: helix=X25519MLKEM768(0x11ec) vs donor=",
+            "CCS(0x14) mismatch: helix=true vs donor=false",
+            "ServerFlight 0x17 lens mismatch: helix=[36 4157 97 53] vs donor=[]",
+            "response presence mismatch: helix=5584B vs donor=0B",
+            "close_ms delta=-2398.6ms (helix=2601.6ms vs donor=5000.1ms)"
+          ]
+        },
+        {
+          "probe_id": "P07_random_garbage_64b",
+          "description": "64 random non-TLS garbage bytes",
+          "helix_server": {
+            "target": "127.0.0.1:62038",
+            "bytes_sent": 64,
+            "bytes_recv": 0,
+            "first_byte_ms": 0,
+            "close_ms": 200.812,
+            "close_kind": "fin_eof",
+            "has_ccs": false
+          },
+          "real_donor": {
+            "target": "en.wikipedia.org:443",
+            "bytes_sent": 0,
+            "bytes_recv": 0,
+            "first_byte_ms": 0,
+            "close_ms": 5000.565,
+            "close_kind": "dial_err",
+            "err_detail": "dial tcp [2a02:ec80:300:ed1a::1]:443: i/o timeout",
+            "has_ccs": false
+          },
+          "diff_notes": [
+            "close_kind mismatch: helix=fin_eof vs donor=dial_err",
+            "close_ms delta=-4799.8ms (helix=200.8ms vs donor=5000.6ms)"
+          ]
+        },
+        {
+          "probe_id": "P08_slowloris_1b_100ms",
+          "description": "Slowloris 1B/100ms trickle (15B HTTP prefix over 1.5s)",
+          "helix_server": {
+            "target": "127.0.0.1:62038",
+            "bytes_sent": 10,
+            "bytes_recv": 0,
+            "first_byte_ms": 0,
+            "close_ms": 1004.856,
+            "close_kind": "write_err",
+            "err_detail": "write tcp 127.0.0.1:62624-\u003e127.0.0.1:62038: wsasend: An established connection was aborted by the software in your host machine.",
+            "has_ccs": false
+          },
+          "real_donor": {
+            "target": "en.wikipedia.org:443",
+            "bytes_sent": 8,
+            "bytes_recv": 0,
+            "first_byte_ms": 0,
+            "close_ms": 804.115,
+            "close_kind": "write_err",
+            "err_detail": "write tcp 192.168.0.14:62628-\u003e185.15.59.224:443: wsasend: An established connection was aborted by the software in your host machine.",
+            "has_ccs": false
+          },
+          "diff_notes": null
+        },
+        {
+          "probe_id": "P08b_short_3byte_stall",
+          "description": "3-byte partial TLS header stall (tests readClientHelloRecords 5s io.ReadFull block)",
+          "helix_server": {
+            "target": "127.0.0.1:62038",
+            "bytes_sent": 3,
+            "bytes_recv": 0,
+            "first_byte_ms": 0,
+            "close_ms": 6500.186,
+            "close_kind": "timeout",
+            "err_detail": "read tcp 127.0.0.1:62694-\u003e127.0.0.1:62038: i/o timeout",
+            "has_ccs": false
+          },
+          "real_donor": {
+            "target": "en.wikipedia.org:443",
+            "bytes_sent": 3,
+            "bytes_recv": 0,
+            "first_byte_ms": 0,
+            "close_ms": 6500.247,
+            "close_kind": "timeout",
+            "err_detail": "read tcp 192.168.0.14:62731-\u003e185.15.59.224:443: i/o timeout",
+            "has_ccs": false
+          },
+          "diff_notes": null
+        },
+        {
+          "probe_id": "P09a_mid_handshake_fin",
+          "description": "Send unauth ClientHello then immediate TCP FIN (CloseWrite)",
+          "helix_server": {
+            "target": "127.0.0.1:62038",
+            "bytes_sent": 1726,
+            "bytes_recv": 5583,
+            "first_byte_ms": 159.851,
+            "close_ms": 159.851,
+            "close_kind": "fin_eof",
+            "first_bytes_hex": "16030304ba020004b60303eaf66bba9683ac386f93bc005f271ad78cc77c40db",
+            "first_bytes_ascii": ".............k....8o..._'....|@..}.Z\u003c...... .......\u0026\\.$...x81 d.",
+            "server_hello_ja4s": "t130200_1301_a56c5b993250",
+            "server_hello_len": 1210,
+            "sh_cipher": "0x1301(TLS_AES_128_GCM_SHA256)",
+            "sh_group": "X25519MLKEM768(0x11ec)",
+            "has_ccs": true,
+            "flight_app_lens": [
+              36,
+              4157,
+              96,
+              53
+            ]
+          },
+          "real_donor": {
+            "target": "en.wikipedia.org:443",
+            "bytes_sent": 1726,
+            "bytes_recv": 5583,
+            "first_byte_ms": 161.375,
+            "close_ms": 162.588,
+            "close_kind": "fin_eof",
+            "first_bytes_hex": "16030304ba020004b603033c922b1593c409861abe16d5c639c89a5de9424a5f",
+            "first_bytes_ascii": "...........\u003c.+..........9..].BJ_\".z...N\u003cb.J .......\u0026\\.$...x81 d.",
+            "server_hello_ja4s": "t130200_1301_a56c5b993250",
+            "server_hello_len": 1210,
+            "sh_cipher": "0x1301(TLS_AES_128_GCM_SHA256)",
+            "sh_group": "X25519MLKEM768(0x11ec)",
+            "has_ccs": true,
+            "flight_app_lens": [
+              36,
+              4157,
+              96,
+              53
+            ]
+          },
+          "diff_notes": null
+        },
+        {
+          "probe_id": "P09b_mid_handshake_auth_fin",
+          "description": "Send AUTH ClientHello then immediate TCP FIN (CloseWrite)",
+          "helix_server": {
+            "target": "127.0.0.1:62038",
+            "bytes_sent": 1822,
+            "bytes_recv": 5583,
+            "first_byte_ms": 950.032,
+            "close_ms": 950.032,
+            "close_kind": "fin_eof",
+            "first_bytes_hex": "16030304ba020004b603031526f0044fbd2bf77df5d8468b959cad18b0f26ac7",
+            "first_bytes_ascii": "............\u0026..O.+.}..F.......j.\u003ewo..Xp!O.. ....U..c\\.w..e......",
+            "server_hello_ja4s": "t130200_1301_a56c5b993250",
+            "server_hello_len": 1210,
+            "sh_cipher": "0x1301(TLS_AES_128_GCM_SHA256)",
+            "sh_group": "X25519MLKEM768(0x11ec)",
+            "has_ccs": true,
+            "flight_app_lens": [
+              36,
+              4157,
+              96,
+              53
+            ]
+          },
+          "real_donor": {
+            "target": "en.wikipedia.org:443",
+            "bytes_sent": 1822,
+            "bytes_recv": 5583,
+            "first_byte_ms": 207.119,
+            "close_ms": 207.74,
+            "close_kind": "fin_eof",
+            "first_bytes_hex": "16030304ba020004b6030343b9f52dd49a84f546d8ff47609aadedbcd755ef66",
+            "first_bytes_ascii": "...........C..-....F..G`.....U.fZ........?. ....U..c\\.w..e......",
+            "server_hello_ja4s": "t130200_1301_a56c5b993250",
+            "server_hello_len": 1210,
+            "sh_cipher": "0x1301(TLS_AES_128_GCM_SHA256)",
+            "sh_group": "X25519MLKEM768(0x11ec)",
+            "has_ccs": true,
+            "flight_app_lens": [
+              36,
+              4157,
+              96,
+              53
+            ]
+          },
+          "diff_notes": [
+            "first_byte_ms delta=742.9ms (helix=950.0ms vs donor=207.1ms)",
+            "close_ms delta=742.3ms (helix=950.0ms vs donor=207.7ms)"
+          ]
+        }
+      ],
+      "burst20_helix": {
+        "target": "127.0.0.1:62038",
+        "total_conns": 20,
+        "success_sh": 20,
+        "errors": 0,
+        "instant_drop": 0,
+        "close_kinds": {
+          "timeout": 20
+        },
+        "lat_ms_min": 204.495,
+        "lat_ms_p50": 205.974,
+        "lat_ms_p95": 716.425,
+        "lat_ms_max": 716.939,
+        "first_4_mean_ms": 332.84375,
+        "rest_mean_ms": 428.66162499999996,
+        "all_lat_ms": [
+          205.02,
+          205.02,
+          205.448,
+          715.887,
+          204.495,
+          205.02,
+          205.448,
+          205.02,
+          205.974,
+          205.974,
+          205.448,
+          714.873,
+          716.939,
+          715.887,
+          205.974,
+          714.873,
+          716.343,
+          716.425,
+          714.873,
+          205.02
+        ]
+      },
+      "burst20_donor": {
+        "target": "en.wikipedia.org:443",
+        "total_conns": 20,
+        "success_sh": 20,
+        "errors": 0,
+        "instant_drop": 0,
+        "close_kinds": {
+          "timeout": 20
+        },
+        "lat_ms_min": 199.906,
+        "lat_ms_p50": 205.719,
+        "lat_ms_p95": 211.225,
+        "lat_ms_max": 211.577,
+        "first_4_mean_ms": 206.292,
+        "rest_mean_ms": 206.8378125,
+        "all_lat_ms": [
+          205.025,
+          205.213,
+          205.213,
+          209.717,
+          204.311,
+          209.717,
+          209.717,
+          204.311,
+          207.822,
+          211.577,
+          205.213,
+          205.53,
+          199.906,
+          211.048,
+          209.717,
+          204.311,
+          205.719,
+          211.225,
+          209.375,
+          199.906
+        ]
+      }
+    },
+    {
+      "suite_name": "live_microsoft_donor",
+      "donor_addr": "www.microsoft.com:443",
+      "probes": [
+        {
+          "probe_id": "P01_http1_get",
+          "description": "HTTP/1.1 plaintext GET on TLS port",
+          "helix_server": {
+            "target": "127.0.0.1:62869",
+            "bytes_sent": 62,
+            "bytes_recv": 0,
+            "first_byte_ms": 0,
+            "close_ms": 134.57,
+            "close_kind": "tcp_rst",
+            "err_detail": "read tcp 127.0.0.1:62883-\u003e127.0.0.1:62869: wsarecv: An existing connection was forcibly closed by the remote host.",
+            "has_ccs": false
+          },
+          "real_donor": {
+            "target": "www.microsoft.com:443",
+            "bytes_sent": 62,
+            "bytes_recv": 0,
+            "first_byte_ms": 0,
+            "close_ms": 130.89,
+            "close_kind": "tcp_rst",
+            "err_detail": "read tcp 192.168.0.14:62894-\u003e23.12.158.97:443: wsarecv: An existing connection was forcibly closed by the remote host.",
+            "has_ccs": false
+          },
+          "diff_notes": null
+        },
+        {
+          "probe_id": "P02_tls12_ch",
+          "description": "TLS 1.2 ClientHello",
+          "helix_server": {
+            "target": "127.0.0.1:62869",
+            "bytes_sent": 233,
+            "bytes_recv": 8674,
+            "first_byte_ms": 269.814,
+            "close_ms": 620.342,
+            "close_kind": "timeout",
+            "err_detail": "read tcp 127.0.0.1:62899-\u003e127.0.0.1:62869: i/o timeout",
+            "first_bytes_hex": "160303006502000061030398b24ee16c3b110809b53f595cf18f6972d90aecc5",
+            "first_bytes_ascii": "....e...a....N.l;....?Y\\..ir....=.5DOWNGRD. +..(|.P-.lh..v+.....",
+            "server_hello_ja4s": "t120500_c030_17d2663681e2",
+            "server_hello_len": 101,
+            "sh_cipher": "0xc030",
+            "sh_group": "0x0000",
+            "has_ccs": false
+          },
+          "real_donor": {
+            "target": "www.microsoft.com:443",
+            "bytes_sent": 233,
+            "bytes_recv": 8674,
+            "first_byte_ms": 258.959,
+            "close_ms": 610.656,
+            "close_kind": "timeout",
+            "err_detail": "read tcp 192.168.0.14:62913-\u003e23.12.158.97:443: i/o timeout",
+            "first_bytes_hex": "1603030065020000610303ad8fe2e6148cbee64109d8c2c4b9c8b290fb0882b2",
+            "first_bytes_ascii": "....e...a..........A..............\\DOWNGRD. ...m..aw.S..a.uJjOT.",
+            "server_hello_ja4s": "t120500_c030_17d2663681e2",
+            "server_hello_len": 101,
+            "sh_cipher": "0xc030",
+            "sh_group": "0x0000",
+            "has_ccs": false
+          },
+          "diff_notes": null
+        },
+        {
+          "probe_id": "P03_truncated_ch",
+          "description": "Truncated TLS 1.3 ClientHello (header=512B, sent=100B, wait 6.5s)",
+          "helix_server": {
+            "target": "127.0.0.1:62869",
+            "bytes_sent": 105,
+            "bytes_recv": 0,
+            "first_byte_ms": 0,
+            "close_ms": 6500.722,
+            "close_kind": "timeout",
+            "err_detail": "read tcp 127.0.0.1:62914-\u003e127.0.0.1:62869: i/o timeout",
+            "has_ccs": false
+          },
+          "real_donor": {
+            "target": "www.microsoft.com:443",
+            "bytes_sent": 105,
+            "bytes_recv": 0,
+            "first_byte_ms": 0,
+            "close_ms": 6500.329,
+            "close_kind": "timeout",
+            "err_detail": "read tcp 192.168.0.14:62920-\u003e23.12.158.97:443: i/o timeout",
+            "has_ccs": false
+          },
+          "diff_notes": null
+        },
+        {
+          "probe_id": "P04a_first_valid_sid_vs_replay",
+          "description": "CCS'24 Replay Oracle: 1st send (Auth) vs 2nd send (Replayed SID -\u003e Fallback) on Helix Server",
+          "helix_server": {
+            "target": "127.0.0.1:62869",
+            "bytes_sent": 1759,
+            "bytes_recv": 9879,
+            "first_byte_ms": 272.096,
+            "close_ms": 622.703,
+            "close_kind": "timeout",
+            "err_detail": "read tcp 127.0.0.1:62953-\u003e127.0.0.1:62869: i/o timeout",
+            "first_bytes_hex": "16030304ba020004b603030cecf5fbba349e79c94f699eff91b1ef2539d0d4d8",
+            "first_bytes_ascii": "................4.y.Oi.....%9...ZJh.NyC.... K.\u003e..........#.,.a..",
+            "server_hello_ja4s": "t130200_1301_a56c5b993250",
+            "server_hello_len": 1210,
+            "sh_cipher": "0x1301(TLS_AES_128_GCM_SHA256)",
+            "sh_group": "X25519MLKEM768(0x11ec)",
+            "has_ccs": true,
+            "flight_app_lens": [
+              36,
+              8268,
+              281,
+              53
+            ]
+          },
+          "real_donor": {
+            "target": "127.0.0.1:62869",
+            "bytes_sent": 1759,
+            "bytes_recv": 9895,
+            "first_byte_ms": 127.738,
+            "close_ms": 603.101,
+            "close_kind": "timeout",
+            "err_detail": "read tcp 127.0.0.1:62956-\u003e127.0.0.1:62869: i/o timeout",
+            "first_bytes_hex": "16030304ba020004b60303c8fb63d8601e01b3f97844daa9feb4f0ff5924e716",
+            "first_bytes_ascii": ".............c.`....xD......Y$...@.O.ir.... K.\u003e..........#.,.a..",
+            "server_hello_ja4s": "t130200_1302_a56c5b993250",
+            "server_hello_len": 1210,
+            "sh_cipher": "0x1302(TLS_AES_256_GCM_SHA384)",
+            "sh_group": "X25519MLKEM768(0x11ec)",
+            "has_ccs": true,
+            "flight_app_lens": [
+              36,
+              8268,
+              281,
+              69
+            ]
+          },
+          "diff_notes": [
+            "JA4S mismatch: helix=\"t130200_1301_a56c5b993250\" vs donor=\"t130200_1302_a56c5b993250\"",
+            "CipherSuite mismatch: helix=0x1301(TLS_AES_128_GCM_SHA256) vs donor=0x1302(TLS_AES_256_GCM_SHA384)",
+            "ServerFlight 0x17 lens mismatch: helix=[36 8268 281 53] vs donor=[36 8268 281 69]",
+            "first_byte_ms delta=144.4ms (helix=272.1ms vs donor=127.7ms)"
+          ]
+        },
+        {
+          "probe_id": "P04b_replayed_sid_vs_donor",
+          "description": "Replayed valid SessionID on Helix Server vs Real Donor",
+          "helix_server": {
+            "target": "127.0.0.1:62869",
+            "bytes_sent": 1759,
+            "bytes_recv": 9895,
+            "first_byte_ms": 127.738,
+            "close_ms": 603.101,
+            "close_kind": "timeout",
+            "err_detail": "read tcp 127.0.0.1:62956-\u003e127.0.0.1:62869: i/o timeout",
+            "first_bytes_hex": "16030304ba020004b60303c8fb63d8601e01b3f97844daa9feb4f0ff5924e716",
+            "first_bytes_ascii": ".............c.`....xD......Y$...@.O.ir.... K.\u003e..........#.,.a..",
+            "server_hello_ja4s": "t130200_1302_a56c5b993250",
+            "server_hello_len": 1210,
+            "sh_cipher": "0x1302(TLS_AES_256_GCM_SHA384)",
+            "sh_group": "X25519MLKEM768(0x11ec)",
+            "has_ccs": true,
+            "flight_app_lens": [
+              36,
+              8268,
+              281,
+              69
+            ]
+          },
+          "real_donor": {
+            "target": "www.microsoft.com:443",
+            "bytes_sent": 1759,
+            "bytes_recv": 9895,
+            "first_byte_ms": 343.731,
+            "close_ms": 694.336,
+            "close_kind": "timeout",
+            "err_detail": "read tcp 192.168.0.14:62958-\u003e23.12.158.97:443: i/o timeout",
+            "first_bytes_hex": "16030304ba020004b60303c43e90e6999f898b8d36249edb1151b416432d2091",
+            "first_bytes_ascii": "............\u003e.......6$...Q..C- .S.....r..*. K.\u003e..........#.,.a..",
+            "server_hello_ja4s": "t130200_1302_a56c5b993250",
+            "server_hello_len": 1210,
+            "sh_cipher": "0x1302(TLS_AES_256_GCM_SHA384)",
+            "sh_group": "X25519MLKEM768(0x11ec)",
+            "has_ccs": true,
+            "flight_app_lens": [
+              36,
+              8268,
+              281,
+              69
+            ]
+          },
+          "diff_notes": [
+            "first_byte_ms delta=-216.0ms (helix=127.7ms vs donor=343.7ms)",
+            "AUTH_vs_REPLAY_ORACLE: JA4S mismatch: helix=\"t130200_1301_a56c5b993250\" vs donor=\"t130200_1302_a56c5b993250\"",
+            "AUTH_vs_REPLAY_ORACLE: CipherSuite mismatch: helix=0x1301(TLS_AES_128_GCM_SHA256) vs donor=0x1302(TLS_AES_256_GCM_SHA384)",
+            "AUTH_vs_REPLAY_ORACLE: ServerFlight 0x17 lens mismatch: helix=[36 8268 281 53] vs donor=[36 8268 281 69]",
+            "AUTH_vs_REPLAY_ORACLE: first_byte_ms delta=144.4ms (helix=272.1ms vs donor=127.7ms)"
+          ]
+        },
+        {
+          "probe_id": "P05a_valid_sid_zero_keyshare",
+          "description": "Valid Reality SessionID + corrupted/zero X25519 \u0026 invalid ML-KEM-768 keyshare",
+          "helix_server": {
+            "target": "127.0.0.1:62869",
+            "bytes_sent": 1823,
+            "bytes_recv": 7,
+            "first_byte_ms": 129.484,
+            "close_ms": 129.484,
+            "close_kind": "fin_eof",
+            "first_bytes_hex": "1503030002022f",
+            "first_bytes_ascii": "....../",
+            "alerts": [
+              {
+                "ts_us": 0,
+                "dir": "s2c",
+                "level": 2,
+                "desc": 47
+              }
+            ],
+            "has_ccs": false
+          },
+          "real_donor": {
+            "target": "www.microsoft.com:443",
+            "bytes_sent": 1823,
+            "bytes_recv": 7,
+            "first_byte_ms": 130.845,
+            "close_ms": 130.845,
+            "close_kind": "fin_eof",
+            "first_bytes_hex": "1503030002022f",
+            "first_bytes_ascii": "....../",
+            "alerts": [
+              {
+                "ts_us": 0,
+                "dir": "s2c",
+                "level": 2,
+                "desc": 47
+              }
+            ],
+            "has_ccs": false
+          },
+          "diff_notes": null
+        },
+        {
+          "probe_id": "P05b_valid_sid_badlen_keyshare",
+          "description": "Valid Reality SessionID + malformed key_share length field",
+          "helix_server": {
+            "target": "127.0.0.1:62869",
+            "bytes_sent": 1759,
+            "bytes_recv": 7,
+            "first_byte_ms": 136.009,
+            "close_ms": 136.009,
+            "close_kind": "fin_eof",
+            "first_bytes_hex": "1503030002022f",
+            "first_bytes_ascii": "....../",
+            "alerts": [
+              {
+                "ts_us": 0,
+                "dir": "s2c",
+                "level": 2,
+                "desc": 47
+              }
+            ],
+            "has_ccs": false
+          },
+          "real_donor": {
+            "target": "www.microsoft.com:443",
+            "bytes_sent": 1759,
+            "bytes_recv": 7,
+            "first_byte_ms": 134.184,
+            "close_ms": 136.174,
+            "close_kind": "fin_eof",
+            "first_bytes_hex": "1503030002022f",
+            "first_bytes_ascii": "....../",
+            "alerts": [
+              {
+                "ts_us": 0,
+                "dir": "s2c",
+                "level": 2,
+                "desc": 47
+              }
+            ],
+            "has_ccs": false
+          },
+          "diff_notes": null
+        },
+        {
+          "probe_id": "P06_valid_sid_wrong_sni",
+          "description": "Valid Reality SessionID + wrong SNI (wrong-probe-host.invalid)",
+          "helix_server": {
+            "target": "127.0.0.1:62869",
+            "bytes_sent": 1830,
+            "bytes_recv": 9901,
+            "first_byte_ms": 282.787,
+            "close_ms": 632.993,
+            "close_kind": "timeout",
+            "err_detail": "read tcp 127.0.0.1:62973-\u003e127.0.0.1:62869: i/o timeout",
+            "first_bytes_hex": "16030304ba020004b6030354f3296cfba27bc27a6ad2e4618c779969de2d7962",
+            "first_bytes_ascii": "...........T.)l..{.zj..a.w.i.-ybkVB.\\....%. =]Di....O.Z..Ug.... ",
+            "server_hello_ja4s": "t130200_1302_a56c5b993250",
+            "server_hello_len": 1210,
+            "sh_cipher": "0x1302(TLS_AES_256_GCM_SHA384)",
+            "sh_group": "X25519MLKEM768(0x11ec)",
+            "has_ccs": true,
+            "flight_app_lens": [
+              42,
+              8268,
+              281,
+              69
+            ]
+          },
+          "real_donor": {
+            "target": "www.microsoft.com:443",
+            "bytes_sent": 1830,
+            "bytes_recv": 9901,
+            "first_byte_ms": 253.921,
+            "close_ms": 604.094,
+            "close_kind": "timeout",
+            "err_detail": "read tcp 192.168.0.14:62975-\u003e23.12.158.97:443: i/o timeout",
+            "first_bytes_hex": "16030304ba020004b60303ecf385f526c44abb8dcfb0bf5c74b8a91102a9f137",
+            "first_bytes_ascii": "...............\u0026.J.....\\t......7..TF5...h.. =]Di....O.Z..Ug.... ",
+            "server_hello_ja4s": "t130200_1302_a56c5b993250",
+            "server_hello_len": 1210,
+            "sh_cipher": "0x1302(TLS_AES_256_GCM_SHA384)",
+            "sh_group": "X25519MLKEM768(0x11ec)",
+            "has_ccs": true,
+            "flight_app_lens": [
+              42,
+              8268,
+              281,
+              69
+            ]
+          },
+          "diff_notes": null
+        },
+        {
+          "probe_id": "P07_random_garbage_64b",
+          "description": "64 random non-TLS garbage bytes",
+          "helix_server": {
+            "target": "127.0.0.1:62869",
+            "bytes_sent": 64,
+            "bytes_recv": 0,
+            "first_byte_ms": 0,
+            "close_ms": 126.995,
+            "close_kind": "tcp_rst",
+            "err_detail": "read tcp 127.0.0.1:62981-\u003e127.0.0.1:62869: wsarecv: An existing connection was forcibly closed by the remote host.",
+            "has_ccs": false
+          },
+          "real_donor": {
+            "target": "www.microsoft.com:443",
+            "bytes_sent": 64,
+            "bytes_recv": 0,
+            "first_byte_ms": 0,
+            "close_ms": 130.137,
+            "close_kind": "tcp_rst",
+            "err_detail": "read tcp 192.168.0.14:62992-\u003e23.12.158.97:443: wsarecv: An existing connection was forcibly closed by the remote host.",
+            "has_ccs": false
+          },
+          "diff_notes": null
+        },
+        {
+          "probe_id": "P08_slowloris_1b_100ms",
+          "description": "Slowloris 1B/100ms trickle (15B HTTP prefix over 1.5s)",
+          "helix_server": {
+            "target": "127.0.0.1:62869",
+            "bytes_sent": 9,
+            "bytes_recv": 0,
+            "first_byte_ms": 0,
+            "close_ms": 903.885,
+            "close_kind": "write_err",
+            "err_detail": "write tcp 127.0.0.1:62997-\u003e127.0.0.1:62869: wsasend: An established connection was aborted by the software in your host machine.",
+            "has_ccs": false
+          },
+          "real_donor": {
+            "target": "www.microsoft.com:443",
+            "bytes_sent": 7,
+            "bytes_recv": 0,
+            "first_byte_ms": 0,
+            "close_ms": 702.753,
+            "close_kind": "write_err",
+            "err_detail": "write tcp 192.168.0.14:63015-\u003e23.12.158.97:443: wsasend: An established connection was aborted by the software in your host machine.",
+            "has_ccs": false
+          },
+          "diff_notes": null
+        },
+        {
+          "probe_id": "P08b_short_3byte_stall",
+          "description": "3-byte partial TLS header stall (tests readClientHelloRecords 5s io.ReadFull block)",
+          "helix_server": {
+            "target": "127.0.0.1:62869",
+            "bytes_sent": 3,
+            "bytes_recv": 0,
+            "first_byte_ms": 0,
+            "close_ms": 6500.11,
+            "close_kind": "timeout",
+            "err_detail": "read tcp 127.0.0.1:63017-\u003e127.0.0.1:62869: i/o timeout",
+            "has_ccs": false
+          },
+          "real_donor": {
+            "target": "www.microsoft.com:443",
+            "bytes_sent": 3,
+            "bytes_recv": 0,
+            "first_byte_ms": 0,
+            "close_ms": 6500.514,
+            "close_kind": "timeout",
+            "err_detail": "read tcp 192.168.0.14:63021-\u003e23.12.158.97:443: i/o timeout",
+            "has_ccs": false
+          },
+          "diff_notes": null
+        },
+        {
+          "probe_id": "P09a_mid_handshake_fin",
+          "description": "Send unauth ClientHello then immediate TCP FIN (CloseWrite)",
+          "helix_server": {
+            "target": "127.0.0.1:62869",
+            "bytes_sent": 1759,
+            "bytes_recv": 9919,
+            "first_byte_ms": 364.138,
+            "close_ms": 364.138,
+            "close_kind": "fin_eof",
+            "first_bytes_hex": "16030304ba020004b603031a41b509b504d333dd166ef76d39697d934314e791",
+            "first_bytes_ascii": "............A.....3..n.m9i}.C.......)?..... .g\\...k..{?=6$^...cI",
+            "server_hello_ja4s": "t130200_1302_a56c5b993250",
+            "server_hello_len": 1210,
+            "sh_cipher": "0x1302(TLS_AES_256_GCM_SHA384)",
+            "sh_group": "X25519MLKEM768(0x11ec)",
+            "has_ccs": true,
+            "flight_app_lens": [
+              36,
+              8268,
+              281,
+              69,
+              19
+            ]
+          },
+          "real_donor": {
+            "target": "www.microsoft.com:443",
+            "bytes_sent": 1759,
+            "bytes_recv": 9919,
+            "first_byte_ms": 205.618,
+            "close_ms": 409.517,
+            "close_kind": "fin_eof",
+            "first_bytes_hex": "16030304ba020004b60303fae4b253a367b9c715fe48ccf5a6f5516a2d451366",
+            "first_bytes_ascii": "..............S.g....H....Qj-E.fC.Q.\u0026.^.... .g\\...k..{?=6$^...cI",
+            "server_hello_ja4s": "t130200_1302_a56c5b993250",
+            "server_hello_len": 1210,
+            "sh_cipher": "0x1302(TLS_AES_256_GCM_SHA384)",
+            "sh_group": "X25519MLKEM768(0x11ec)",
+            "has_ccs": true,
+            "flight_app_lens": [
+              36,
+              8268,
+              281,
+              69,
+              19
+            ]
+          },
+          "diff_notes": [
+            "first_byte_ms delta=158.5ms (helix=364.1ms vs donor=205.6ms)"
+          ]
+        },
+        {
+          "probe_id": "P09b_mid_handshake_auth_fin",
+          "description": "Send AUTH ClientHello then immediate TCP FIN (CloseWrite)",
+          "helix_server": {
+            "target": "127.0.0.1:62869",
+            "bytes_sent": 1791,
+            "bytes_recv": 9879,
+            "first_byte_ms": 257.538,
+            "close_ms": 258.061,
+            "close_kind": "fin_eof",
+            "first_bytes_hex": "16030304ba020004b60303a7331b6dbbbfa31cd6195899afb0832b837a1ea98e",
+            "first_bytes_ascii": "............3.m......X....+.z...j.k8wGr=y[d ..._?.4E.....r$ ....",
+            "server_hello_ja4s": "t130200_1301_a56c5b993250",
+            "server_hello_len": 1210,
+            "sh_cipher": "0x1301(TLS_AES_128_GCM_SHA256)",
+            "sh_group": "X25519MLKEM768(0x11ec)",
+            "has_ccs": true,
+            "flight_app_lens": [
+              36,
+              8268,
+              281,
+              53
+            ]
+          },
+          "real_donor": {
+            "target": "www.microsoft.com:443",
+            "bytes_sent": 1791,
+            "bytes_recv": 9919,
+            "first_byte_ms": 202.449,
+            "close_ms": 407.333,
+            "close_kind": "fin_eof",
+            "first_bytes_hex": "16030304ba020004b6030319183e06a82b53c97116da69bfcf435e61d530d7cf",
+            "first_bytes_ascii": ".............\u003e..+S.q..i..C^a.0..6........6. ..._?.4E.....r$ ....",
+            "server_hello_ja4s": "t130200_1302_a56c5b993250",
+            "server_hello_len": 1210,
+            "sh_cipher": "0x1302(TLS_AES_256_GCM_SHA384)",
+            "sh_group": "X25519MLKEM768(0x11ec)",
+            "has_ccs": true,
+            "flight_app_lens": [
+              36,
+              8268,
+              281,
+              69,
+              19
+            ]
+          },
+          "diff_notes": [
+            "JA4S mismatch: helix=\"t130200_1301_a56c5b993250\" vs donor=\"t130200_1302_a56c5b993250\"",
+            "CipherSuite mismatch: helix=0x1301(TLS_AES_128_GCM_SHA256) vs donor=0x1302(TLS_AES_256_GCM_SHA384)",
+            "ServerFlight 0x17 lens mismatch: helix=[36 8268 281 53] vs donor=[36 8268 281 69 19]"
+          ]
+        }
+      ],
+      "burst20_helix": {
+        "target": "127.0.0.1:62869",
+        "total_conns": 20,
+        "success_sh": 20,
+        "errors": 0,
+        "instant_drop": 0,
+        "close_kinds": {
+          "timeout": 20
+        },
+        "lat_ms_min": 204.427,
+        "lat_ms_p50": 407.841,
+        "lat_ms_p95": 830.036,
+        "lat_ms_max": 830.036,
+        "first_4_mean_ms": 407.582,
+        "rest_mean_ms": 569.9375000000001,
+        "all_lat_ms": [
+          406.786,
+          407.327,
+          408.374,
+          407.841,
+          680.6,
+          829.015,
+          828.423,
+          407.833,
+          830.036,
+          407.3,
+          829.015,
+          407.3,
+          406.77,
+          407.3,
+          830.036,
+          204.427,
+          407.833,
+          406.256,
+          829.015,
+          407.841
+        ]
+      },
+      "burst20_donor": {
+        "target": "www.microsoft.com:443",
+        "total_conns": 20,
+        "success_sh": 19,
+        "errors": 1,
+        "instant_drop": 0,
+        "close_kinds": {
+          "dial_err": 1,
+          "timeout": 19
+        },
+        "lat_ms_min": 127.198,
+        "lat_ms_p50": 262.402,
+        "lat_ms_p95": 275.216,
+        "lat_ms_max": 283.35,
+        "first_4_mean_ms": 260.00333333333333,
+        "rest_mean_ms": 247.63293749999997,
+        "all_lat_ms": [
+          258.057,
+          254.856,
+          267.097,
+          139.326,
+          263.983,
+          255.347,
+          267.304,
+          257.017,
+          265.631,
+          264.575,
+          254.346,
+          262.402,
+          256.551,
+          249.86,
+          271.586,
+          127.198,
+          268.435,
+          283.35,
+          275.216
+        ]
+      }
+    },
+    {
+      "suite_name": "local_tls13_donor",
+      "donor_addr": "127.0.0.1:63811",
+      "probes": [
+        {
+          "probe_id": "P01_http1_get",
+          "description": "HTTP/1.1 plaintext GET on TLS port",
+          "helix_server": {
+            "target": "127.0.0.1:63812",
+            "bytes_sent": 61,
+            "bytes_recv": 76,
+            "first_byte_ms": 0.529,
+            "close_ms": 0.529,
+            "close_kind": "fin_eof",
+            "first_bytes_hex": "485454502f312e30203430302042616420526571756573740d0a0d0a436c6965",
+            "first_bytes_ascii": "HTTP/1.0 400 Bad Request....Client sent an HTTP request to an HT",
+            "has_ccs": false
+          },
+          "real_donor": {
+            "target": "127.0.0.1:63811",
+            "bytes_sent": 61,
+            "bytes_recv": 76,
+            "first_byte_ms": 0,
+            "close_ms": 0,
+            "close_kind": "fin_eof",
+            "first_bytes_hex": "485454502f312e30203430302042616420526571756573740d0a0d0a436c6965",
+            "first_bytes_ascii": "HTTP/1.0 400 Bad Request....Client sent an HTTP request to an HT",
+            "has_ccs": false
+          },
+          "diff_notes": null
+        },
+        {
+          "probe_id": "P02_tls12_ch",
+          "description": "TLS 1.2 ClientHello",
+          "helix_server": {
+            "target": "127.0.0.1:63812",
+            "bytes_sent": 232,
+            "bytes_recv": 7,
+            "first_byte_ms": 0.544,
+            "close_ms": 0.544,
+            "close_kind": "fin_eof",
+            "first_bytes_hex": "15030100020246",
+            "first_bytes_ascii": "......F",
+            "alerts": [
+              {
+                "ts_us": 0,
+                "dir": "s2c",
+                "level": 2,
+                "desc": 70
+              }
+            ],
+            "has_ccs": false
+          },
+          "real_donor": {
+            "target": "127.0.0.1:63811",
+            "bytes_sent": 232,
+            "bytes_recv": 7,
+            "first_byte_ms": 0,
+            "close_ms": 0.633,
+            "close_kind": "fin_eof",
+            "first_bytes_hex": "15030100020246",
+            "first_bytes_ascii": "......F",
+            "alerts": [
+              {
+                "ts_us": 0,
+                "dir": "s2c",
+                "level": 2,
+                "desc": 70
+              }
+            ],
+            "has_ccs": false
+          },
+          "diff_notes": null
+        },
+        {
+          "probe_id": "P03_truncated_ch",
+          "description": "Truncated TLS 1.3 ClientHello (header=512B, sent=100B, wait 6.5s)",
+          "helix_server": {
+            "target": "127.0.0.1:63812",
+            "bytes_sent": 105,
+            "bytes_recv": 0,
+            "first_byte_ms": 0,
+            "close_ms": 3251.489,
+            "close_kind": "fin_eof",
+            "has_ccs": false
+          },
+          "real_donor": {
+            "target": "127.0.0.1:63811",
+            "bytes_sent": 105,
+            "bytes_recv": 0,
+            "first_byte_ms": 0,
+            "close_ms": 3000.725,
+            "close_kind": "fin_eof",
+            "has_ccs": false
+          },
+          "diff_notes": null
+        },
+        {
+          "probe_id": "P04a_first_valid_sid_vs_replay",
+          "description": "CCS'24 Replay Oracle: 1st send (Auth) vs 2nd send (Replayed SID -\u003e Fallback) on Helix Server",
+          "helix_server": {
+            "target": "127.0.0.1:63812",
+            "bytes_sent": 1758,
+            "bytes_recv": 1969,
+            "first_byte_ms": 0.992,
+            "close_ms": 351.296,
+            "close_kind": "timeout",
+            "err_detail": "read tcp 127.0.0.1:64413-\u003e127.0.0.1:63812: i/o timeout",
+            "first_bytes_hex": "16030304ba020004b603034a6351dbbb96a810f3ac94e499e30caa95fd7fc679",
+            "first_bytes_ascii": "...........JcQ.................y.n..y....+. .\"...?.1n...h.....\\.",
+            "server_hello_ja4s": "t130200_1301_a56c5b993250",
+            "server_hello_len": 1210,
+            "sh_cipher": "0x1301(TLS_AES_128_GCM_SHA256)",
+            "sh_group": "X25519MLKEM768(0x11ec)",
+            "has_ccs": true,
+            "flight_app_lens": [
+              36,
+              543,
+              96,
+              53
+            ]
+          },
+          "real_donor": {
+            "target": "127.0.0.1:63812",
+            "bytes_sent": 1758,
+            "bytes_recv": 1971,
+            "first_byte_ms": 2.044,
+            "close_ms": 352.404,
+            "close_kind": "timeout",
+            "err_detail": "read tcp 127.0.0.1:64423-\u003e127.0.0.1:63812: i/o timeout",
+            "first_bytes_hex": "16030304ba020004b603033511f97729180df2b47ec4bfde9b8c250ee84e070b",
+            "first_bytes_ascii": "...........5..w)....~.....%..N..a..E.\\.p... .\"...?.1n...h.....\\.",
+            "server_hello_ja4s": "t130200_1301_a56c5b993250",
+            "server_hello_len": 1210,
+            "sh_cipher": "0x1301(TLS_AES_128_GCM_SHA256)",
+            "sh_group": "X25519MLKEM768(0x11ec)",
+            "has_ccs": true,
+            "flight_app_lens": [
+              36,
+              401,
+              96,
+              53,
+              139
+            ]
+          },
+          "diff_notes": [
+            "ServerFlight 0x17 lens mismatch: helix=[36 543 96 53] vs donor=[36 401 96 53 139]"
+          ]
+        },
+        {
+          "probe_id": "P04b_replayed_sid_vs_donor",
+          "description": "Replayed valid SessionID on Helix Server vs Real Donor",
+          "helix_server": {
+            "target": "127.0.0.1:63812",
+            "bytes_sent": 1758,
+            "bytes_recv": 1971,
+            "first_byte_ms": 2.044,
+            "close_ms": 352.404,
+            "close_kind": "timeout",
+            "err_detail": "read tcp 127.0.0.1:64423-\u003e127.0.0.1:63812: i/o timeout",
+            "first_bytes_hex": "16030304ba020004b603033511f97729180df2b47ec4bfde9b8c250ee84e070b",
+            "first_bytes_ascii": "...........5..w)....~.....%..N..a..E.\\.p... .\"...?.1n...h.....\\.",
+            "server_hello_ja4s": "t130200_1301_a56c5b993250",
+            "server_hello_len": 1210,
+            "sh_cipher": "0x1301(TLS_AES_128_GCM_SHA256)",
+            "sh_group": "X25519MLKEM768(0x11ec)",
+            "has_ccs": true,
+            "flight_app_lens": [
+              36,
+              401,
+              96,
+              53,
+              139
+            ]
+          },
+          "real_donor": {
+            "target": "127.0.0.1:63811",
+            "bytes_sent": 1758,
+            "bytes_recv": 1971,
+            "first_byte_ms": 0.527,
+            "close_ms": 350.901,
+            "close_kind": "timeout",
+            "err_detail": "read tcp 127.0.0.1:64425-\u003e127.0.0.1:63811: i/o timeout",
+            "first_bytes_hex": "16030304ba020004b60303b6097523b66d33cc1cc639f75da1ad8d1f415726f3",
+            "first_bytes_ascii": ".............u#.m3...9.]....AW\u0026.....~..Y... .\"...?.1n...h.....\\.",
+            "server_hello_ja4s": "t130200_1301_a56c5b993250",
+            "server_hello_len": 1210,
+            "sh_cipher": "0x1301(TLS_AES_128_GCM_SHA256)",
+            "sh_group": "X25519MLKEM768(0x11ec)",
+            "has_ccs": true,
+            "flight_app_lens": [
+              36,
+              401,
+              96,
+              53,
+              139
+            ]
+          },
+          "diff_notes": [
+            "AUTH_vs_REPLAY_ORACLE: ServerFlight 0x17 lens mismatch: helix=[36 543 96 53] vs donor=[36 401 96 53 139]"
+          ]
+        },
+        {
+          "probe_id": "P05a_valid_sid_zero_keyshare",
+          "description": "Valid Reality SessionID + corrupted/zero X25519 \u0026 invalid ML-KEM-768 keyshare",
+          "helix_server": {
+            "target": "127.0.0.1:63812",
+            "bytes_sent": 1758,
+            "bytes_recv": 7,
+            "first_byte_ms": 1.11,
+            "close_ms": 1.11,
+            "close_kind": "fin_eof",
+            "first_bytes_hex": "1503030002022f",
+            "first_bytes_ascii": "....../",
+            "alerts": [
+              {
+                "ts_us": 0,
+                "dir": "s2c",
+                "level": 2,
+                "desc": 47
+              }
+            ],
+            "has_ccs": false
+          },
+          "real_donor": {
+            "target": "127.0.0.1:63811",
+            "bytes_sent": 1758,
+            "bytes_recv": 7,
+            "first_byte_ms": 0,
+            "close_ms": 0,
+            "close_kind": "fin_eof",
+            "first_bytes_hex": "1503030002022f",
+            "first_bytes_ascii": "....../",
+            "alerts": [
+              {
+                "ts_us": 0,
+                "dir": "s2c",
+                "level": 2,
+                "desc": 47
+              }
+            ],
+            "has_ccs": false
+          },
+          "diff_notes": null
+        },
+        {
+          "probe_id": "P05b_valid_sid_badlen_keyshare",
+          "description": "Valid Reality SessionID + malformed key_share length field",
+          "helix_server": {
+            "target": "127.0.0.1:63812",
+            "bytes_sent": 1790,
+            "bytes_recv": 7,
+            "first_byte_ms": 0.529,
+            "close_ms": 0.529,
+            "close_kind": "fin_eof",
+            "first_bytes_hex": "15030100020232",
+            "first_bytes_ascii": "......2",
+            "alerts": [
+              {
+                "ts_us": 0,
+                "dir": "s2c",
+                "level": 2,
+                "desc": 50
+              }
+            ],
+            "has_ccs": false
+          },
+          "real_donor": {
+            "target": "127.0.0.1:63811",
+            "bytes_sent": 1790,
+            "bytes_recv": 7,
+            "first_byte_ms": 0,
+            "close_ms": 0,
+            "close_kind": "fin_eof",
+            "first_bytes_hex": "15030100020232",
+            "first_bytes_ascii": "......2",
+            "alerts": [
+              {
+                "ts_us": 0,
+                "dir": "s2c",
+                "level": 2,
+                "desc": 50
+              }
+            ],
+            "has_ccs": false
+          },
+          "diff_notes": null
+        },
+        {
+          "probe_id": "P06_valid_sid_wrong_sni",
+          "description": "Valid Reality SessionID + wrong SNI (wrong-probe-host.invalid)",
+          "helix_server": {
+            "target": "127.0.0.1:63812",
+            "bytes_sent": 1830,
+            "bytes_recv": 1972,
+            "first_byte_ms": 0.988,
+            "close_ms": 351.147,
+            "close_kind": "timeout",
+            "err_detail": "read tcp 127.0.0.1:64457-\u003e127.0.0.1:63812: i/o timeout",
+            "first_bytes_hex": "16030304ba020004b603034f2ccd37dca2431a5aa11f31653b72f87019fe81e6",
+            "first_bytes_ascii": "...........O,.7..C.Z..1e;r.p........|V....? ....y..$....t$....FJ",
+            "server_hello_ja4s": "t130200_1301_a56c5b993250",
+            "server_hello_len": 1210,
+            "sh_cipher": "0x1301(TLS_AES_128_GCM_SHA256)",
+            "sh_group": "X25519MLKEM768(0x11ec)",
+            "has_ccs": true,
+            "flight_app_lens": [
+              36,
+              401,
+              97,
+              53,
+              139
+            ]
+          },
+          "real_donor": {
+            "target": "127.0.0.1:63811",
+            "bytes_sent": 1830,
+            "bytes_recv": 1971,
+            "first_byte_ms": 0.533,
+            "close_ms": 350.645,
+            "close_kind": "timeout",
+            "err_detail": "read tcp 127.0.0.1:64468-\u003e127.0.0.1:63811: i/o timeout",
+            "first_bytes_hex": "16030304ba020004b60303ee48ed0652fe986901f43be2263e36a3d80f4e93e2",
+            "first_bytes_ascii": "............H..R..i..;.\u0026\u003e6...N..R.5x....gKT ....y..$....t$....FJ",
+            "server_hello_ja4s": "t130200_1301_a56c5b993250",
+            "server_hello_len": 1210,
+            "sh_cipher": "0x1301(TLS_AES_128_GCM_SHA256)",
+            "sh_group": "X25519MLKEM768(0x11ec)",
+            "has_ccs": true,
+            "flight_app_lens": [
+              36,
+              401,
+              96,
+              53,
+              139
+            ]
+          },
+          "diff_notes": [
+            "ServerFlight 0x17 lens mismatch: helix=[36 401 97 53 139] vs donor=[36 401 96 53 139]"
+          ]
+        },
+        {
+          "probe_id": "P07_random_garbage_64b",
+          "description": "64 random non-TLS garbage bytes",
+          "helix_server": {
+            "target": "127.0.0.1:63812",
+            "bytes_sent": 64,
+            "bytes_recv": 0,
+            "first_byte_ms": 0,
+            "close_ms": 1.048,
+            "close_kind": "fin_eof",
+            "has_ccs": false
+          },
+          "real_donor": {
+            "target": "127.0.0.1:63811",
+            "bytes_sent": 64,
+            "bytes_recv": 0,
+            "first_byte_ms": 0,
+            "close_ms": 0,
+            "close_kind": "fin_eof",
+            "has_ccs": false
+          },
+          "diff_notes": null
+        },
+        {
+          "probe_id": "P08_slowloris_1b_100ms",
+          "description": "Slowloris 1B/100ms trickle (15B HTTP prefix over 1.5s)",
+          "helix_server": {
+            "target": "127.0.0.1:63812",
+            "bytes_sent": 8,
+            "bytes_recv": 0,
+            "first_byte_ms": 0,
+            "close_ms": 803.181,
+            "close_kind": "write_err",
+            "err_detail": "write tcp 127.0.0.1:64473-\u003e127.0.0.1:63812: wsasend: An established connection was aborted by the software in your host machine.",
+            "has_ccs": false
+          },
+          "real_donor": {
+            "target": "127.0.0.1:63811",
+            "bytes_sent": 6,
+            "bytes_recv": 0,
+            "first_byte_ms": 0,
+            "close_ms": 603.112,
+            "close_kind": "write_err",
+            "err_detail": "write tcp 127.0.0.1:64482-\u003e127.0.0.1:63811: wsasend: An established connection was aborted by the software in your host machine.",
+            "has_ccs": false
+          },
+          "diff_notes": null
+        },
+        {
+          "probe_id": "P08b_short_3byte_stall",
+          "description": "3-byte partial TLS header stall (tests readClientHelloRecords 5s io.ReadFull block)",
+          "helix_server": {
+            "target": "127.0.0.1:63812",
+            "bytes_sent": 3,
+            "bytes_recv": 0,
+            "first_byte_ms": 0,
+            "close_ms": 3250.743,
+            "close_kind": "fin_eof",
+            "has_ccs": false
+          },
+          "real_donor": {
+            "target": "127.0.0.1:63811",
+            "bytes_sent": 3,
+            "bytes_recv": 0,
+            "first_byte_ms": 0,
+            "close_ms": 3000.091,
+            "close_kind": "fin_eof",
+            "has_ccs": false
+          },
+          "diff_notes": null
+        },
+        {
+          "probe_id": "P09a_mid_handshake_fin",
+          "description": "Send unauth ClientHello then immediate TCP FIN (CloseWrite)",
+          "helix_server": {
+            "target": "127.0.0.1:63812",
+            "bytes_sent": 1758,
+            "bytes_recv": 1972,
+            "first_byte_ms": 1.558,
+            "close_ms": 1.558,
+            "close_kind": "fin_eof",
+            "first_bytes_hex": "16030304ba020004b60303e68cd64397a2f0d859af4538e3af8ac10608050cd0",
+            "first_bytes_ascii": "..............C....Y.E8...........C.B..+!.. .tj.w.....[C.:G..s..",
+            "server_hello_ja4s": "t130200_1301_a56c5b993250",
+            "server_hello_len": 1210,
+            "sh_cipher": "0x1301(TLS_AES_128_GCM_SHA256)",
+            "sh_group": "X25519MLKEM768(0x11ec)",
+            "has_ccs": true,
+            "flight_app_lens": [
+              36,
+              401,
+              97,
+              53,
+              139
+            ]
+          },
+          "real_donor": {
+            "target": "127.0.0.1:63811",
+            "bytes_sent": 1758,
+            "bytes_recv": 1972,
+            "first_byte_ms": 0.516,
+            "close_ms": 0.516,
+            "close_kind": "fin_eof",
+            "first_bytes_hex": "16030304ba020004b60303f6cb6a00c2a3cfc99c8446d8100b31600506e13bd4",
+            "first_bytes_ascii": ".............j.......F...1`...;..X..)\u003e({c.. .tj.w.....[C.:G..s..",
+            "server_hello_ja4s": "t130200_1301_a56c5b993250",
+            "server_hello_len": 1210,
+            "sh_cipher": "0x1301(TLS_AES_128_GCM_SHA256)",
+            "sh_group": "X25519MLKEM768(0x11ec)",
+            "has_ccs": true,
+            "flight_app_lens": [
+              36,
+              401,
+              97,
+              53,
+              139
+            ]
+          },
+          "diff_notes": null
+        },
+        {
+          "probe_id": "P09b_mid_handshake_auth_fin",
+          "description": "Send AUTH ClientHello then immediate TCP FIN (CloseWrite)",
+          "helix_server": {
+            "target": "127.0.0.1:63812",
+            "bytes_sent": 1822,
+            "bytes_recv": 1967,
+            "first_byte_ms": 1.025,
+            "close_ms": 1.025,
+            "close_kind": "fin_eof",
+            "first_bytes_hex": "16030304ba020004b6030315340050ad6664c46c025af695b1e0f542e47d6475",
+            "first_bytes_ascii": "............4.P.fd.l.Z.....B.}du.........#_ `tZrv...Y..j,..n^?\"v",
+            "server_hello_ja4s": "t130200_1301_a56c5b993250",
+            "server_hello_len": 1210,
+            "sh_cipher": "0x1301(TLS_AES_128_GCM_SHA256)",
+            "sh_group": "X25519MLKEM768(0x11ec)",
+            "has_ccs": true,
+            "flight_app_lens": [
+              36,
+              541,
+              96,
+              53
+            ]
+          },
+          "real_donor": {
+            "target": "127.0.0.1:63811",
+            "bytes_sent": 1822,
+            "bytes_recv": 1970,
+            "first_byte_ms": 0.511,
+            "close_ms": 0.511,
+            "close_kind": "fin_eof",
+            "first_bytes_hex": "16030304ba020004b60303e938a5bda3e43f3191e42360f8f6e8aef43c532f9a",
+            "first_bytes_ascii": "............8....?1..#`.....\u003cS/.v....I.ty.. `tZrv...Y..j,..n^?\"v",
+            "server_hello_ja4s": "t130200_1301_a56c5b993250",
+            "server_hello_len": 1210,
+            "sh_cipher": "0x1301(TLS_AES_128_GCM_SHA256)",
+            "sh_group": "X25519MLKEM768(0x11ec)",
+            "has_ccs": true,
+            "flight_app_lens": [
+              36,
+              401,
+              95,
+              53,
+              139
+            ]
+          },
+          "diff_notes": [
+            "ServerFlight 0x17 lens mismatch: helix=[36 541 96 53] vs donor=[36 401 95 53 139]"
+          ]
+        }
+      ],
+      "burst20_helix": {
+        "target": "127.0.0.1:63812",
+        "total_conns": 20,
+        "success_sh": 20,
+        "errors": 0,
+        "instant_drop": 0,
+        "close_kinds": {
+          "timeout": 20
+        },
+        "lat_ms_min": 2.881,
+        "lat_ms_p50": 6.364,
+        "lat_ms_p95": 8.013,
+        "lat_ms_max": 8.189,
+        "first_4_mean_ms": 4.6895,
+        "rest_mean_ms": 6.61825,
+        "all_lat_ms": [
+          4.499,
+          5.014,
+          2.881,
+          6.364,
+          7.618,
+          5.849,
+          6.585,
+          6.364,
+          6.061,
+          6.364,
+          6.934,
+          8.189,
+          8.013,
+          7.67,
+          7.099,
+          4.499,
+          8.013,
+          6.061,
+          5.027,
+          5.546
+        ]
+      },
+      "burst20_donor": {
+        "target": "127.0.0.1:63811",
+        "total_conns": 20,
+        "success_sh": 20,
+        "errors": 0,
+        "instant_drop": 0,
+        "close_kinds": {
+          "timeout": 20
+        },
+        "lat_ms_min": 1.023,
+        "lat_ms_p50": 6.307,
+        "lat_ms_p95": 8.214,
+        "lat_ms_max": 8.214,
+        "first_4_mean_ms": 6.3445,
+        "rest_mean_ms": 5.711187499999999,
+        "all_lat_ms": [
+          6.188,
+          6.188,
+          6.695,
+          6.307,
+          6.307,
+          6.307,
+          7.677,
+          8.214,
+          8.214,
+          1.768,
+          1.023,
+          2.284,
+          6.188,
+          6.307,
+          6.307,
+          6.307,
+          7.171,
+          7.677,
+          7.677,
+          1.951
+        ]
+      },
+      "burst70_helix_local": {
+        "target": "127.0.0.1:63812",
+        "total_conns": 70,
+        "success_sh": 4,
+        "errors": 66,
+        "instant_drop": 66,
+        "close_kinds": {
+          "fin_eof": 66,
+          "got_sh": 4
+        },
+        "lat_ms_min": 1.864,
+        "lat_ms_p50": 2.378,
+        "lat_ms_p95": 0,
+        "lat_ms_max": 2.378,
+        "first_4_mean_ms": 0,
+        "rest_mean_ms": 0,
+        "all_lat_ms": null
+      },
+      "burst70_donor_local": {
+        "target": "127.0.0.1:63811",
+        "total_conns": 70,
+        "success_sh": 4,
+        "errors": 66,
+        "instant_drop": 66,
+        "close_kinds": {
+          "fin_eof": 66,
+          "got_sh": 4
+        },
+        "lat_ms_min": 0,
+        "lat_ms_p50": 0,
+        "lat_ms_p95": 0,
+        "lat_ms_max": 0,
+        "first_4_mean_ms": 0,
+        "rest_mean_ms": 0,
+        "all_lat_ms": null
+      }
+    }
+  ]
+}

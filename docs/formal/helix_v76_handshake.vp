@@ -1,0 +1,105 @@
+// =============================================================================
+// Aether-Helix v7.6 — Verifpal 1.6.9 Model 2/3:
+//   Canonical HLX9 X-Wing Combiner, CMT-4 & Conflux attachTag (Lemmas 1,2,3,4,6)
+//
+// Proves under active attacker + 2 concurrent sessions + phase[1] CRQC HNDL +
+// post-session compromise of BOTH PSK and sk_s:
+//   - Post-Quantum confidentiality of m_fs, master_c, k_s2c_c (Lemmas 1 & 3)
+//   - Mutual authentication & KCI resistance with pinned spub (Lemmas 2 & 4)
+//   - Conflux secondary-leg ComputeAttachTag authenticity (Lemma 6 / M-19)
+//
+// Run: verifpal verify --fail-on-attack docs/formal/helix_v76_handshake.vp
+// =============================================================================
+
+attacker[active]
+
+principal Server[
+	knows private sk_s, psk
+	knows public dom_hlx9, dom_attach, dom_ekm
+	spub = PUBKEY[weak from phase 1](sk_s)
+]
+
+principal Client[
+	knows private psk
+	knows public dom_hlx9, dom_attach, dom_ekm
+]
+
+// Pinned out-of-band server static X25519 key (M-18)
+Server -> Client: [spub]
+
+// Per-session outer TLS 1.3 EKM binding (fresh per session; public under classical CRQC)
+principal Client[
+	generates cb_ekm, cli_x, cli_nonce, dk_pq_hs, sid_conflux
+	cli_pub_x = PUBKEY[weak from phase 1](cli_x)
+	ek_pq_hs = PUBKEY(dk_pq_hs)
+	ss_es_c = DH_KEX(spub, cli_x)
+	cli_auth = MAC(psk, HASH(dom_hlx9, ss_es_c, HASH(cli_pub_x, spub, ek_pq_hs), cli_nonce, cb_ekm))
+]
+
+Client -> Server: [cb_ekm], cli_nonce, cli_pub_x, ek_pq_hs, cli_auth
+
+principal Server[
+	ss_es_s = DH_KEX(cli_pub_x, sk_s)
+	want_cli_auth = MAC(psk, HASH(dom_hlx9, ss_es_s, HASH(cli_pub_x, spub, ek_pq_hs), cli_nonce, cb_ekm))
+	_ = ASSERT(cli_auth, want_cli_auth)?
+
+	generates srv_x, srv_nonce, r_pq_hs
+	srv_pub_x = PUBKEY[weak from phase 1](srv_x)
+	ss_ee_s = DH_KEX(cli_pub_x, srv_x)
+	ss_pq_hs_s, ct_pq_hs = KEM_ENCAP(ek_pq_hs, r_pq_hs)
+
+	th_s = HASH(dom_hlx9, HASH(cli_nonce, cli_pub_x, ek_pq_hs, cli_auth), HASH(srv_nonce, srv_pub_x, ct_pq_hs), cb_ekm)
+	// PQLint Canonical X-Wing Combiner explicitly binding (ctPQ, ekPQ, cliPubX, srvPubX, spub, cb, th)
+	xwing_ctx_s = HASH(HASH(ct_pq_hs, ek_pq_hs), HASH(cli_pub_x, srv_pub_x, spub), cb_ekm, th_s)
+	master_s = HKDF(psk, HASH(ss_pq_hs_s, ss_ee_s, ss_es_s, xwing_ctx_s), dom_hlx9)
+	k_c2s_s, k_s2c_s, res_secret_s = HKDF(master_s, th_s, dom_hlx9)
+	srv_confirm = MAC(master_s, HASH(k_c2s_s, k_s2c_s, th_s))
+]
+
+Server -> Client: srv_nonce, srv_pub_x, ct_pq_hs, srv_confirm
+
+principal Client[
+	ss_ee_c = DH_KEX(srv_pub_x, cli_x)
+	ss_pq_hs_c = KEM_DECAP(dk_pq_hs, ct_pq_hs)
+
+	th_c = HASH(dom_hlx9, HASH(cli_nonce, cli_pub_x, ek_pq_hs, cli_auth), HASH(srv_nonce, srv_pub_x, ct_pq_hs), cb_ekm)
+	xwing_ctx_c = HASH(HASH(ct_pq_hs, ek_pq_hs), HASH(cli_pub_x, srv_pub_x, spub), cb_ekm, th_c)
+	master_c = HKDF(psk, HASH(ss_pq_hs_c, ss_ee_c, ss_es_c, xwing_ctx_c), dom_hlx9)
+	k_c2s_c, k_s2c_c, res_secret_c = HKDF(master_c, th_c, dom_hlx9)
+	want_confirm = MAC(master_c, HASH(k_c2s_c, k_s2c_c, th_c))
+	_ = ASSERT(srv_confirm, want_confirm)?
+
+	// Keys accepted strictly AFTER CMT-4 srv_confirm verification (rejected keys are wiped!)
+	accepted_master_c = HASH(master_c, srv_confirm)
+	accepted_k_s2c_c = HASH(k_s2c_c, srv_confirm)
+	generates m_fs, n_fs
+	ct_fs = AEAD_ENC(k_s2c_c, n_fs, m_fs, th_c)
+	generates attach_nonce
+	attach_tag = MAC(master_c, HASH(dom_attach, sid_conflux, attach_nonce, cb_ekm))
+]
+
+Client -> Server: n_fs, ct_fs, sid_conflux, attach_nonce, attach_tag
+
+principal Server[
+	m_fs_d = AEAD_DEC(k_s2c_s, n_fs, ct_fs, th_s)?
+	want_attach_tag = MAC(master_s, HASH(dom_attach, sid_conflux, attach_nonce, cb_ekm))
+	_ = ASSERT(attach_tag, want_attach_tag)?
+]
+
+phase[1]
+
+// Harvest-Now-Decrypt-Later CRQC (all X25519 broken via PUBKEY[weak from phase 1])
+// PLUS full compromise of long-term PSK and server static key sk_s!
+principal Server[
+	leaks psk, sk_s
+]
+
+queries[
+	confidentiality? m_fs
+	confidentiality? accepted_master_c
+	confidentiality? accepted_k_s2c_c
+	authentication? Client -> Server: cli_auth
+	authentication? Server -> Client: srv_confirm
+	authentication? Client -> Server: ct_fs
+	authentication? Client -> Server: attach_tag
+]

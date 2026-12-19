@@ -1,0 +1,609 @@
+package com.aether.vpn;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.Intent;
+import android.content.pm.ServiceInfo;
+import android.net.ConnectivityManager;
+import android.net.IpPrefix;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
+import android.net.VpnService;
+import android.os.Binder;
+import android.os.Build;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.os.ParcelFileDescriptor;
+import android.os.PowerManager;
+import android.util.Log;
+
+import org.json.JSONObject;
+
+import java.net.InetAddress;
+
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * Persistent foreground VpnService running in dedicated process (:vpn) with stopWithTask=false.
+ * - Sole owner of libaether_core.so and Android 14+ CronetCarrier bridge.
+ * - AUD-22 hardened: registerDefaultNetworkCallback (active handle tracking), strict abort on
+ *   sendTunFd failure (zero silent blackhole), no setMetered(false), native sing-tun /30 + /126 MTU=9000.
+ */
+public class AetherVpnService extends VpnService {
+    private static final String TAG = "AetherVpnService";
+    public static final String ACTION_CONNECT = "com.aether.vpn.CONNECT";
+    public static final String ACTION_DISCONNECT = "com.aether.vpn.DISCONNECT";
+    public static final String ACTION_BIND_CORE = "com.aether.vpn.BIND_CORE";
+    public static final String EXTRA_CONFIG_JSON = "config_json";
+
+    private static final String CHANNEL_ID = "aether_vpn_channel";
+    private static final int NOTIF_ID = 101;
+
+    private final Object tunLock = new Object();
+    private ParcelFileDescriptor vpnInterface;
+    private ConnectivityManager.NetworkCallback netCallback;
+    private volatile long lastNetworkNotifyMs = 0L;
+    private volatile long activeNetworkHandle = 0L;
+    private volatile boolean initialNetworkSeen = false;
+
+    // CODE-P1-09 & M-16: Serialize ALL connectVpn / disconnectVpn / /api/stop / restore lifecycle transitions
+    // strictly on one dedicated executor and guard every async step with a monotonic sessionGen + destroyed flag
+    // so rapid toggle/reconnect/revoke/destroy NEVER causes zombie TUN blackholes or leaked NetworkCallbacks.
+    private final AtomicLong sessionGen = new AtomicLong(0L);
+    private final AtomicBoolean serviceDestroyed = new AtomicBoolean(false);
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final ExecutorService lifecycleExec = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "aether-vpn-lifecycle");
+        t.setDaemon(true);
+        return t;
+    });
+
+    public static volatile boolean isVpnRunning = false;
+    public static volatile boolean isConnecting = false;
+    public static volatile String activeCarrierLabel = "";
+    public static volatile String activeHostLabel = "";
+    public static volatile String lastError = "";
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        if (intent != null && ACTION_BIND_CORE.equals(intent.getAction())) {
+            // Warm up libaether_core.so EXCLUSIVELY inside the persistent :vpn process!
+            new Thread(() -> AetherCoreBridge.ensureCoreRunning(getApplicationContext()), "aether-warm-core").start();
+            return new Binder();
+        }
+        return super.onBind(intent);
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        String action = intent != null ? intent.getAction() : null;
+
+        if (ACTION_DISCONNECT.equals(action)) {
+            requestDisconnect(false, "");
+            return START_NOT_STICKY;
+        }
+
+        if (ACTION_CONNECT.equals(action)) {
+            final long myGen = sessionGen.incrementAndGet();
+            isConnecting = true;
+            lastError = "";
+            if (!startForegroundCompat("Подключение к Aether-Helix v7.6...")) {
+                isConnecting = false;
+                lastError = "Android запретил запуск foreground-сервиса";
+                AetherConfigStore.saveState(getApplicationContext(), false, false, "", "", lastError);
+                stopSelf(startId);
+                return START_NOT_STICKY;
+            }
+            // CODE-P2-10 & CODE-P3-03: Never pass plaintext PSK in Intent extras or block main thread with Keystore I/O.
+            lifecycleExec.execute(() -> {
+                if (isStaleGen(myGen)) return;
+                AetherConfigStore.saveState(getApplicationContext(), true, false, "", "", "");
+                String cfgJson = AetherConfigStore.loadConfigJson(getApplicationContext());
+                if (isStaleGen(myGen)) return;
+                if (cfgJson == null || cfgJson.trim().isEmpty()) {
+                    lastError = "Конфигурация не задана";
+                    AetherConfigStore.saveState(getApplicationContext(), false, false, "", "", lastError);
+                    disconnectVpnSerialized(true, myGen);
+                    return;
+                }
+                connectVpnSerialized(cfgJson, myGen);
+            });
+            return START_STICKY;
+        }
+
+        // Case: intent == null (Android START_STICKY background restart) OR Always-On VPN launch!
+        // M-16: Always call startForegroundCompat synchronously in onStartCommand wrapped in try/catch
+        // for ForegroundServiceStartNotAllowedException (Android 14/15 crash fix).
+        final boolean alwaysOn = VpnService.SERVICE_INTERFACE.equals(action);
+        final long myGen = sessionGen.incrementAndGet();
+        if (!startForegroundCompat("Восстановление Aether-Helix v7.6...")) {
+            Log.w(TAG, "Background FGS start disallowed by system (alwaysOn=" + alwaysOn + "); stopping cleanly");
+            stopSelf(startId);
+            return START_NOT_STICKY;
+        }
+        lifecycleExec.execute(() -> {
+            if (isStaleGen(myGen)) return;
+            if (alwaysOn || AetherConfigStore.isWantConnected(getApplicationContext())) {
+                String savedCfg = AetherConfigStore.loadConfigJson(getApplicationContext());
+                if (isStaleGen(myGen)) return;
+                if (!savedCfg.isEmpty()) {
+                    Log.i(TAG, "Auto-restoring background VPN (alwaysOn=" + alwaysOn + ")");
+                    connectVpnSerialized(savedCfg, myGen);
+                    return;
+                }
+            }
+            if (!isStaleGen(myGen)) {
+                mainHandler.post(() -> {
+                    if (!isStaleGen(myGen)) {
+                        stopForeground(STOP_FOREGROUND_REMOVE);
+                        stopSelf(startId);
+                    }
+                });
+            }
+        });
+        return START_STICKY;
+    }
+
+    private boolean isStaleGen(long myGen) {
+        return serviceDestroyed.get() || sessionGen.get() != myGen;
+    }
+
+    private void requestDisconnect(boolean preserveError, String overrideError) {
+        final long myGen = sessionGen.incrementAndGet();
+        isConnecting = false;
+        isVpnRunning = false;
+        activeCarrierLabel = "";
+        activeHostLabel = "";
+        if (overrideError != null && !overrideError.isEmpty()) {
+            lastError = overrideError;
+        } else if (!preserveError) {
+            lastError = "";
+        }
+        // Immediately release TUN & network callback; serialize /api/stop strictly on lifecycleExec
+        // with sessionGen verification (eliminates fastStopExec vs Connect zombie VPN race, M-16).
+        unregisterNetworkCallback();
+        closeInterfaceOnly();
+        lifecycleExec.execute(() -> disconnectVpnSerialized(preserveError || (overrideError != null && !overrideError.isEmpty()), myGen));
+    }
+
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        Log.i(TAG, "UI task removed; keeping persistent :vpn service alive (running=" + isVpnRunning + ")");
+        if (isVpnRunning) {
+            AetherTileService.requestRefresh(this);
+        }
+    }
+
+    // Lazy inner helper so ForegroundServiceStartNotAllowedException (API 31+) never causes
+    // class verification issues on Android 8-11 (minSdk=26).
+    private static final class Api31ForegroundHelper {
+        static boolean start(AetherVpnService svc, int notifId, Notification notif) {
+            try {
+                if (Build.VERSION.SDK_INT >= 34) {
+                    svc.startForeground(notifId, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+                } else {
+                    svc.startForeground(notifId, notif);
+                }
+                return true;
+            } catch (android.app.ForegroundServiceStartNotAllowedException e) {
+                Log.e(TAG, "ForegroundServiceStartNotAllowedException: " + e.getMessage());
+                return false;
+            } catch (SecurityException | IllegalStateException e) {
+                Log.e(TAG, "startForeground rejected: " + e.getMessage());
+                return false;
+            }
+        }
+    }
+
+    // Lazy inner helper for API 33+ Builder.excludeRoute(IpPrefix) so Wi-Fi LAN / link-local / multicast
+    // subnets bypass tun0 cleanly without breaking class verification on Android 8-12 (minSdk=26).
+    private static final class Api33RouteHelper {
+        private static final String[][] EXCLUDE_CIDRS = {
+                {"192.168.0.0", "16"},
+                {"172.16.0.0", "12"},
+                {"169.254.0.0", "16"},
+                {"224.0.0.0", "4"},
+                {"255.255.255.255", "32"},
+                {"fe80::", "10"},
+                {"ff00::", "8"}
+        };
+
+        static void excludeLocalSubnets(VpnService.Builder b) {
+            for (String[] cidr : EXCLUDE_CIDRS) {
+                try {
+                    InetAddress addr = InetAddress.getByName(cidr[0]);
+                    b.excludeRoute(new IpPrefix(addr, Integer.parseInt(cidr[1])));
+                } catch (Exception e) {
+                    Log.w(TAG, "excludeRoute " + cidr[0] + "/" + cidr[1] + " warning: " + e.getMessage());
+                }
+            }
+        }
+    }
+
+    private boolean startForegroundCompat(String text) {
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        if (nm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationChannel ch = new NotificationChannel(CHANNEL_ID, "Aether Stealth VPN", NotificationManager.IMPORTANCE_LOW);
+            ch.setShowBadge(false);
+            nm.createNotificationChannel(ch);
+        }
+        Intent openIntent = new Intent(this, MainActivity.class);
+        openIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        PendingIntent pi = PendingIntent.getActivity(this, 0, openIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+        Intent stopIntent = new Intent(this, AetherVpnService.class);
+        stopIntent.setAction(ACTION_DISCONNECT);
+        PendingIntent stopPi = PendingIntent.getService(this, 1, stopIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+        Notification.Builder nb = new Notification.Builder(this, CHANNEL_ID)
+                .setContentTitle("Aether-Helix v7.6")
+                .setContentText(text)
+                .setSmallIcon(R.drawable.ic_qs_aether)
+                .setCategory(Notification.CATEGORY_SERVICE)
+                .setContentIntent(pi)
+                .setOngoing(true)
+                .addAction(new Notification.Action.Builder(null, "Отключить", stopPi).build());
+        if (Build.VERSION.SDK_INT >= 31) {
+            nb.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
+        }
+        Notification notif = nb.build();
+
+        if (Build.VERSION.SDK_INT >= 31) {
+            return Api31ForegroundHelper.start(this, NOTIF_ID, notif);
+        }
+        try {
+            startForeground(NOTIF_ID, notif);
+            return true;
+        } catch (Exception e) {
+            Log.e(TAG, "startForeground failed: " + e.getMessage());
+            return false;
+        }
+    }
+
+    // M-16: Browsers (e.g. com.yandex.browser) are intentionally EXCLUDED from BYPASS_RU_PACKAGES
+    // so browser traffic passes through TUN and honors per-domain/SNI Split Tunneling!
+    private static final String[] BYPASS_RU_PACKAGES = {
+            "ru.sberbankmobile",
+            "com.idamob.tinkoff.android",
+            "ru.alfabank.mobile.android",
+            "ru.vtb24.mobilebanking.android",
+            "ru.nspk.mirpay",
+            "ru.rostel",
+            "ru.gosuslugi.pos",
+            "ru.ozon.app.android",
+            "com.wildberries.ru",
+            "ru.yandex.taxi",
+            "ru.yandex.yandexmaps",
+            "ru.yandex.music",
+            "ru.yandex.searchplugin",
+            "com.vkontakte.android",
+            "com.avito.android",
+            "ru.dublgis.dgismobile",
+            "ru.mail.mailapp",
+            "ru.ok.android",
+            "ru.kinopoisk",
+            "ru.mw"
+    };
+
+    private void connectVpnSerialized(String cfgJson, long myGen) {
+        PowerManager.WakeLock wl = null;
+        ParcelFileDescriptor localVpn = null;
+        try {
+            if (isStaleGen(myGen)) return;
+            isConnecting = true;
+            lastError = "";
+            AetherTileService.requestRefresh(this);
+
+            try {
+                PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                if (pm != null) {
+                    wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "aether:connect");
+                    wl.acquire(25_000L);
+                }
+            } catch (Exception ignored) {}
+
+            if (isStaleGen(myGen)) return;
+            if (!AetherCoreBridge.ensureCoreRunning(this)) {
+                throw new Exception("Не удалось запустить нативное ядро libaether_core.so");
+            }
+            if (isStaleGen(myGen)) return;
+
+            JSONObject cfg = new JSONObject(cfgJson);
+            if (!cfg.has("stealth_profile")) {
+                cfg.put("stealth_profile", AetherConfigStore.getStealthProfile(this));
+            }
+            if (!cfg.has("desync_mode")) {
+                String dm = AetherConfigStore.getDesyncMode(this);
+                if (!dm.isEmpty()) {
+                    cfg.put("desync_mode", dm);
+                }
+            }
+            boolean splitTunnel = cfg.has("split_tunnel")
+                    ? cfg.optBoolean("split_tunnel", AetherConfigStore.DEFAULT_SPLIT_TUNNEL)
+                    : AetherConfigStore.isSplitTunnelEnabled(this);
+            cfg.put("split_tunnel", splitTunnel);
+            boolean udpRelay = cfg.has("udp_relay")
+                    ? cfg.optBoolean("udp_relay", AetherConfigStore.DEFAULT_UDP_RELAY)
+                    : AetherConfigStore.isUdpRelayEnabled(this);
+            cfg.put("udp_relay", udpRelay);
+
+            // Step 1: Close any stale TUN and start the Aether-Helix v7.6 engine FIRST over the real
+            // underlying Wi-Fi/LTE network so the initial handshake completes BEFORE tun0 captures routes
+            // (eliminating the pre-attach blackhole window that breaks Android NetworkMonitor/Private DNS on Wi-Fi).
+            closeInterfaceOnly();
+            if (isStaleGen(myGen)) return;
+
+            JSONObject status = AetherCoreBridge.httpJson(this, "POST", "/api/start", cfg, 25000);
+            if (isStaleGen(myGen)) {
+                try { AetherCoreBridge.httpJson(getApplicationContext(), "POST", "/api/stop", new JSONObject(), 2000); } catch (Exception ignored) {}
+                return;
+            }
+            String carrier = status.optString("active_carrier", "helix");
+            String host = cfg.optString("host", "");
+
+            // Step 2: Establish Android TUN interface for pure user-space sing-tun gVisor stack.
+            // Do NOT set setHttpProxy(127.0.0.1:10809): all HTTP/HTTPS/raw TCP flows uniformly through
+            // gVisor L3 TUN + DNS/SNI Split Tunneling (avoids ColorOS/Android NetworkMonitor proxy conflicts).
+            Builder b = new Builder();
+            b.setSession("Aether-Helix v7.6");
+            b.setMtu(9000);
+            b.addAddress("10.88.0.1", 30);
+            b.addRoute("0.0.0.0", 0);
+            b.addDnsServer("1.1.1.1");
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                b.setUnderlyingNetworks(null); // Seamless Android 10+ Wi-Fi <-> LTE roaming; inherits metered status (AUD-22)
+            }
+            // Dual-stack IPv6 TUN capture closes Russian LTE/5G & GPON Wi-Fi IPv6 bypass leaks.
+            try {
+                b.addAddress("fd88::1", 126);
+                b.addRoute("::", 0);
+                b.addDnsServer("2606:4700:4700::1111");
+            } catch (Exception e) {
+                Log.w(TAG, "IPv6 TUN route warning: " + e.getMessage());
+            }
+            // Android 13+ (API 33+): exclude LAN/link-local/multicast so local Wi-Fi router & LAN devices stay direct.
+            if (Build.VERSION.SDK_INT >= 33) {
+                Api33RouteHelper.excludeLocalSubnets(b);
+            }
+            // Exclude our own package (UI + :vpn + libaether_core.so) so outer tunnel and Split-Tunnel direct sockets never loop.
+            try {
+                b.addDisallowedApplication(getPackageName());
+            } catch (Exception e) {
+                Log.w(TAG, "addDisallowedApplication warning: " + e.getMessage());
+            }
+            if (splitTunnel) {
+                for (String pkg : BYPASS_RU_PACKAGES) {
+                    try {
+                        b.addDisallowedApplication(pkg);
+                    } catch (Exception ignored) {}
+                }
+            }
+
+            localVpn = b.establish();
+            if (localVpn == null) {
+                throw new Exception("Android VpnService.establish() вернул null (нет разрешения VPN)");
+            }
+            if (isStaleGen(myGen)) {
+                try { localVpn.close(); } catch (Exception ignored) {}
+                localVpn = null;
+                try { AetherCoreBridge.httpJson(getApplicationContext(), "POST", "/api/stop", new JSONObject(), 2000); } catch (Exception ignored) {}
+                return;
+            }
+            synchronized (tunLock) {
+                if (isStaleGen(myGen)) {
+                    try { localVpn.close(); } catch (Exception ignored) {}
+                    localVpn = null;
+                    try { AetherCoreBridge.httpJson(getApplicationContext(), "POST", "/api/stop", new JSONObject(), 2000); } catch (Exception ignored) {}
+                    return;
+                }
+                vpnInterface = localVpn;
+            }
+
+            // Step 3: Immediately attach TUN fd to user-space sing-tun gVisor stack inside libaether_core.so
+            // (zero sleep needed because gVisor reads/writes raw IP frames directly on the TUN fd).
+            // AUD-22 + CODE-P1-09: Use synchronized local ParcelFileDescriptor snapshot (zero NPE!)
+            // and NEVER leave tun0 open as a silent blackhole if sendTunFd fails!
+            ParcelFileDescriptor activePfd;
+            synchronized (tunLock) {
+                activePfd = vpnInterface;
+            }
+            if (activePfd == null || isStaleGen(myGen)) {
+                closeInterfaceOnly();
+                try { AetherCoreBridge.httpJson(getApplicationContext(), "POST", "/api/stop", new JSONObject(), 2000); } catch (Exception ignored) {}
+                return;
+            }
+            boolean tunOk = AetherCoreBridge.sendTunFd(this, activePfd.getFileDescriptor());
+            if (!tunOk) {
+                throw new Exception("Не удалось подключить TUN fd к sing-tun gVisor (отмена во избежание blackhole)");
+            }
+            if (isStaleGen(myGen)) {
+                closeInterfaceOnly();
+                try { AetherCoreBridge.httpJson(getApplicationContext(), "POST", "/api/stop", new JSONObject(), 2000); } catch (Exception ignored) {}
+                return;
+            }
+
+            isConnecting = false;
+            isVpnRunning = true;
+            activeCarrierLabel = carrier;
+            activeHostLabel = host;
+            registerDefaultNetworkMonitor(myGen);
+            if (isStaleGen(myGen)) {
+                unregisterNetworkCallback();
+                closeInterfaceOnly();
+                try { AetherCoreBridge.httpJson(getApplicationContext(), "POST", "/api/stop", new JSONObject(), 2000); } catch (Exception ignored) {}
+                return;
+            }
+            AetherConfigStore.saveState(this, true, true, carrier, host, "");
+            final String notifText = "Подключено [" + carrier.toUpperCase() + "] • " + host;
+            mainHandler.post(() -> {
+                if (!isStaleGen(myGen)) {
+                    startForegroundCompat(notifText);
+                }
+            });
+            AetherTileService.requestRefresh(this);
+        } catch (Exception e) {
+            if (isStaleGen(myGen)) {
+                closeInterfaceOnly();
+                return;
+            }
+            Log.e(TAG, "connectVpn failed", e);
+            isConnecting = false;
+            lastError = e.getMessage() != null ? e.getMessage() : e.toString();
+            AetherConfigStore.saveState(this, false, false, "", "", lastError);
+            disconnectVpnSerialized(true, myGen);
+        } finally {
+            if (sessionGen.get() == myGen) {
+                isConnecting = false;
+            }
+            if (wl != null && wl.isHeld()) {
+                try { wl.release(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    /**
+     * M-16: Use registerNetworkCallback with NET_CAPABILITY_INTERNET + NET_CAPABILITY_NOT_VPN
+     * so we strictly observe physical underlying Wi-Fi / cellular networks (never the VPN itself),
+     * and reset activeNetworkHandle = 0 in onLost so recovery triggers handover cleanly.
+     */
+    private synchronized void registerDefaultNetworkMonitor(long myGen) {
+        unregisterNetworkCallback();
+        if (isStaleGen(myGen)) {
+            return;
+        }
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            if (cm == null) return;
+            activeNetworkHandle = 0L;
+            initialNetworkSeen = false;
+            NetworkRequest req = new NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .build();
+            netCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    if (network == null || isStaleGen(myGen)) return;
+                    long handle = network.getNetworkHandle();
+                    long prev = activeNetworkHandle;
+                    activeNetworkHandle = handle;
+                    if (prev == 0L) {
+                        if (!initialNetworkSeen) {
+                            // Initial active underlying network after VPN start: record only, no spurious handover.
+                            initialNetworkSeen = true;
+                            return;
+                        }
+                        notifyCoreNetworkChange("underlying-network-restored");
+                        return;
+                    }
+                    if (handle != prev) {
+                        notifyCoreNetworkChange("underlying-network-switched");
+                    }
+                }
+
+                @Override
+                public void onLost(Network network) {
+                    if (network != null && network.getNetworkHandle() == activeNetworkHandle) {
+                        activeNetworkHandle = 0L;
+                        Log.i(TAG, "Underlying network lost; reset activeNetworkHandle=0 and waiting for replacement");
+                    }
+                }
+            };
+            cm.registerNetworkCallback(req, netCallback);
+        } catch (Exception e) {
+            Log.w(TAG, "registerNetworkCallback warning: " + e.getMessage());
+        }
+    }
+
+    private synchronized void unregisterNetworkCallback() {
+        if (netCallback != null) {
+            try {
+                ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+                if (cm != null) cm.unregisterNetworkCallback(netCallback);
+            } catch (Exception ignored) {}
+            netCallback = null;
+            activeNetworkHandle = 0L;
+            initialNetworkSeen = false;
+        }
+    }
+
+    private void notifyCoreNetworkChange(String reason) {
+        if (!isVpnRunning) return;
+        long now = System.currentTimeMillis();
+        if (now - lastNetworkNotifyMs < 750L) return;
+        lastNetworkNotifyMs = now;
+        Log.i(TAG, "Default network transition (" + reason + ") -> triggering fast Helix handover");
+        new Thread(() -> {
+            try {
+                AetherCoreBridge.httpJson(getApplicationContext(), "POST", "/api/network-change", new JSONObject(), 2500);
+            } catch (Exception ignored) {}
+        }, "aether-net-handover").start();
+    }
+
+    private void closeInterfaceOnly() {
+        ParcelFileDescriptor toClose;
+        synchronized (tunLock) {
+            toClose = vpnInterface;
+            vpnInterface = null;
+        }
+        if (toClose != null) {
+            try { toClose.close(); } catch (Exception ignored) {}
+        }
+    }
+
+    private void disconnectVpnSerialized(boolean preserveError, long myGen) {
+        if (isStaleGen(myGen)) {
+            return;
+        }
+        isConnecting = false;
+        isVpnRunning = false;
+        activeCarrierLabel = "";
+        activeHostLabel = "";
+        if (!preserveError) {
+            lastError = "";
+        }
+        unregisterNetworkCallback();
+        closeInterfaceOnly();
+        AetherConfigStore.saveState(getApplicationContext(), false, false, "", "", lastError);
+        try {
+            AetherCoreBridge.httpJson(getApplicationContext(), "POST", "/api/stop", new JSONObject(), 3000);
+        } catch (Exception ignored) {}
+        AetherTileService.requestRefresh(this);
+        if (!isStaleGen(myGen)) {
+            mainHandler.post(() -> {
+                if (!isStaleGen(myGen)) {
+                    stopForeground(STOP_FOREGROUND_REMOVE);
+                    stopSelf();
+                }
+            });
+        }
+    }
+
+    @Override
+    public void onRevoke() {
+        requestDisconnect(true, "Разрешение VPN отозвано системой");
+        super.onRevoke();
+    }
+
+    @Override
+    public void onDestroy() {
+        serviceDestroyed.set(true);
+        sessionGen.incrementAndGet();
+        isConnecting = false;
+        isVpnRunning = false;
+        unregisterNetworkCallback();
+        closeInterfaceOnly();
+        CronetCarrier.stopBridgeServer();
+        AetherCoreBridge.stopCoreProcess();
+        lifecycleExec.shutdownNow();
+        AetherTileService.requestRefresh(this);
+        super.onDestroy();
+    }
+}

@@ -1,0 +1,408 @@
+package core
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"proto-lab/pkg/aether/observatory"
+)
+
+// =============================================================================
+// Phase B: Event-Driven Lazy Observatory & Tiered Multi-Server Failover Manager
+//
+// Design advantages over Xray burstObservatory:
+//   - ZERO periodic 20-second background beacons while the active node is healthy
+//     (eliminates periodic DPI probe beacons and saves Android battery).
+//   - Passive CUSUM + Beta-Binomial BOCPD change-point detection on live dials/stalls.
+//   - Strict tier escalation on degradation/network change:
+//       Stage 1 (direct EU pool) -> Stage 2 (CDN / XHTTP) -> Stage 3 (RU ZTB v2 Bridge)
+//     racing candidates within a tier with randomized micro-jitter and picking lowest RTT.
+//   - Hysteresis primary recovery: exponential backoff (2m -> 5m -> 15m) before testing Stage 1
+//     again when running on Stage 2/3, preventing route flapping.
+// =============================================================================
+
+const (
+	defaultBurstProbeTimeout = 3 * time.Second
+	defaultBaseCooldown      = 5 * time.Second
+	defaultMaxCooldown       = 2 * time.Minute
+	defaultRecoveryBase      = 2 * time.Minute
+	defaultRecoveryMax       = 15 * time.Minute
+)
+
+type endpointState struct {
+	ep               EndpointConfig
+	ewmaRTTMs        float64
+	consecutiveFails int
+	cooldownUntil    time.Time
+	lastOKAt         time.Time
+	cusum            *observatory.CUSUMDetector
+	bocpd            *observatory.BOCPDDetector
+}
+
+// FailoverManager coordinates tiered multi-server selection, passive CUSUM/BOCPD health tracking,
+// event-driven burst probing, and hysteresis recovery back to Stage 1.
+type FailoverManager struct {
+	mu               sync.Mutex
+	baseCfg          Config
+	nodes            []*endpointState
+	activeIdx        int
+	probeTimeout     time.Duration
+	recoveryInterval time.Duration
+	lastRecoveryTry  time.Time
+	switchCount      int64
+}
+
+// NewFailoverManager creates a tiered FailoverManager from cfg.NormalizedEndpoints().
+func NewFailoverManager(cfg Config) *FailoverManager {
+	eps := cfg.NormalizedEndpoints()
+	nodes := make([]*endpointState, 0, len(eps))
+	for _, ep := range eps {
+		cu, _ := observatory.NewCUSUMDetector(observatory.DefaultCUSUMConfig())
+		bo, _ := observatory.NewBOCPDDetector(observatory.DefaultBOCPDConfig())
+		nodes = append(nodes, &endpointState{
+			ep:    ep,
+			cusum: cu,
+			bocpd: bo,
+		})
+	}
+	return &FailoverManager{
+		baseCfg:          cfg,
+		nodes:            nodes,
+		activeIdx:        0,
+		probeTimeout:     defaultBurstProbeTimeout,
+		recoveryInterval: defaultRecoveryBase,
+	}
+}
+
+// Count returns the total number of configured endpoints.
+func (fm *FailoverManager) Count() int {
+	if fm == nil {
+		return 0
+	}
+	fm.mu.Lock()
+	defer fm.mu.Unlock()
+	return len(fm.nodes)
+}
+
+// SwitchCount returns how many endpoint failovers have occurred.
+func (fm *FailoverManager) SwitchCount() int64 {
+	if fm == nil {
+		return 0
+	}
+	fm.mu.Lock()
+	defer fm.mu.Unlock()
+	return fm.switchCount
+}
+
+// Active returns the currently selected endpoint index and config.
+func (fm *FailoverManager) Active() (int, EndpointConfig) {
+	if fm == nil {
+		return 0, EndpointConfig{}
+	}
+	fm.mu.Lock()
+	defer fm.mu.Unlock()
+	if len(fm.nodes) == 0 {
+		return 0, EndpointConfig{}
+	}
+	return fm.activeIdx, fm.nodes[fm.activeIdx].ep
+}
+
+// EndpointAt returns the EndpointConfig at idx if in range.
+func (fm *FailoverManager) EndpointAt(idx int) (EndpointConfig, bool) {
+	if fm == nil {
+		return EndpointConfig{}, false
+	}
+	fm.mu.Lock()
+	defer fm.mu.Unlock()
+	if idx < 0 || idx >= len(fm.nodes) {
+		return EndpointConfig{}, false
+	}
+	return fm.nodes[idx].ep, true
+}
+
+// SetActive switches the active endpoint index (tracking failover count and resetting recovery hysteresis).
+func (fm *FailoverManager) SetActive(idx int) (changed bool, sameExit bool) {
+	if fm == nil {
+		return false, false
+	}
+	fm.mu.Lock()
+	defer fm.mu.Unlock()
+	if idx < 0 || idx >= len(fm.nodes) || idx == fm.activeIdx {
+		return false, true
+	}
+	prevExit := fm.nodes[fm.activeIdx].ep.EffectiveExitStaticPub(fm.baseCfg)
+	nextExit := fm.nodes[idx].ep.EffectiveExitStaticPub(fm.baseCfg)
+	sameExit = prevExit != "" && prevExit == nextExit
+	fm.activeIdx = idx
+	fm.switchCount++
+	if TierRank(fm.nodes[idx].ep.Tier) == 1 {
+		fm.recoveryInterval = defaultRecoveryBase
+	} else {
+		fm.lastRecoveryTry = time.Now()
+	}
+	return true, sameExit
+}
+
+// ResetCooldowns clears all endpoint cooldowns (e.g., on physical network change Wi-Fi <-> LTE).
+func (fm *FailoverManager) ResetCooldowns() {
+	if fm == nil {
+		return
+	}
+	fm.mu.Lock()
+	defer fm.mu.Unlock()
+	for _, n := range fm.nodes {
+		n.cooldownUntil = time.Time{}
+		n.consecutiveFails = 0
+	}
+	fm.recoveryInterval = defaultRecoveryBase
+}
+
+// RecordOutcome passively feeds a live dial or stream health observation into CUSUM + BOCPD
+// (zero extra probe packets!) and returns true if failover should be triggered.
+func (fm *FailoverManager) RecordOutcome(idx int, ok bool, rttMs float64) bool {
+	if fm == nil {
+		return false
+	}
+	fm.mu.Lock()
+	defer fm.mu.Unlock()
+	if idx < 0 || idx >= len(fm.nodes) {
+		return false
+	}
+	n := fm.nodes[idx]
+	now := time.Now()
+	if ok {
+		n.consecutiveFails = 0
+		n.cooldownUntil = time.Time{}
+		n.lastOKAt = now
+		if rttMs > 0 {
+			if n.ewmaRTTMs == 0 {
+				n.ewmaRTTMs = rttMs
+			} else {
+				n.ewmaRTTMs = 0.75*n.ewmaRTTMs + 0.25*rttMs
+			}
+		}
+		if n.cusum != nil {
+			_ = n.cusum.Update(true)
+		}
+		if n.bocpd != nil {
+			_ = n.bocpd.Update(true)
+		}
+		return false
+	}
+
+	n.consecutiveFails++
+	cd := defaultBaseCooldown << min(n.consecutiveFails-1, 5)
+	if cd > defaultMaxCooldown {
+		cd = defaultMaxCooldown
+	}
+	n.cooldownUntil = now.Add(cd)
+
+	alarm := n.consecutiveFails >= 2
+	if n.cusum != nil {
+		if cu := n.cusum.Update(false); cu.DownwardAlarm {
+			alarm = true
+		}
+	}
+	if n.bocpd != nil {
+		if bu := n.bocpd.Update(false); bu.DownwardAlarm {
+			alarm = true
+		}
+	}
+	return alarm && len(fm.nodes) > 1
+}
+
+// ShouldTryPrimaryRecovery reports whether enough hysteresis backoff has elapsed while running
+// on Stage 2 (CDN) or Stage 3 (RU-Bridge) to lazily test Stage 1 recovery.
+func (fm *FailoverManager) ShouldTryPrimaryRecovery(now time.Time) bool {
+	if fm == nil {
+		return false
+	}
+	fm.mu.Lock()
+	defer fm.mu.Unlock()
+	if len(fm.nodes) <= 1 || TierRank(fm.nodes[fm.activeIdx].ep.Tier) == 1 {
+		return false
+	}
+	if fm.lastRecoveryTry.IsZero() {
+		fm.lastRecoveryTry = now
+		return false
+	}
+	if now.Sub(fm.lastRecoveryTry) < fm.recoveryInterval {
+		return false
+	}
+	fm.lastRecoveryTry = now
+	next := fm.recoveryInterval * 2
+	if next > defaultRecoveryMax {
+		next = defaultRecoveryMax
+	}
+	fm.recoveryInterval = next
+	return true
+}
+
+// SameExitAlternate returns the best non-cooled alternate endpoint that terminates at the exact
+// same ExitStaticPub as the currently active endpoint (e.g., Direct EU -> RU-Bridge to same EU Exit),
+// enabling zero-drop Conflux leg attachment!
+func (fm *FailoverManager) SameExitAlternate() (int, EndpointConfig, bool) {
+	if fm == nil {
+		return -1, EndpointConfig{}, false
+	}
+	fm.mu.Lock()
+	defer fm.mu.Unlock()
+	if len(fm.nodes) <= 1 {
+		return -1, EndpointConfig{}, false
+	}
+	curExit := fm.nodes[fm.activeIdx].ep.EffectiveExitStaticPub(fm.baseCfg)
+	if curExit == "" {
+		return -1, EndpointConfig{}, false
+	}
+	now := time.Now()
+	for i, n := range fm.nodes {
+		if i == fm.activeIdx {
+			continue
+		}
+		if now.Before(n.cooldownUntil) {
+			continue
+		}
+		if n.ep.EffectiveExitStaticPub(fm.baseCfg) == curExit {
+			return i, n.ep, true
+		}
+	}
+	return -1, EndpointConfig{}, false
+}
+
+// SelectBestEndpoint performs an event-driven tiered burst probe across Stage 1 -> Stage 2 -> Stage 3,
+// racing candidates within each tier with small random jitter and returning the lowest-RTT healthy node.
+func (fm *FailoverManager) SelectBestEndpoint(
+	ctx context.Context,
+	excludeIdx int,
+	probeFn func(ctx context.Context, idx int, ep EndpointConfig) (time.Duration, error),
+) (int, EndpointConfig, time.Duration, error) {
+	if fm == nil || probeFn == nil {
+		return -1, EndpointConfig{}, 0, errors.New("failover: nil manager or probe")
+	}
+	fm.mu.Lock()
+	nTotal := len(fm.nodes)
+	if nTotal == 0 {
+		fm.mu.Unlock()
+		return -1, EndpointConfig{}, 0, errors.New("failover: no endpoints configured")
+	}
+	probeTimeout := fm.probeTimeout
+	type cand struct {
+		idx      int
+		ep       EndpointConfig
+		tierRank int
+		cooled   bool
+	}
+	now := time.Now()
+	var cands []cand
+	for i, n := range fm.nodes {
+		if i == excludeIdx && nTotal > 1 {
+			continue
+		}
+		cands = append(cands, cand{
+			idx:      i,
+			ep:       n.ep,
+			tierRank: TierRank(n.ep.Tier),
+			cooled:   now.Before(n.cooldownUntil),
+		})
+	}
+	fm.mu.Unlock()
+
+	if len(cands) == 0 {
+		idx, ep := fm.Active()
+		return idx, ep, 0, nil
+	}
+
+	var lastErr error
+	// Try non-cooled candidates tier-by-tier first (Stage 1 -> Stage 2 -> Stage 3),
+	// then cooled candidates as a last resort so we never strand the client when all nodes had brief blips.
+	for pass := 0; pass < 2; pass++ {
+		wantCooled := pass == 1
+		for tier := 1; tier <= 3; tier++ {
+			var batch []cand
+			for _, c := range cands {
+				if c.tierRank == tier && c.cooled == wantCooled {
+					batch = append(batch, c)
+				}
+			}
+			if len(batch) == 0 {
+				continue
+			}
+
+			type probeRes struct {
+				idx int
+				ep  EndpointConfig
+				rtt time.Duration
+				err error
+			}
+			tCtx, cancel := context.WithTimeout(ctx, probeTimeout)
+			resCh := make(chan probeRes, len(batch))
+			for _, c := range batch {
+				go func(target cand) {
+					// Small random jitter (0..35ms) breaks synchronized multi-node probe bursts.
+					var jb [2]byte
+					_, _ = rand.Read(jb[:])
+					jitter := time.Duration(binary.BigEndian.Uint16(jb[:])%36) * time.Millisecond
+					if jitter > 0 {
+						select {
+						case <-time.After(jitter):
+						case <-tCtx.Done():
+							resCh <- probeRes{idx: target.idx, ep: target.ep, err: tCtx.Err()}
+							return
+						}
+					}
+					rtt, err := probeFn(tCtx, target.idx, target.ep)
+					resCh <- probeRes{idx: target.idx, ep: target.ep, rtt: rtt, err: err}
+				}(c)
+			}
+
+			// Collect results within a short grace window after the first success so we pick lowest RTT
+			// without waiting for dead nodes to hit full timeout.
+			var best *probeRes
+			var graceTimer *time.Timer
+			var graceC <-chan time.Time
+			received := 0
+			for received < len(batch) {
+				select {
+				case r := <-resCh:
+					received++
+					if r.err == nil {
+						fm.RecordOutcome(r.idx, true, float64(r.rtt.Microseconds())/1000.0)
+						if best == nil || r.rtt < best.rtt {
+							cp := r
+							best = &cp
+						}
+						if graceTimer == nil && received < len(batch) {
+							graceTimer = time.NewTimer(120 * time.Millisecond)
+							graceC = graceTimer.C
+						}
+					} else {
+						fm.RecordOutcome(r.idx, false, 0)
+						lastErr = r.err
+					}
+				case <-graceC:
+					received = len(batch) // Grace window expired; take fastest healthy node in this tier
+				case <-tCtx.Done():
+					received = len(batch)
+				}
+			}
+			if graceTimer != nil {
+				graceTimer.Stop()
+			}
+			cancel()
+
+			if best != nil {
+				return best.idx, best.ep, best.rtt, nil
+			}
+		}
+	}
+
+	if lastErr == nil {
+		lastErr = errors.New("all endpoints unreachable")
+	}
+	return -1, EndpointConfig{}, 0, fmt.Errorf("failover: all %d endpoints failed: %w", len(cands), lastErr)
+}

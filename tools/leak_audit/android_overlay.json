@@ -1,0 +1,5 @@
+{
+  "Replace": {
+    "cmd/aether-android-core/leak_audit_overlay_test.go": "tools/leak_audit/android_core_overlay_test.go"
+  }
+}

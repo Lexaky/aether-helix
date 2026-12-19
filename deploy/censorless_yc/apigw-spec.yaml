@@ -1,0 +1,26 @@
+openapi: 3.0.0
+info:
+  title: Helix-CensorLess Zero-Trust Serverless Bridge
+  version: 1.0.0
+paths:
+  /ws:
+    x-yc-apigateway-websocket-connect:
+      x-yc-apigateway-integration:
+        type: cloud_functions
+        function_id: <REPLACE_WITH_YOUR_FUNCTION_ID>
+    x-yc-apigateway-websocket-message:
+      x-yc-apigateway-integration:
+        type: cloud_functions
+        function_id: <REPLACE_WITH_YOUR_FUNCTION_ID>
+    x-yc-apigateway-websocket-disconnect:
+      x-yc-apigateway-integration:
+        type: cloud_functions
+        function_id: <REPLACE_WITH_YOUR_FUNCTION_ID>
+  /sync:
+    post:
+      x-yc-apigateway-integration:
+        type: cloud_functions
+        function_id: <REPLACE_WITH_YOUR_FUNCTION_ID>
+      responses:
+        "200":
+          description: Opaque sync chunk

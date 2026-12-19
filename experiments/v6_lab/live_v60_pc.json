@@ -1,0 +1,17 @@
+{
+  "timestamp": "2026-12-17T17:43:40+10:00",
+  "platform": "windows/amd64",
+  "n2_pdk_pk_bytes": 261120,
+  "n2_pdk_sha256_pin_match": true,
+  "n8_h2connect_live_helix_v6_ok": true,
+  "n8_h2connect_hs_ms": 746,
+  "engine_version": "6.0.0",
+  "helix_carrier": "direct+quicstep",
+  "helix_legs": 2,
+  "helix_zero_rtt": 1,
+  "instagram_via_v60": "HTTP_429_0B_768ms",
+  "speed_1stream_mbps": 19.634617314508827,
+  "speed_4stream_mbps": 59.50009850354409,
+  "spqr_epochs": 3,
+  "sliding_rlc_recovered": 20
+}

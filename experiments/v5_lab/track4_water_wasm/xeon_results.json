@@ -1,0 +1,365 @@
+{
+  "environment": {
+    "go_version": "go1.26.1",
+    "goos": "linux",
+    "goarch": "amd64",
+    "num_cpu": 2,
+    "wazero_version": "v1.12.0",
+    "timestamp_utc": "2026-12-17T05:44:26Z"
+  },
+  "module_sizes": [
+    {
+      "name": "watm_tlo_split_go",
+      "abi": "wasip1",
+      "raw_bytes": 1856666,
+      "raw_kb": 1813.15,
+      "gzip_bytes": 560090,
+      "gzip_kb": 546.963,
+      "signed_wire_bundle_bytes": 560356,
+      "sha256": "9c3282792afea929550e10ba4e3a0e18e959a9df2801f7df35f92f86778251b3"
+    },
+    {
+      "name": "watm_quicstep_go",
+      "abi": "wasip1",
+      "raw_bytes": 1854048,
+      "raw_kb": 1810.594,
+      "gzip_bytes": 559042,
+      "gzip_kb": 545.939,
+      "signed_wire_bundle_bytes": 559307,
+      "sha256": "8fe0a6f6316e702bbb9508464f499e0c47e870d82e38de14206072fae89e02d3"
+    },
+    {
+      "name": "watm_micro_tlo",
+      "abi": "raw_mvp",
+      "raw_bytes": 952,
+      "raw_kb": 0.93,
+      "gzip_bytes": 616,
+      "gzip_kb": 0.602,
+      "signed_wire_bundle_bytes": 876,
+      "sha256": "1cc378ac567667265417ccf79dd329c9d81ad126113a8f99c7464e6a6808da39"
+    }
+  ],
+  "size_reduction_summary": {
+    "raw_ratio_morph_tls_vs_micro": 0,
+    "raw_ratio_tlo_go_vs_micro": 1950.28,
+    "gzip_ratio_morph_tls_vs_micro": 0,
+    "gzip_ratio_tlo_go_vs_micro": 909.24,
+    "wire_bundle_ratio_quicstep_go_vs_micro": 638.48,
+    "micro_under_1kb": true
+  },
+  "ed25519_verification": {
+    "pure_ed25519_verify_us": {
+      "iterations": 1000,
+      "mean_us": 171.14,
+      "p50_us": 97.12,
+      "p95_us": 123.12,
+      "p99_us": 204.22
+    },
+    "full_bundle_verify_us_by_module": {
+      "watm_micro_tlo": {
+        "iterations": 1000,
+        "mean_us": 301.53,
+        "p50_us": 89.64,
+        "p95_us": 123.51,
+        "p99_us": 258.94
+      },
+      "watm_quicstep_go": {
+        "iterations": 200,
+        "mean_us": 16294.8,
+        "p50_us": 6409.94,
+        "p95_us": 30431.67,
+        "p99_us": 241957.19
+      },
+      "watm_tlo_split_go": {
+        "iterations": 200,
+        "mean_us": 14687.25,
+        "p50_us": 6348.16,
+        "p95_us": 47028.9,
+        "p99_us": 234097.73
+      }
+    },
+    "tamper_rejection": {
+      "total_cases": 162,
+      "rejected_cases": 162,
+      "false_accepts": 0,
+      "accuracy_pct": 100,
+      "vectors_tested": [
+        "wasm_bytecode_1bit_flip",
+        "wasm_append_byte",
+        "wasm_truncate_byte",
+        "manifest_json_1bit_flip",
+        "ed25519_sig_1bit_flip",
+        "wrong_signing_key",
+        "epoch_rollback"
+      ]
+    }
+  },
+  "wazero_lifecycle": [
+    {
+      "module": "watm_tlo_split_go",
+      "abi": "wasip1",
+      "mode": "compiler",
+      "cold_compile_runs": 3,
+      "cold_compile_mean_ms": 3261.283,
+      "cold_compile_min_ms": 3067.987,
+      "cold_compile_max_ms": 3450.088,
+      "instantiate_runs": 20,
+      "instantiate_mean_us": 34995.31,
+      "instantiate_p50_us": 10415.89,
+      "instantiate_p95_us": 79055.38
+    },
+    {
+      "module": "watm_quicstep_go",
+      "abi": "wasip1",
+      "mode": "compiler",
+      "cold_compile_runs": 3,
+      "cold_compile_mean_ms": 3014.766,
+      "cold_compile_min_ms": 2714.426,
+      "cold_compile_max_ms": 3257.441,
+      "instantiate_runs": 20,
+      "instantiate_mean_us": 43757.38,
+      "instantiate_p50_us": 24659.95,
+      "instantiate_p95_us": 99182.32
+    },
+    {
+      "module": "watm_micro_tlo",
+      "abi": "raw_mvp",
+      "mode": "compiler",
+      "cold_compile_runs": 25,
+      "cold_compile_mean_ms": 3.504,
+      "cold_compile_min_ms": 0.79,
+      "cold_compile_max_ms": 59.663,
+      "instantiate_runs": 100,
+      "instantiate_mean_us": 508.62,
+      "instantiate_p50_us": 128.17,
+      "instantiate_p95_us": 1227.33
+    },
+    {
+      "module": "watm_tlo_split_go",
+      "abi": "wasip1",
+      "mode": "interpreter",
+      "cold_compile_runs": 3,
+      "cold_compile_mean_ms": 583.436,
+      "cold_compile_min_ms": 423.466,
+      "cold_compile_max_ms": 830.475,
+      "instantiate_runs": 20,
+      "instantiate_mean_us": 80655.34,
+      "instantiate_p50_us": 24207.4,
+      "instantiate_p95_us": 223368.88
+    },
+    {
+      "module": "watm_quicstep_go",
+      "abi": "wasip1",
+      "mode": "interpreter",
+      "cold_compile_runs": 3,
+      "cold_compile_mean_ms": 657.616,
+      "cold_compile_min_ms": 445.883,
+      "cold_compile_max_ms": 807.54,
+      "instantiate_runs": 20,
+      "instantiate_mean_us": 72719.43,
+      "instantiate_p50_us": 21727.96,
+      "instantiate_p95_us": 206609.4
+    },
+    {
+      "module": "watm_micro_tlo",
+      "abi": "raw_mvp",
+      "mode": "interpreter",
+      "cold_compile_runs": 25,
+      "cold_compile_mean_ms": 0.126,
+      "cold_compile_min_ms": 0.089,
+      "cold_compile_max_ms": 0.2,
+      "instantiate_runs": 100,
+      "instantiate_mean_us": 80.78,
+      "instantiate_p50_us": 79,
+      "instantiate_p95_us": 144.31
+    }
+  ],
+  "lifecycle_speedup_summary": {
+    "cold_compile_speedup_compiler_tlo_go_vs_micro": 930.73,
+    "instantiate_speedup_compiler_tlo_go_vs_micro": 68.8
+  },
+  "live_hotswap_benchmark": {
+    "total_frames_sent": 1500,
+    "total_frames_received": 1500,
+    "frames_dropped": 0,
+    "frames_corrupted": 0,
+    "integrity_pass": true,
+    "cell_bytes": 1280,
+    "frame_pacing_ms": 2,
+    "epoch_frame_counts": {
+      "epoch_0_watm_tlo_split_go": 1000,
+      "epoch_1_watm_quicstep_go": 2,
+      "epoch_2_watm_micro_tlo": 498
+    },
+    "wire_format_verified_per_epoch": {
+      "epoch_0_tls_tlo": true,
+      "epoch_1_quicstep_short_hdr": true,
+      "epoch_2_micro_tlo_tls": true
+    },
+    "transitions": [
+      {
+        "transition": "watm_tlo_split_go -\u003e watm_quicstep_go",
+        "initiated_at_frame": 500,
+        "flipped_at_frame": 1000,
+        "frames_delivered_during_bg_compile": 500,
+        "wire_bundle_bytes": 559307,
+        "in_band_chunks": 47,
+        "client_verify_us": 6527.88,
+        "client_bg_compile_ms": 3074.304,
+        "client_bg_instantiate_us": 79623.55,
+        "client_total_bg_prep_ms": 3177.543,
+        "server_tx_flip_stall_us": 37.14,
+        "client_rx_flip_stall_us": 0.12,
+        "client_tx_flip_stall_us": 2114.97,
+        "boundary_interframe_delta_ms": 770.529,
+        "sub_millisecond_flip_stall": false
+      },
+      {
+        "transition": "watm_quicstep_go -\u003e watm_micro_tlo",
+        "initiated_at_frame": 1000,
+        "flipped_at_frame": 1002,
+        "frames_delivered_during_bg_compile": 2,
+        "wire_bundle_bytes": 876,
+        "in_band_chunks": 1,
+        "client_verify_us": 175.25,
+        "client_bg_compile_ms": 1.475,
+        "client_bg_instantiate_us": 449.44,
+        "client_total_bg_prep_ms": 2.168,
+        "server_tx_flip_stall_us": 56.68,
+        "client_rx_flip_stall_us": 0.1,
+        "client_tx_flip_stall_us": 171.11,
+        "boundary_interframe_delta_ms": 2.476,
+        "sub_millisecond_flip_stall": true
+      }
+    ],
+    "live_tampered_swap_rejected": true
+  },
+  "datapath_performance_1280b": [
+    {
+      "module": "native_go_tlo_baseline",
+      "mode": "native_go",
+      "cell_bytes": 1280,
+      "iterations": 20000,
+      "encode_mean_us": 4.183,
+      "decode_mean_us": 6.164,
+      "roundtrip_mean_us": 10.347,
+      "roundtrip_p50_us": 7.55,
+      "roundtrip_p95_us": 11.93,
+      "roundtrip_p99_us": 17.62,
+      "encode_throughput_mbps": 2447.95,
+      "decode_throughput_mbps": 1661.28,
+      "roundtrip_throughput_mbps": 989.66,
+      "overhead_vs_native_x": 1,
+      "wire_frame_bytes_seq0": 1342,
+      "wire_frame_bytes_seq1": 1337
+    },
+    {
+      "module": "watm_tlo_split_go",
+      "mode": "compiler",
+      "cell_bytes": 1280,
+      "iterations": 20000,
+      "encode_mean_us": 31.559,
+      "decode_mean_us": 64.445,
+      "roundtrip_mean_us": 96.004,
+      "roundtrip_p50_us": 40.49,
+      "roundtrip_p95_us": 68.9,
+      "roundtrip_p99_us": 131.96,
+      "encode_throughput_mbps": 324.47,
+      "decode_throughput_mbps": 158.9,
+      "roundtrip_throughput_mbps": 106.66,
+      "overhead_vs_native_x": 9.28,
+      "wire_frame_bytes_seq0": 1342,
+      "wire_frame_bytes_seq1": 1337
+    },
+    {
+      "module": "watm_quicstep_go",
+      "mode": "compiler",
+      "cell_bytes": 1280,
+      "iterations": 20000,
+      "encode_mean_us": 59.982,
+      "decode_mean_us": 56.643,
+      "roundtrip_mean_us": 116.625,
+      "roundtrip_p50_us": 35.19,
+      "roundtrip_p95_us": 67.81,
+      "roundtrip_p99_us": 119.35,
+      "encode_throughput_mbps": 170.72,
+      "decode_throughput_mbps": 180.78,
+      "roundtrip_throughput_mbps": 87.8,
+      "overhead_vs_native_x": 11.27,
+      "wire_frame_bytes_seq0": 1318,
+      "wire_frame_bytes_seq1": 1349
+    },
+    {
+      "module": "watm_micro_tlo",
+      "mode": "compiler",
+      "cell_bytes": 1280,
+      "iterations": 20000,
+      "encode_mean_us": 16.83,
+      "decode_mean_us": 13.026,
+      "roundtrip_mean_us": 29.856,
+      "roundtrip_p50_us": 10.35,
+      "roundtrip_p95_us": 19.91,
+      "roundtrip_p99_us": 42.38,
+      "encode_throughput_mbps": 608.45,
+      "decode_throughput_mbps": 786.12,
+      "roundtrip_throughput_mbps": 342.98,
+      "overhead_vs_native_x": 2.89,
+      "wire_frame_bytes_seq0": 1301,
+      "wire_frame_bytes_seq1": 1296
+    },
+    {
+      "module": "watm_tlo_split_go",
+      "mode": "interpreter",
+      "cell_bytes": 1280,
+      "iterations": 2000,
+      "encode_mean_us": 2628.955,
+      "decode_mean_us": 3866.402,
+      "roundtrip_mean_us": 6495.357,
+      "roundtrip_p50_us": 2396.85,
+      "roundtrip_p95_us": 6838.66,
+      "roundtrip_p99_us": 116453.72,
+      "encode_throughput_mbps": 3.9,
+      "decode_throughput_mbps": 2.65,
+      "roundtrip_throughput_mbps": 1.58,
+      "overhead_vs_native_x": 627.75,
+      "wire_frame_bytes_seq0": 1342,
+      "wire_frame_bytes_seq1": 1337
+    },
+    {
+      "module": "watm_quicstep_go",
+      "mode": "interpreter",
+      "cell_bytes": 1280,
+      "iterations": 2000,
+      "encode_mean_us": 3634.68,
+      "decode_mean_us": 3253.001,
+      "roundtrip_mean_us": 6887.681,
+      "roundtrip_p50_us": 2659.51,
+      "roundtrip_p95_us": 9221.33,
+      "roundtrip_p99_us": 129732.25,
+      "encode_throughput_mbps": 2.82,
+      "decode_throughput_mbps": 3.15,
+      "roundtrip_throughput_mbps": 1.49,
+      "overhead_vs_native_x": 665.67,
+      "wire_frame_bytes_seq0": 1318,
+      "wire_frame_bytes_seq1": 1349
+    },
+    {
+      "module": "watm_micro_tlo",
+      "mode": "interpreter",
+      "cell_bytes": 1280,
+      "iterations": 2000,
+      "encode_mean_us": 1123.017,
+      "decode_mean_us": 1141.323,
+      "roundtrip_mean_us": 2264.34,
+      "roundtrip_p50_us": 857.2,
+      "roundtrip_p95_us": 1476.72,
+      "roundtrip_p99_us": 18235.78,
+      "encode_throughput_mbps": 9.12,
+      "decode_throughput_mbps": 8.97,
+      "roundtrip_throughput_mbps": 4.52,
+      "overhead_vs_native_x": 218.84,
+      "wire_frame_bytes_seq0": 1301,
+      "wire_frame_bytes_seq1": 1296
+    }
+  ]
+}

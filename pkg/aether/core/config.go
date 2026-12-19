@@ -1,0 +1,903 @@
+package core
+
+import (
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net"
+	"net/url"
+	"strconv"
+	"strings"
+
+	"proto-lab/pkg/aether/reality"
+)
+
+// CarrierMode selects which Aether transport to use.
+type CarrierMode string
+
+const (
+	CarrierAuto    CarrierMode = "auto"    // Aether-Helix v8.0 Direct -> H2Connect auto-selection (PQ + Conflux zero-drop handover)
+	CarrierHelix   CarrierMode = "helix"   // Aether-Helix v8.0: HLX9 X-Wing + RFC 5705 EKM + Conflux + Ephemeral Maybenot-v2
+	CarrierXHTTP   CarrierMode = "xhttp"   // Phase D: CDN-compatible Split-HTTP (packet-up POST + stream-down GET + xmux + E2E HLX9)
+	CarrierCronet  CarrierMode = "cronet"  // Explicit WebPKI CDN/domain Android Cronet carrier leg (non-IP WebPKI endpoints only)
+	CarrierAnyTLS  CarrierMode = "anytls"  // AnyTLS v2 TCP Stealth (Reality Chrome 133+ + Server-Pushed PaddingScheme)
+	CarrierObscura CarrierMode = "obscura" // Obscura-FEC In-Band SRTP VP8 + GF(2^8) RLNC (full_carriers)
+	CarrierHuma    CarrierMode = "huma"    // NetGuise-Huma v2 GET-only TCP (Anti-ML/Anti-RTT TCP stealth)
+	CarrierMasque  CarrierMode = "masque"  // MASQUE QUIC + Two-Channel QUICstep (full_carriers manual UDP mode)
+)
+
+// Endpoint failover tiers (strict escalation order: Stage 1 direct -> Stage 2 cdn -> Stage 3 bridge).
+const (
+	TierDirect = "direct"
+	TierCDN    = "cdn"
+	TierBridge = "bridge"
+)
+
+// NormalizeTier maps arbitrary tier text into a canonical failover tier.
+func NormalizeTier(t string) string {
+	switch strings.ToLower(strings.TrimSpace(t)) {
+	case TierCDN, "xhttp", "cloudflare", "stage2":
+		return TierCDN
+	case TierBridge, "ztb", "ru-bridge", "wl", "whitelist", "stage3":
+		return TierBridge
+	default:
+		return TierDirect
+	}
+}
+
+// TierRank returns the failover escalation order (1 = direct, 2 = cdn, 3 = bridge).
+func TierRank(t string) int {
+	switch NormalizeTier(t) {
+	case TierCDN:
+		return 2
+	case TierBridge:
+		return 3
+	default:
+		return 1
+	}
+}
+
+// EndpointConfig describes one reachable upstream node (Direct EU VPS, CDN XHTTP edge, or RU ZTB v2 Bridge)
+// inside a multi-server Helix v8.0 failover profile.
+type EndpointConfig struct {
+	Name                    string      `json:"name,omitempty"`
+	Tier                    string      `json:"tier,omitempty"`                      // "direct" (Stage 1) | "cdn" (Stage 2) | "bridge" (Stage 3)
+	Priority                int         `json:"priority,omitempty"`                  // Tie-breaker within tier (lower = preferred)
+	ServerHost              string      `json:"host"`                                // Hostname or IP to dial
+	TCPPort                 int         `json:"tcp_port,omitempty"`                  // Outer HTTPS/Reality/XHTTP port (default 443)
+	UDPPort                 int         `json:"udp_port,omitempty"`                  // Optional UDP-Sidecar port override (Phase C)
+	PSK                     string      `json:"psk,omitempty"`                       // Outer transport / user secret (inherits Config.PSK if empty)
+	ShortID                 string      `json:"short_id,omitempty"`                  // Optional 16-hex UserID / ShortID
+	MultiUserAuth           bool        `json:"user_auth,omitempty"`                 // Use v8.0 O(1) masked-UserID Reality auth
+	ServerStaticPub         string      `json:"server_static_pub,omitempty"`         // Hop-1 Reality static pubkey (for bridge: bridge spub)
+	ServerCertPin           string      `json:"cert_pin,omitempty"`                  // Hop-1 Reality SPKI certpin
+	ExitStaticPub           string      `json:"exit_static_pub,omitempty"`           // Optional E2E Exit static pubkey for bridge tier (Zero-Trust pinning!)
+	ExitPSK                 string      `json:"exit_psk,omitempty"`                  // Optional E2E Exit user secret for bridge tier (distinct from bridge PSK!)
+	SNI                     string      `json:"sni,omitempty"`                       // Outer TLS SNI
+	AltSNIs                 []string    `json:"alt_snis,omitempty"`                  // Alternate SNIs for TSPU timeout rotation
+	Carrier                 CarrierMode `json:"carrier,omitempty"`                   // Optional carrier override (e.g. "xhttp" for CDN tier)
+	XHTTPPath               string      `json:"xhttp_path,omitempty"`                // Optional XHTTP base path (default "/api/v2/xhttp")
+	XHTTPDownHost           string      `json:"xhttp_down_host,omitempty"`           // Optional separate download host for XHTTP split-path
+	XHTTPDialIP             string      `json:"xhttp_dial_ip,omitempty"`             // Optional clean CDN edge IP override for XHTTP
+	XHTTPInsecureSkipVerify bool        `json:"xhttp_insecure_test,omitempty"`       // Test-only local self-signed CDN mock flag
+}
+
+// StealthProfile selects the Anti-ML traffic shaping budget.
+const (
+	StealthBalanced = "balanced"  // <=15% BWO, 0 ms added delay (recommended default)
+	StealthDAITAMax = "daita-max" // <=2.4x BWO heavy defense against 1D-CNN/DF/Proteus
+)
+
+// DesyncMode presets select optional outer TLS ClientHello record fragmentation.
+const (
+	DesyncPresetAuto       = ""                        // Auto: clean start, fast torst + StallBreaker auto-escalation
+	DesyncPresetTLSRecSoft = reality.DesyncTLSRecSoft  // "tlsrec_soft": 3-4 non-micro TLS 1.3 record fragments with soft jitter
+	DesyncPresetTLSRec     = reality.DesyncTLSRec      // "tlsrec": 2-record TLS split inside SNI
+)
+
+// DefaultTCPPort is the default Aether listener port (443 for clean HTTPS/Reality parity).
+const DefaultTCPPort = 443
+
+// NormalizeStealthProfile maps user/config input to a canonical stealth profile name.
+func NormalizeStealthProfile(p string) string {
+	switch strings.ToLower(strings.TrimSpace(p)) {
+	case StealthDAITAMax, "daita", "max", "paranoid":
+		return StealthDAITAMax
+	default:
+		return StealthBalanced
+	}
+}
+
+// NormalizeDesyncMode maps user/config desync mode input to canonical values:
+// "" (auto), "tlsrec_soft", or "tlsrec".
+func NormalizeDesyncMode(m string) string {
+	switch strings.ToLower(strings.TrimSpace(m)) {
+	case DesyncPresetTLSRecSoft, "soft", "soft_frag", "frag":
+		return DesyncPresetTLSRecSoft
+	case DesyncPresetTLSRec:
+		return DesyncPresetTLSRec
+	default:
+		return DesyncPresetAuto
+	}
+}
+
+func defaultSNIFromDonor() string {
+	donor := strings.TrimSpace(reality.DefaultDonor)
+	if donor == "" {
+		return "github.com"
+	}
+	if host, _, err := net.SplitHostPort(donor); err == nil && host != "" {
+		return host
+	}
+	return donor
+}
+
+// Config holds complete connection parameters shareable via JSON or `aether://` URI.
+type Config struct {
+	Name            string      `json:"name"`
+	ServerHost      string      `json:"host"`
+	TCPPort         int         `json:"tcp_port"`                    // Unified HTTPS/Huma/Bootstrap/Signaling TCP port (default 443; explicit overrides e.g. 8443 honored)
+	QUICPort        int         `json:"quic_port"`                   // MASQUE QUIC UDP port (default 443)
+	RTCPort         int         `json:"rtc_port"`                    // Obscura-RTP WebRTC UDP port (default 8444)
+	PSK             string      `json:"psk"`                         // Pre-shared key (>=128-bit entropy required)
+	ServerStaticPub string      `json:"server_static_pub,omitempty"` // Base64url 32-byte server X25519 static public key (AUD-08, URI query spub=...)
+	ServerCertPin   string      `json:"cert_pin,omitempty"`          // SHA-256 hex/base64url pin of outer Reality TLS cert (AUD-01, URI query certpin=...)
+	ShortID         string      `json:"short_id,omitempty"`          // Optional 16-hex-char (8-byte) per-user Reality ShortID / UserID (M-01 / Phase A, URI query shortid=...)
+	MultiUserAuth   bool        `json:"user_auth,omitempty"`         // Use v8.0 O(1) masked-UserID per-user authentication (URI query uauth=1)
+	SNI             string      `json:"sni"`                         // Outer TLS SNI (Chrome 133+ ALPS 17613)
+	QUICSNI         string      `json:"quic_sni"`                    // Inner QUIC SNI
+	AltSNIs         []string    `json:"alt_snis,omitempty"`          // Alternate SNIs for StallBreaker escalation
+	DonorAuto       bool        `json:"donor_auto,omitempty"`        // Enable automatic nearby TLS 1.3+H2 donor selection
+	StealthProfile  string      `json:"stealth_profile,omitempty"`   // "balanced" (default) | "daita-max"
+	DesyncMode      string      `json:"desync_mode,omitempty"`       // ""/"auto" (default) | "tlsrec_soft" | "tlsrec"
+	OuterPQ         bool        `json:"outer_pq,omitempty"`          // Opt-in outer X25519MLKEM768 ClientHello (~1750B 2-seg); default false (~517B 1-seg X25519 + full inner HLX8 ML-KEM-768, immune to 3-strike PQ TSPU blackhole!)
+	Carrier         CarrierMode `json:"carrier"`                     // auto | helix | anytls | obscura | huma | masque
+	SocksAddr       string      `json:"socks_addr"`                  // Local SOCKS5 listen address (default 127.0.0.1:10808)
+	HTTPAddr        string      `json:"http_addr"`                   // Local HTTP CONNECT proxy address (default 127.0.0.1:10809)
+	UDPRelay                bool             `json:"udp_relay"`                           // Enable UDP-over-Helix relay (CmdRelayUDP 0x06, default true)
+	UDPFastPath             bool             `json:"udp_fast_path,omitempty"`             // Phase C: Enable lightweight stateless UDP-Sidecar fast-path (LWO/CPS + GF256 FEC)
+	UDPSidecarPort          int              `json:"udp_sidecar_port,omitempty"`          // Phase C: Server UDP-Sidecar port (defaults to TCPPort when 0)
+	UDPBulkPacingMbps       int              `json:"udp_bulk_mbps,omitempty"`             // Phase C: Optional Brutal-like UDP bulk pacing target Mbps (0 = datagram-only fast-path)
+	XHTTPPath               string           `json:"xhttp_path,omitempty"`                // Phase D: CDN XHTTP base path (default "/api/v2/xhttp")
+	XHTTPDownHost           string           `json:"xhttp_down_host,omitempty"`           // Phase D: Optional separate CDN download host (split-path)
+	XHTTPDialIP             string           `json:"xhttp_dial_ip,omitempty"`             // Phase D: Optional clean CDN edge IP override
+	XHTTPInsecureSkipVerify bool             `json:"xhttp_insecure_test,omitempty"`       // Phase D: Test-only local self-signed CDN mock flag
+	Endpoints               []EndpointConfig `json:"endpoints,omitempty"`                 // Phase B: Multi-server failover pool (Direct -> CDN -> RU-Bridge)
+	ExitStaticPub           string           `json:"exit_static_pub,omitempty"`           // Phase B: E2E Exit static pubkey when dialing via a Zero-Trust RU-Bridge
+	ExitPSK                 string           `json:"exit_psk,omitempty"`                  // Phase B: E2E Exit PSK when dialing via a Zero-Trust RU-Bridge
+	SplitTunnel             bool             `json:"split_tunnel,omitempty"`              // Lightweight Split Tunneling: RU domains & LAN bypass VPN directly
+	DirectDomains   []string    `json:"direct_domains,omitempty"`    // Optional custom direct domains/IPs/CIDRs
+	ProxyDomains    []string    `json:"proxy_domains,omitempty"`     // Optional custom force-proxy domains/IPs/CIDRs (override direct)
+	WATMPath        string      `json:"watm_path,omitempty"`         // Optional WATER .wasm transport plugin path
+	VideoFPSPkt     int         `json:"video_ppf,omitempty"`         // Obscura-RTP packets per 33ms frame (default 5)
+}
+
+func DefaultConfig(host, psk string) Config {
+	sni := defaultSNIFromDonor()
+	return Config{
+		Name:           "Aether Server",
+		ServerHost:     host,
+		TCPPort:        DefaultTCPPort,
+		QUICPort:       DefaultTCPPort,
+		RTCPort:        8444,
+		PSK:            psk,
+		SNI:            sni,
+		QUICSNI:        sni,
+		StealthProfile: StealthBalanced,
+		Carrier:        CarrierAuto,
+		SocksAddr:      "127.0.0.1:10808",
+		HTTPAddr:       "127.0.0.1:10809",
+		UDPRelay:       true,
+		VideoFPSPkt:    5,
+	}
+}
+
+// ToURI encodes Config into a portable `aether://<base64url>[?spub=...&certpin=...&stealth=...]` shareable link.
+func (c Config) ToURI() string {
+	c.StealthProfile = NormalizeStealthProfile(c.StealthProfile)
+	c.DesyncMode = NormalizeDesyncMode(c.DesyncMode)
+	b, _ := json.Marshal(c)
+	out := "aether://" + base64.RawURLEncoding.EncodeToString(b)
+	q := url.Values{}
+	if strings.TrimSpace(c.ServerStaticPub) != "" {
+		q.Set("spub", strings.TrimSpace(c.ServerStaticPub))
+	}
+	if strings.TrimSpace(c.ServerCertPin) != "" {
+		q.Set("certpin", strings.TrimSpace(c.ServerCertPin))
+	}
+	if strings.TrimSpace(c.ShortID) != "" {
+		q.Set("shortid", strings.TrimSpace(c.ShortID))
+	}
+	if c.MultiUserAuth {
+		q.Set("uauth", "1")
+	}
+	if c.StealthProfile != "" {
+		q.Set("stealth", c.StealthProfile)
+	}
+	if c.DesyncMode != "" {
+		q.Set("desync", c.DesyncMode)
+	}
+	if c.OuterPQ {
+		q.Set("outer_pq", "1")
+	}
+	if c.DonorAuto {
+		q.Set("donor_auto", "1")
+	}
+	if c.SplitTunnel {
+		q.Set("split", "1")
+	}
+	if c.UDPRelay {
+		q.Set("udp", "1")
+	} else {
+		q.Set("udp", "0")
+	}
+	if c.UDPFastPath {
+		q.Set("udp_fast", "1")
+	}
+	if c.UDPBulkPacingMbps > 0 {
+		q.Set("udp_bulk", strconv.Itoa(c.UDPBulkPacingMbps))
+	}
+	if c.XHTTPPath != "" {
+		q.Set("xhttp_path", c.XHTTPPath)
+	}
+	if len(q) > 0 {
+		out += "?" + q.Encode()
+	}
+	return out
+}
+
+// EffectiveExitStaticPub returns the E2E Exit server static public key (ExitStaticPub for bridges, else ServerStaticPub).
+func (ep EndpointConfig) EffectiveExitStaticPub(base Config) string {
+	if s := strings.TrimSpace(ep.ExitStaticPub); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(ep.ServerStaticPub); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(base.ExitStaticPub); s != "" {
+		return s
+	}
+	return strings.TrimSpace(base.ServerStaticPub)
+}
+
+// EffectiveExitPSK returns the E2E Exit user secret / PSK (ExitPSK for bridges, else PSK).
+func (ep EndpointConfig) EffectiveExitPSK(base Config) string {
+	if s := strings.TrimSpace(ep.ExitPSK); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(ep.PSK); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(base.ExitPSK); s != "" {
+		return s
+	}
+	return strings.TrimSpace(base.PSK)
+}
+
+// NormalizedEndpoints returns a tier-sorted slice of EndpointConfig (Stage 1 direct -> Stage 2 cdn -> Stage 3 bridge).
+// Always contains at least one endpoint (synthesized from top-level Config fields when Endpoints is empty).
+func (c Config) NormalizedEndpoints() []EndpointConfig {
+	if len(c.Endpoints) == 0 {
+		tier := TierDirect
+		if c.Carrier == CarrierXHTTP {
+			tier = TierCDN
+		} else if strings.TrimSpace(c.ExitStaticPub) != "" || strings.TrimSpace(c.ExitPSK) != "" {
+			tier = TierBridge
+		}
+		name := c.Name
+		if name == "" {
+			name = c.ServerHost
+		}
+		return []EndpointConfig{{
+			Name:                    name,
+			Tier:                    tier,
+			Priority:                0,
+			ServerHost:              c.ServerHost,
+			TCPPort:                 c.TCPPort,
+			UDPPort:                 c.UDPSidecarPort,
+			PSK:                     c.PSK,
+			ShortID:                 c.ShortID,
+			MultiUserAuth:           c.MultiUserAuth,
+			ServerStaticPub:         c.ServerStaticPub,
+			ServerCertPin:           c.ServerCertPin,
+			ExitStaticPub:           c.ExitStaticPub,
+			ExitPSK:                 c.ExitPSK,
+			SNI:                     c.SNI,
+			AltSNIs:                 append([]string(nil), c.AltSNIs...),
+			Carrier:                 c.Carrier,
+			XHTTPPath:               c.XHTTPPath,
+			XHTTPDownHost:           c.XHTTPDownHost,
+			XHTTPDialIP:             c.XHTTPDialIP,
+			XHTTPInsecureSkipVerify: c.XHTTPInsecureSkipVerify,
+		}}
+	}
+
+	out := make([]EndpointConfig, 0, len(c.Endpoints))
+	for i, ep := range c.Endpoints {
+		if strings.TrimSpace(ep.ServerHost) == "" {
+			continue
+		}
+		if ep.TCPPort == 0 {
+			ep.TCPPort = c.TCPPort
+			if ep.TCPPort == 0 {
+				ep.TCPPort = DefaultTCPPort
+			}
+		}
+		if ep.UDPPort == 0 {
+			ep.UDPPort = c.UDPSidecarPort
+		}
+		if ep.PSK == "" {
+			ep.PSK = c.PSK
+		}
+		if ep.ShortID == "" && ep.PSK == c.PSK {
+			ep.ShortID = c.ShortID
+			if !ep.MultiUserAuth {
+				ep.MultiUserAuth = c.MultiUserAuth
+			}
+		}
+		if ep.SNI == "" {
+			ep.SNI = c.SNI
+			if ep.SNI == "" {
+				ep.SNI = defaultSNIFromDonor()
+			}
+		}
+		if len(ep.AltSNIs) == 0 && len(c.AltSNIs) > 0 {
+			ep.AltSNIs = append([]string(nil), c.AltSNIs...)
+		}
+		if ep.Tier == "" {
+			if ep.Carrier == CarrierXHTTP {
+				ep.Tier = TierCDN
+			} else if strings.TrimSpace(ep.ExitStaticPub) != "" || strings.TrimSpace(ep.ExitPSK) != "" {
+				ep.Tier = TierBridge
+			} else {
+				ep.Tier = TierDirect
+			}
+		} else {
+			ep.Tier = NormalizeTier(ep.Tier)
+		}
+		if ep.Name == "" {
+			ep.Name = fmt.Sprintf("%s-%d(%s)", ep.Tier, i+1, ep.ServerHost)
+		}
+		if ep.Carrier == "" {
+			if ep.Tier == TierCDN {
+				ep.Carrier = CarrierXHTTP
+			} else {
+				ep.Carrier = c.Carrier
+			}
+		}
+		if ep.XHTTPPath == "" {
+			ep.XHTTPPath = c.XHTTPPath
+		}
+		if ep.XHTTPDownHost == "" {
+			ep.XHTTPDownHost = c.XHTTPDownHost
+		}
+		if ep.XHTTPDialIP == "" {
+			ep.XHTTPDialIP = c.XHTTPDialIP
+		}
+		if !ep.XHTTPInsecureSkipVerify {
+			ep.XHTTPInsecureSkipVerify = c.XHTTPInsecureSkipVerify
+		}
+		out = append(out, ep)
+	}
+	if len(out) == 0 {
+		base := c
+		base.Endpoints = nil
+		return base.NormalizedEndpoints()
+	}
+	// Stable insertion sort by (TierRank, Priority)
+	for i := 1; i < len(out); i++ {
+		cur := out[i]
+		j := i - 1
+		for j >= 0 {
+			rJ, rC := TierRank(out[j].Tier), TierRank(cur.Tier)
+			if rJ > rC || (rJ == rC && out[j].Priority > cur.Priority) {
+				out[j+1] = out[j]
+				j--
+			} else {
+				break
+			}
+		}
+		out[j+1] = cur
+	}
+	return out
+}
+
+// ConfigForEndpoint returns a copy of Config materialized for dialing one specific EndpointConfig.
+func (c Config) ConfigForEndpoint(ep EndpointConfig) Config {
+	out := c
+	out.ServerHost = ep.ServerHost
+	if ep.TCPPort > 0 {
+		out.TCPPort = ep.TCPPort
+	}
+	if ep.UDPPort > 0 {
+		out.UDPSidecarPort = ep.UDPPort
+	}
+	if ep.PSK != "" {
+		out.PSK = ep.PSK
+	}
+	out.ShortID = ep.ShortID
+	out.MultiUserAuth = ep.MultiUserAuth
+	out.ServerStaticPub = ep.ServerStaticPub
+	out.ServerCertPin = ep.ServerCertPin
+	out.ExitStaticPub = ep.ExitStaticPub
+	out.ExitPSK = ep.ExitPSK
+	if ep.SNI != "" {
+		out.SNI = ep.SNI
+		out.QUICSNI = ep.SNI
+	}
+	if len(ep.AltSNIs) > 0 {
+		out.AltSNIs = append([]string(nil), ep.AltSNIs...)
+	}
+	if ep.Carrier != "" {
+		out.Carrier = ep.Carrier
+	}
+	if ep.XHTTPPath != "" {
+		out.XHTTPPath = ep.XHTTPPath
+	}
+	if ep.XHTTPDownHost != "" {
+		out.XHTTPDownHost = ep.XHTTPDownHost
+	}
+	if ep.XHTTPDialIP != "" {
+		out.XHTTPDialIP = ep.XHTTPDialIP
+	}
+	out.XHTTPInsecureSkipVerify = ep.XHTTPInsecureSkipVerify
+	return out
+}
+
+// ParseURI decodes an `aether://...` or `aether-pool://...` string (or newline-separated list of URIs,
+// or URL-style `aether://psk@host:port?...`, or raw JSON object) into Config.
+func ParseURI(raw string) (Config, error) {
+	raw = strings.TrimSpace(raw)
+	// Multi-line URI pool convenience: paste 2+ aether:// URIs separated by newlines -> Endpoints[]!
+	if strings.Contains(raw, "\n") && !strings.HasPrefix(raw, "{") {
+		var parsed []Config
+		for _, line := range strings.Split(raw, "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			c, err := ParseURI(line)
+			if err != nil {
+				return Config{}, fmt.Errorf("multi-uri line %d: %w", len(parsed)+1, err)
+			}
+			parsed = append(parsed, c)
+		}
+		if len(parsed) == 0 {
+			return Config{}, errors.New("empty multi-uri input")
+		}
+		if len(parsed) == 1 {
+			return parsed[0], nil
+		}
+		base := parsed[0]
+		base.Endpoints = nil
+		for i, c := range parsed {
+			eps := c.NormalizedEndpoints()
+			for _, ep := range eps {
+				if ep.Priority == 0 {
+					ep.Priority = i
+				}
+				base.Endpoints = append(base.Endpoints, ep)
+			}
+		}
+		return base, nil
+	}
+
+	var (
+		// Default UDPRelay to true when omitted from legacy JSON or URL-style URIs;
+		// explicit `"udp_relay": false` or `?udp=0` overrides this to false.
+		cfg   = Config{UDPRelay: true}
+		query url.Values
+	)
+
+	if strings.HasPrefix(raw, "aether://") || strings.HasPrefix(raw, "aether-pool://") {
+		rest := strings.TrimPrefix(strings.TrimPrefix(raw, "aether-pool://"), "aether://")
+		// Strip optional #fragment
+		if fragIdx := strings.IndexByte(rest, '#'); fragIdx >= 0 {
+			rest = rest[:fragIdx]
+		}
+		if qIdx := strings.IndexByte(rest, '?'); qIdx >= 0 {
+			var qerr error
+			query, qerr = url.ParseQuery(rest[qIdx+1:])
+			if qerr != nil {
+				return Config{}, fmt.Errorf("invalid aether:// query: %w", qerr)
+			}
+			rest = rest[:qIdx]
+		}
+		rest = strings.TrimSuffix(rest, "/")
+
+		if strings.Contains(rest, "@") {
+			// URL-style: aether://<psk>@<host>[:<port>]?sni=...&spub=...&certpin=...
+			u, err := url.Parse("aether://" + rest)
+			if err != nil {
+				return Config{}, fmt.Errorf("invalid aether:// url: %w", err)
+			}
+			cfg.ServerHost = u.Hostname()
+			if u.User != nil {
+				cfg.PSK = u.User.Username()
+			}
+			if p := u.Port(); p != "" {
+				port, perr := strconv.Atoi(p)
+				if perr != nil || port < 1 || port > 65535 {
+					return Config{}, fmt.Errorf("invalid aether:// port %q", p)
+				}
+				cfg.TCPPort = port
+			}
+		} else {
+			data, err := base64.RawURLEncoding.DecodeString(rest)
+			if err != nil {
+				data, err = base64.URLEncoding.DecodeString(rest)
+				if err != nil {
+					return Config{}, fmt.Errorf("invalid aether:// base64: %w", err)
+				}
+			}
+			if err := json.Unmarshal(data, &cfg); err != nil {
+				return Config{}, fmt.Errorf("invalid config json: %w", err)
+			}
+		}
+	} else {
+		if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+			return Config{}, fmt.Errorf("invalid config json: %w", err)
+		}
+	}
+
+	// Merge optional URI query parameters (spub, certpin, stealth, sni, donor_auto, carrier, alt_snis)
+	if len(query) > 0 {
+		if v := strings.TrimSpace(query.Get("spub")); v != "" {
+			cfg.ServerStaticPub = v
+		}
+		if v := strings.TrimSpace(query.Get("certpin")); v != "" {
+			cfg.ServerCertPin = v
+		}
+		if v := strings.TrimSpace(query.Get("shortid")); v != "" {
+			cfg.ShortID = v
+		} else if v := strings.TrimSpace(query.Get("short_id")); v != "" {
+			cfg.ShortID = v
+		}
+		if v := strings.TrimSpace(query.Get("uauth")); v != "" {
+			cfg.MultiUserAuth = v == "1" || strings.EqualFold(v, "true")
+		} else if v := strings.TrimSpace(query.Get("user_auth")); v != "" {
+			cfg.MultiUserAuth = v == "1" || strings.EqualFold(v, "true")
+		}
+		if v := strings.TrimSpace(query.Get("stealth")); v != "" {
+			cfg.StealthProfile = NormalizeStealthProfile(v)
+		} else if v := strings.TrimSpace(query.Get("profile")); v != "" {
+			cfg.StealthProfile = NormalizeStealthProfile(v)
+		}
+		if v := strings.TrimSpace(query.Get("sni")); v != "" {
+			cfg.SNI = v
+		}
+		if v := strings.TrimSpace(query.Get("carrier")); v != "" {
+			cfg.Carrier = CarrierMode(strings.ToLower(v))
+		}
+		if v := strings.TrimSpace(query.Get("donor_auto")); v == "1" || strings.EqualFold(v, "true") {
+			cfg.DonorAuto = true
+		}
+		if v := strings.TrimSpace(query.Get("split")); v != "" {
+			cfg.SplitTunnel = v == "1" || strings.EqualFold(v, "true")
+		} else if v := strings.TrimSpace(query.Get("split_tunnel")); v != "" {
+			cfg.SplitTunnel = v == "1" || strings.EqualFold(v, "true")
+		}
+		if v := strings.TrimSpace(query.Get("udp")); v != "" {
+			cfg.UDPRelay = v == "1" || strings.EqualFold(v, "true")
+		} else if v := strings.TrimSpace(query.Get("udp_relay")); v != "" {
+			cfg.UDPRelay = v == "1" || strings.EqualFold(v, "true")
+		}
+		if v := strings.TrimSpace(query.Get("udp_fast")); v != "" {
+			cfg.UDPFastPath = v == "1" || strings.EqualFold(v, "true")
+		}
+		if v := strings.TrimSpace(query.Get("udp_bulk")); v != "" {
+			if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+				cfg.UDPBulkPacingMbps = n
+			}
+		}
+		if v := strings.TrimSpace(query.Get("xhttp_path")); v != "" {
+			cfg.XHTTPPath = v
+		}
+		if v := strings.TrimSpace(query.Get("desync")); v != "" {
+			cfg.DesyncMode = NormalizeDesyncMode(v)
+		} else if v := strings.TrimSpace(query.Get("desync_mode")); v != "" {
+			cfg.DesyncMode = NormalizeDesyncMode(v)
+		}
+		if v := strings.TrimSpace(query.Get("outer_pq")); v != "" {
+			cfg.OuterPQ = v == "1" || strings.EqualFold(v, "true")
+		}
+		if v := strings.TrimSpace(query.Get("alt_snis")); v != "" {
+			parts := strings.Split(v, ",")
+			cfg.AltSNIs = cfg.AltSNIs[:0]
+			for _, part := range parts {
+				if p := strings.TrimSpace(part); p != "" {
+					cfg.AltSNIs = append(cfg.AltSNIs, p)
+				}
+			}
+		}
+	}
+
+	if cfg.ServerHost == "" && len(cfg.Endpoints) > 0 {
+		first := cfg.NormalizedEndpoints()[0]
+		cfg.ServerHost = first.ServerHost
+		if cfg.TCPPort == 0 {
+			cfg.TCPPort = first.TCPPort
+		}
+		if cfg.PSK == "" {
+			cfg.PSK = first.PSK
+		}
+		if cfg.SNI == "" {
+			cfg.SNI = first.SNI
+		}
+		if cfg.ServerStaticPub == "" {
+			cfg.ServerStaticPub = first.ServerStaticPub
+		}
+		if cfg.ServerCertPin == "" {
+			cfg.ServerCertPin = first.ServerCertPin
+		}
+	}
+	if cfg.ServerHost == "" {
+		return Config{}, fmt.Errorf("missing server host")
+	}
+	if cfg.TCPPort == 0 {
+		cfg.TCPPort = DefaultTCPPort
+	}
+	if cfg.QUICPort == 0 {
+		cfg.QUICPort = cfg.TCPPort
+	}
+	if cfg.RTCPort == 0 {
+		if cfg.TCPPort == DefaultTCPPort {
+			cfg.RTCPort = 8444
+		} else {
+			cfg.RTCPort = cfg.TCPPort + 1
+		}
+	}
+	if cfg.SNI == "" {
+		cfg.SNI = defaultSNIFromDonor()
+	}
+	if cfg.QUICSNI == "" {
+		cfg.QUICSNI = cfg.SNI
+	}
+	cfg.StealthProfile = NormalizeStealthProfile(cfg.StealthProfile)
+	cfg.DesyncMode = NormalizeDesyncMode(cfg.DesyncMode)
+	if cfg.Carrier == "" {
+		cfg.Carrier = CarrierAuto
+	}
+	if cfg.SocksAddr == "" {
+		cfg.SocksAddr = "127.0.0.1:10808"
+	}
+	if cfg.HTTPAddr == "" {
+		cfg.HTTPAddr = "127.0.0.1:10809"
+	}
+	if cfg.VideoFPSPkt <= 0 {
+		cfg.VideoFPSPkt = 5
+	}
+	return cfg, nil
+}
+
+// DecodeKey32 decodes a 32-byte key/seed/pin from base64url (raw or standard) or 64-char hex
+// (tolerating an optional "sha256:" prefix and colon separators).
+func DecodeKey32(raw string) ([]byte, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, nil
+	}
+	s = strings.TrimPrefix(s, "sha256:")
+	s = strings.TrimPrefix(s, "SHA256:")
+	cleanHex := strings.ReplaceAll(s, ":", "")
+	if len(cleanHex) == 64 {
+		if b, err := hex.DecodeString(cleanHex); err == nil && len(b) == 32 {
+			return b, nil
+		}
+	}
+	for _, enc := range []*base64.Encoding{
+		base64.RawURLEncoding,
+		base64.URLEncoding,
+		base64.RawStdEncoding,
+		base64.StdEncoding,
+	} {
+		if b, err := enc.DecodeString(s); err == nil && len(b) == 32 {
+			return b, nil
+		}
+	}
+	return nil, fmt.Errorf("expected 32-byte hex or base64url key/pin")
+}
+
+// IsCronetEligible returns true ONLY when cfg targets a WebPKI domain/CDN endpoint
+// suitable for Android's system-CA Cronet (HttpEngine) carrier.
+// Raw IP literals (e.g. 2.26.137.58) and self-signed Reality servers (with cert_pin set in
+// non-explicit modes) are strictly rejected so Cronet never leaks raw-IP SNI, triggers CA
+// errors, or wastes Happy Eyeballs slot 1 (CODE-P0-06).
+func IsCronetEligible(cfg Config) bool {
+	host := strings.TrimSpace(cfg.ServerHost)
+	if host == "" {
+		return false
+	}
+	cleanHost := strings.Trim(host, "[]")
+	if net.ParseIP(cleanHost) != nil {
+		return false
+	}
+	lower := strings.ToLower(cleanHost)
+	if lower == "localhost" || strings.HasSuffix(lower, ".local") || strings.HasSuffix(lower, ".internal") {
+		return false
+	}
+	if !strings.Contains(cleanHost, ".") {
+		return false
+	}
+	if strings.EqualFold(string(cfg.Carrier), string(CarrierCronet)) {
+		return true
+	}
+	if strings.TrimSpace(cfg.ServerCertPin) != "" {
+		return false
+	}
+	return true
+}
+
+// EncodeKey32 encodes a 32-byte key/seed/pin as compact unpadded base64url.
+func EncodeKey32(b []byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+// ParseShortID parses an optional 16-hex-char (8-byte) Reality ShortID.
+// Empty input returns the default all-zero [8]byte{} with nil error.
+func ParseShortID(raw string) ([8]byte, error) {
+	var out [8]byte
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return out, nil
+	}
+	if len(s) != 16 {
+		return out, fmt.Errorf("invalid short_id: expected 16 hex chars (8 bytes), got %d chars", len(s))
+	}
+	b, err := hex.DecodeString(s)
+	if err != nil || len(b) != 8 {
+		return out, fmt.Errorf("invalid short_id: must be 16 hexadecimal characters")
+	}
+	copy(out[:], b)
+	return out, nil
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isAllHex(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isHex {
+			return false
+		}
+	}
+	return true
+}
+
+func isPeriodicString(s string) bool {
+	n := len(s)
+	for p := 1; p <= n/2; p++ {
+		if n%p != 0 && p > 8 {
+			continue
+		}
+		match := true
+		for i := p; i < n; i++ {
+			if s[i] != s[i%p] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+func isMostlySequential(s string) bool {
+	if len(s) < 2 {
+		return false
+	}
+	seq := 0
+	for i := 1; i < len(s); i++ {
+		d := int(s[i]) - int(s[i-1])
+		if d >= -1 && d <= 1 {
+			seq++
+		}
+	}
+	return seq*4 >= (len(s)-1)*3
+}
+
+// ValidatePSK enforces a minimum 128-bit entropy floor on Pre-Shared Keys (M-01 / OC-02),
+// rejecting empty, short (<16 raw bytes or <32 hex chars), repetitive, or low-entropy strings.
+func ValidatePSK(psk string) error {
+	s := strings.TrimSpace(psk)
+	if s == "" {
+		return errors.New("psk is required")
+	}
+	if len(s) < 16 {
+		return fmt.Errorf("psk too short (%d bytes): minimum 16 bytes (128-bit entropy) required", len(s))
+	}
+	if isAllDigits(s) {
+		if len(s) < 39 {
+			return fmt.Errorf("numeric psk has <128 bits entropy (%d digits; need >= 39)", len(s))
+		}
+	} else if isAllHex(s) {
+		if len(s) < 32 {
+			return fmt.Errorf("hex psk too short (%d hex chars = %d bits; need >= 32 hex chars / 128 bits)", len(s), len(s)*4)
+		}
+	}
+	var freq [256]int
+	unique := 0
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if freq[b] == 0 {
+			unique++
+		}
+		freq[b]++
+	}
+	if unique < 8 {
+		return fmt.Errorf("psk entropy too low (%d distinct characters; need >= 8)", unique)
+	}
+	if isPeriodicString(s) {
+		return errors.New("psk entropy too low (repetitive pattern)")
+	}
+	if isMostlySequential(s) {
+		return errors.New("psk entropy too low (sequential pattern)")
+	}
+	n := float64(len(s))
+	var shannon float64
+	for _, c := range freq {
+		if c == 0 {
+			continue
+		}
+		p := float64(c) / n
+		shannon -= p * math.Log2(p)
+	}
+	if shannon < 2.5 || shannon*n < 48.0 {
+		return fmt.Errorf("psk Shannon entropy too low (%.2f bits/byte, %.1f total)", shannon, shannon*n)
+	}
+	return nil
+}
+
+func isLoopbackTestHost(host string) bool {
+	h := strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
+	if h == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
+
+// ValidateConfig strictly validates connection parameters, PSK entropy (M-01),
+// ServerStaticPub/ServerCertPin formatting (M-18), and ShortID syntax.
+func ValidateConfig(cfg Config) error {
+	if strings.TrimSpace(cfg.ServerHost) == "" {
+		return errors.New("missing server host")
+	}
+	if cfg.TCPPort != 0 && (cfg.TCPPort < 1 || cfg.TCPPort > 65535) {
+		return fmt.Errorf("invalid tcp_port %d", cfg.TCPPort)
+	}
+	if err := ValidatePSK(cfg.PSK); err != nil {
+		return err
+	}
+	if _, err := ParseShortID(cfg.ShortID); err != nil {
+		return err
+	}
+	if _, _, err := validateServerPins(cfg); err != nil {
+		return err
+	}
+	return nil
+}

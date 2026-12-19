@@ -1,0 +1,25 @@
+{
+  "timestamp": "2026-12-17T17:21:58+10:00",
+  "platform": "windows/amd64",
+  "h2_port8443_ready_after_cooldown": true,
+  "water_v2_952b_ed25519_ok": true,
+  "engine_version": "5.1.0",
+  "helix_carrier": "direct×2",
+  "helix_legs": 2,
+  "helix_zero_rtt": 1,
+  "connect_ms": 9723,
+  "instagram_via_v51": "HTTP_429_0B_723ms",
+  "speed_1stream_mbps": 21.917950814906938,
+  "speed_4stream_mbps": 60.2546017750762,
+  "spqr_epochs": 3,
+  "sliding_rlc_recovered": 22,
+  "storm_p0_mirrored": 0,
+  "engine_logs": [
+    "[17:21:59] Self-Probe: testing Reality TCP/HTTPS (2.26.137.58:8443, SNI=github.com)...",
+    "[17:21:59] Self-Probe: testing Obscura-FEC WebRTC (:8444/udp)...",
+    "[17:22:01] Self-Probe: testing MASQUE + Two-Channel QUICstep (2.26.137.58:8443/udp)...",
+    "[17:22:08] Self-Probe done: TCP=true(604ms) MASQUE=false(0ms) Obscura=true(1433ms) -\u003e helix",
+    "[17:22:08] Aether-Helix v5.1 Cross-Protocol MultiPath ready (Kemeleon+AES-GCM+SlidingRLC+STORM+LinUCB+N1/SPQR via [direct], sid=fcea1da3, 839ms)",
+    "[17:22:08] Aether connected via [helix] | SOCKS5=127.0.0.1:19928 | HTTP=127.0.0.1:19929"
+  ]
+}

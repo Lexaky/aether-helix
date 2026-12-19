@@ -1,0 +1,387 @@
+{
+  "device": "cuda",
+  "elapsed_sec": 44.15,
+  "gate_passed": true,
+  "v4": {
+    "variant": "Helix v4.0",
+    "n_benign": 160,
+    "n_proxy": 200,
+    "avg_start4_bytes": 470.0,
+    "cheap_rules_0.1pct_fpr": {
+      "h3": {
+        "auc": 0.9442,
+        "auc_ci95": [
+          0.9095,
+          0.9763
+        ],
+        "tpr_pct": 13.5,
+        "tpr_ci95": [
+          8.53,
+          18.36
+        ]
+      },
+      "h4": {
+        "auc": 1.0,
+        "auc_ci95": [
+          1.0,
+          1.0
+        ],
+        "tpr_pct": 100.0,
+        "tpr_ci95": [
+          100.0,
+          100.0
+        ]
+      },
+      "h5": {
+        "auc": 1.0,
+        "auc_ci95": [
+          1.0,
+          1.0
+        ],
+        "tpr_pct": 100.0,
+        "tpr_ci95": [
+          100.0,
+          100.0
+        ]
+      },
+      "h24": {
+        "auc": 1.0,
+        "auc_ci95": [
+          1.0,
+          1.0
+        ],
+        "tpr_pct": 100.0,
+        "tpr_ci95": [
+          100.0,
+          100.0
+        ]
+      }
+    },
+    "wefde_mi_bits": {
+      "first_c2s_bits": 0.9931,
+      "first_s2c_bits": 0.9931,
+      "top5_mean_bits": 0.9931,
+      "max_feature_bits": 0.9931
+    },
+    "ml_1pct_fpr": {
+      "rf": {
+        "auc": 1.0,
+        "auc_ci95": [
+          1.0,
+          1.0
+        ],
+        "tpr_pct": 100.0,
+        "tpr_ci95": [
+          100.0,
+          100.0
+        ]
+      },
+      "gbdt": {
+        "auc": 1.0,
+        "auc_ci95": [
+          1.0,
+          1.0
+        ],
+        "tpr_pct": 100.0,
+        "tpr_ci95": [
+          100.0,
+          100.0
+        ]
+      },
+      "holdout_extratrees": {
+        "auc": 1.0,
+        "auc_ci95": [
+          1.0,
+          1.0
+        ],
+        "tpr_pct": 100.0,
+        "tpr_ci95": [
+          100.0,
+          100.0
+        ]
+      },
+      "holdout_mlp": {
+        "auc": 1.0,
+        "auc_ci95": [
+          1.0,
+          1.0
+        ],
+        "tpr_pct": 100.0,
+        "tpr_ci95": [
+          100.0,
+          100.0
+        ]
+      },
+      "holdout_1d_cnn": {
+        "auc": 1.0,
+        "auc_ci95": [
+          1.0,
+          1.0
+        ],
+        "tpr_pct": 100.0,
+        "tpr_ci95": [
+          100.0,
+          100.0
+        ]
+      }
+    }
+  },
+  "v51": {
+    "variant": "Helix v5.1 (Kemeleon + VarPad + BulkFix)",
+    "n_benign": 160,
+    "n_proxy": 200,
+    "avg_start4_bytes": 470.0,
+    "cheap_rules_0.1pct_fpr": {
+      "h3": {
+        "auc": 0.4791,
+        "auc_ci95": [
+          0.4453,
+          0.5118
+        ],
+        "tpr_pct": 0.0,
+        "tpr_ci95": [
+          0.0,
+          0.0
+        ]
+      },
+      "h4": {
+        "auc": 0.4862,
+        "auc_ci95": [
+          0.4612,
+          0.5085
+        ],
+        "tpr_pct": 0.0,
+        "tpr_ci95": [
+          0.0,
+          0.0
+        ]
+      },
+      "h5": {
+        "auc": 0.575,
+        "auc_ci95": [
+          0.5527,
+          0.5993
+        ],
+        "tpr_pct": 15.0,
+        "tpr_ci95": [
+          10.55,
+          19.86
+        ]
+      },
+      "h24": {
+        "auc": 0.5594,
+        "auc_ci95": [
+          0.5168,
+          0.6031
+        ],
+        "tpr_pct": 0.0,
+        "tpr_ci95": [
+          0.0,
+          0.0
+        ]
+      }
+    },
+    "wefde_mi_bits": {
+      "first_c2s_bits": 0.9931,
+      "first_s2c_bits": 0.9931,
+      "top5_mean_bits": 0.9931,
+      "max_feature_bits": 0.9931
+    },
+    "ml_1pct_fpr": {
+      "rf": {
+        "auc": 1.0,
+        "auc_ci95": [
+          1.0,
+          1.0
+        ],
+        "tpr_pct": 100.0,
+        "tpr_ci95": [
+          100.0,
+          100.0
+        ]
+      },
+      "gbdt": {
+        "auc": 1.0,
+        "auc_ci95": [
+          1.0,
+          1.0
+        ],
+        "tpr_pct": 100.0,
+        "tpr_ci95": [
+          100.0,
+          100.0
+        ]
+      },
+      "holdout_extratrees": {
+        "auc": 1.0,
+        "auc_ci95": [
+          1.0,
+          1.0
+        ],
+        "tpr_pct": 100.0,
+        "tpr_ci95": [
+          100.0,
+          100.0
+        ]
+      },
+      "holdout_mlp": {
+        "auc": 1.0,
+        "auc_ci95": [
+          1.0,
+          1.0
+        ],
+        "tpr_pct": 100.0,
+        "tpr_ci95": [
+          100.0,
+          100.0
+        ]
+      },
+      "holdout_1d_cnn": {
+        "auc": 1.0,
+        "auc_ci95": [
+          1.0,
+          1.0
+        ],
+        "tpr_pct": 100.0,
+        "tpr_ci95": [
+          100.0,
+          100.0
+        ]
+      }
+    }
+  },
+  "v60": {
+    "variant": "Helix v6.0 (N2 McEliece-96B + N3/N4 StreamHS + N11-N13 Morph)",
+    "n_benign": 160,
+    "n_proxy": 200,
+    "avg_start4_bytes": 471.0,
+    "cheap_rules_0.1pct_fpr": {
+      "h3": {
+        "auc": 0.4531,
+        "auc_ci95": [
+          0.4223,
+          0.4799
+        ],
+        "tpr_pct": 0.0,
+        "tpr_ci95": [
+          0.0,
+          0.0
+        ]
+      },
+      "h4": {
+        "auc": 0.4738,
+        "auc_ci95": [
+          0.4523,
+          0.4906
+        ],
+        "tpr_pct": 0.0,
+        "tpr_ci95": [
+          0.0,
+          0.0
+        ]
+      },
+      "h5": {
+        "auc": 0.5,
+        "auc_ci95": [
+          0.5,
+          0.5
+        ],
+        "tpr_pct": 0.0,
+        "tpr_ci95": [
+          0.0,
+          0.0
+        ]
+      },
+      "h24": {
+        "auc": 0.4534,
+        "auc_ci95": [
+          0.4223,
+          0.4799
+        ],
+        "tpr_pct": 0.0,
+        "tpr_ci95": [
+          0.0,
+          0.0
+        ]
+      }
+    },
+    "wefde_mi_bits": {
+      "first_c2s_bits": 0.2789,
+      "first_s2c_bits": 0.9931,
+      "top5_mean_bits": 0.9931,
+      "max_feature_bits": 0.9931
+    },
+    "ml_1pct_fpr": {
+      "rf": {
+        "auc": 1.0,
+        "auc_ci95": [
+          1.0,
+          1.0
+        ],
+        "tpr_pct": 100.0,
+        "tpr_ci95": [
+          100.0,
+          100.0
+        ]
+      },
+      "gbdt": {
+        "auc": 1.0,
+        "auc_ci95": [
+          1.0,
+          1.0
+        ],
+        "tpr_pct": 100.0,
+        "tpr_ci95": [
+          100.0,
+          100.0
+        ]
+      },
+      "holdout_extratrees": {
+        "auc": 1.0,
+        "auc_ci95": [
+          1.0,
+          1.0
+        ],
+        "tpr_pct": 100.0,
+        "tpr_ci95": [
+          100.0,
+          100.0
+        ]
+      },
+      "holdout_mlp": {
+        "auc": 0.9997,
+        "auc_ci95": [
+          0.999,
+          1.0
+        ],
+        "tpr_pct": 99.5,
+        "tpr_ci95": [
+          98.45,
+          100.0
+        ]
+      },
+      "holdout_1d_cnn": {
+        "auc": 1.0,
+        "auc_ci95": [
+          1.0,
+          1.0
+        ],
+        "tpr_pct": 100.0,
+        "tpr_ci95": [
+          100.0,
+          100.0
+        ]
+      }
+    }
+  },
+  "n3_n4_start_vs_mid": {
+    "v4.0_start_vs_mid_auc": 1.0,
+    "v5.1_start_vs_mid_auc": 1.0,
+    "v6.0_real_start_vs_mid_auc": 1.0
+  },
+  "n12_c2st": {
+    "c2st_auc": 0.6598,
+    "c2st_acc_pct": 64.06,
+    "n_per_class": 160
+  }
+}

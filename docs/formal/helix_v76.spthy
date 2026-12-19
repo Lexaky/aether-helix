@@ -1,0 +1,369 @@
+/* =============================================================================
+ * Aether-Helix v7.6 — Tamarin Prover Stateful Formal Verification Model
+ *
+ * Models the full stateful Aether-Helix v7.6 protocol:
+ *   1. Reality v7.6 ECDH-bound SessionID + AuthedCert (M-01 / OC-01 / OC-02)
+ *   2. Outer TLS 1.3 RFC 5705 EKM oracle with pq in {'1', '0'} + QuantumBreak()
+ *   3. HLX9 Canonical X-Wing Combiner (PQLint ePrint 2026/3182): explicitly binds
+ *      (ssPQ, ssEE, ssES, ctPQ, ekPQ, cliPub, srvPub, spub, cb, th)
+ *   4. HLC9-Compact Canonical EKM-bound init (strictly gated pq='1', M-06)
+ *   5. Stateful SPQR v2 PQ KEM epoch braid with epoch-MAC chaining + SessionMaster &
+ *      ResumptionSecret ratcheting + monotonic epoch guard (M-20 / CCS 2026 audit)
+ *   6. Conflux secondary-leg ComputeAttachTag authentication (M-19 / OC-04)
+ *
+ * Run: tamarin-prover --prove docs/formal/helix_v76.spthy
+ * ============================================================================= */
+
+theory HelixV76
+begin
+
+builtins: diffie-hellman, hashing, symmetric-encryption
+
+functions:
+    kem_pk/1,
+    kem_encap_ct/2,
+    kem_encap_ss/2,
+    kem_decap/2,
+    kdf/2,
+    kdf3/3,
+    kdf4/4,
+    kdf5/5,
+    aead_enc/4,
+    aead_dec/4,
+    attach_tag/4
+
+equations:
+    kem_decap(sk, kem_encap_ct(kem_pk(sk), r)) = kem_encap_ss(kem_pk(sk), r),
+    aead_dec(k, n, aead_enc(k, n, m, ad), ad) = m
+
+restriction Eq:
+    "All x y #i. Eq(x, y) @ i ==> x = y"
+
+restriction Neq:
+    "All x #i. Neq(x, x) @ i ==> F"
+
+restriction Once:
+    "All x #i #j. Once(x) @ i & Once(x) @ j ==> #i = #j"
+
+/* ---- 1. Identity & Corruption Oracles ---- */
+rule Setup_Identity:
+    [ Fr(~psk), Fr(~skS), Fr(~shortId) ]
+  --[ SetupDone(~psk, ~skS, 'g'^~skS), Once('identity_setup') ]->
+    [ !PSK(~psk),
+      !SrvStaticKey(~skS, 'g'^~skS),
+      !ShortID(~shortId),
+      Out('g'^~skS) ]
+
+rule Corrupt_PSK:
+    [ !PSK(~psk) ]
+  --[ RevealPSK() ]->
+    [ Out(~psk) ]
+
+rule Corrupt_SkS:
+    [ !SrvStaticKey(~skS, spub) ]
+  --[ RevealSkS() ]->
+    [ Out(~skS) ]
+
+/* ---- 2. Outer Reality v7.6: ECDH-Bound SessionID & AuthedCert (M-01 / Lemma 7) ---- */
+rule Reality_Client_Hello:
+    [ !SrvStaticKey(~skS, spub), !ShortID(~shortId), Fr(~e_c), Fr(~ch_rand), Fr(~ts) ]
+  --[ ClientRealityHello('g'^~e_c, ~ch_rand) ]->
+    [ Out(<'g'^~e_c, ~ch_rand,
+           aead_enc(kdf(spub^~e_c, ~ch_rand), ~ch_rand,
+                    <'v76', ~ts, ~shortId>, <'g'^~e_c, ~ch_rand>)>) ]
+
+rule Reality_Server_Verify_SID:
+    let
+        authKey = kdf(cli_ks^~skS, ch_rand)
+        pt      = aead_dec(authKey, ch_rand, sid_ct, <cli_ks, ch_rand>)
+    in
+    [ !SrvStaticKey(~skS, spub), !ShortID(~shortId),
+      In(<cli_ks, ch_rand, sid_ct>), Fr(~conn) ]
+  --[ Eq(pt, <'v76', ts, ~shortId>),
+      Once(<'reality_replay', ch_rand>),
+      AuthedCert(~conn, cli_ks, ch_rand) ]->
+    [ Out(~conn) ]
+
+/* ---- 3. Outer TLS 1.3 EKM Oracle (pq in {'1', '0'}) & QuantumBreak() ---- */
+rule OuterTLS_Establish_PQ:
+    [ Fr(~conn), Fr(~cb_pq) ]
+  --[ OuterTLSCreated(~conn, ~cb_pq, '1') ]->
+    [ !OuterTLSClient(~conn, ~cb_pq, '1'),
+      !OuterTLSServer(~conn, ~cb_pq, '1') ]
+
+rule OuterTLS_Establish_Classical:
+    [ Fr(~conn), Fr(~cb_cl) ]
+  --[ OuterTLSCreated(~conn, ~cb_cl, '0') ]->
+    [ !OuterTLSClient(~conn, ~cb_cl, '0'),
+      !OuterTLSServer(~conn, ~cb_cl, '0'),
+      !ClassicalCB(~conn, ~cb_cl) ]
+
+rule QuantumBreak_Classical:
+    [ !ClassicalCB(~conn, ~cb_cl), !SrvStaticKey(~skS, spub) ]
+  --[ QuantumBreak(~conn) ]->
+    [ Out(~cb_cl), Out(~skS) ]
+
+/* ---- 4A. HLC9-Compact Canonical (STRICTLY pq = '1', M-06 + PQLint) ---- */
+rule Client_HLC9_Init:
+    let
+        cliPub  = 'g'^~cliX
+        ssES    = spub^~cliX
+        cliAuth = kdf5(~psk, 'cli_auth_hlc9', cb, ssES, <cliPub, spub, ~cliNonce>)
+    in
+    [ !PSK(~psk), !SrvStaticKey(~skS, spub), !OuterTLSClient(conn, cb, '1'),
+      Fr(~cliX), Fr(~cliNonce), Fr(~sid) ]
+  --[ ClientInitHS('HLC9', '1', conn, cb, ~cliNonce) ]->
+    [ ClientHLC9Wait(conn, cb, '1', ~cliX, ~cliNonce, ~sid, ssES, cliAuth, spub),
+      Out(<'HLC9', ~cliNonce, cliPub, cliAuth>) ]
+
+rule Server_HLC9_Respond:
+    let
+        ssES    = cliPub^~skS
+        wantA   = kdf5(~psk, 'cli_auth_hlc9', cb, ssES, <cliPub, spub, cliNonce>)
+        srvPub  = 'g'^~srvX
+        ssEE    = cliPub^~srvX
+        th      = h(<'th_hlc9', cb, cliNonce, cliPub, cliAuth, ~srvNonce, srvPub>)
+        master  = kdf5(~psk, 'master_hlc9', cb, ssEE, <ssES, cliPub, srvPub, spub, th>)
+        k_c2s   = kdf3(master, 'c2s_hlc9', th)
+        k_s2c   = kdf3(master, 's2c_hlc9', th)
+        resSec  = kdf3(master, 'res_hlc9', th)
+        confirm = kdf4(master, 'cmt4_hlc9', k_c2s, <k_s2c, th>)
+        chain0  = kdf(master, 'spqr_chain_init')
+    in
+    [ !PSK(~psk), !SrvStaticKey(~skS, spub), !OuterTLSServer(conn, cb, '1'),
+      In(<'HLC9', cliNonce, cliPub, cliAuth>),
+      Fr(~srvX), Fr(~srvNonce), Fr(~legS) ]
+  --[ Eq(cliAuth, wantA),
+      Once(<'hs_replay', cliNonce>),
+      ServerAcceptHS('HLC9', '1', th, k_c2s, k_s2c, cb),
+      SessionKey('HLC9', '1', conn, k_c2s),
+      SessionKey('HLC9', '1', conn, k_s2c) ]->
+    [ ServerLegState(~legS, 'ep0', k_c2s, k_s2c, master, resSec, chain0),
+      !ServerSessionMaster(conn, cb, master),
+      Out(<~srvNonce, srvPub, confirm>) ]
+
+rule Client_HLC9_Confirm:
+    let
+        cliPub  = 'g'^~cliX
+        ssEE    = srvPub^~cliX
+        th      = h(<'th_hlc9', cb, ~cliNonce, cliPub, cliAuth, srvNonce, srvPub>)
+        master  = kdf5(~psk, 'master_hlc9', cb, ssEE, <ssES, cliPub, srvPub, spub, th>)
+        k_c2s   = kdf3(master, 'c2s_hlc9', th)
+        k_s2c   = kdf3(master, 's2c_hlc9', th)
+        resSec  = kdf3(master, 'res_hlc9', th)
+        wantC   = kdf4(master, 'cmt4_hlc9', k_c2s, <k_s2c, th>)
+        chain0  = kdf(master, 'spqr_chain_init')
+    in
+    [ !PSK(~psk),
+      ClientHLC9Wait(conn, cb, '1', ~cliX, ~cliNonce, ~sid, ssES, cliAuth, spub),
+      In(<srvNonce, srvPub, confirm>),
+      Fr(~legC) ]
+  --[ Eq(confirm, wantC),
+      ClientConfirmHS('HLC9', '1', th, k_c2s, k_s2c, cb),
+      SessionKey('HLC9', '1', conn, k_c2s),
+      SessionKey('HLC9', '1', conn, k_s2c) ]->
+    [ ClientLegState(~legC, 'ep0', k_c2s, k_s2c, master, resSec, chain0),
+      !ClientSessionMaster(~sid, conn, cb, master) ]
+
+/* ---- 4B. HLX9 Canonical Full X-Wing (PQLint: binds ctPQ, ekPQ, cliPub, srvPub, spub, cb, th) ---- */
+rule Client_HLX9_Init:
+    let
+        cliPub  = 'g'^~cliX
+        ekPQ    = kem_pk(~dkPQ)
+        ssES    = spub^~cliX
+        cliAuth = kdf5(~psk, 'cli_auth_hlx9', cb, ssES, <cliPub, spub, ekPQ, ~cliNonce>)
+    in
+    [ !PSK(~psk), !SrvStaticKey(~skS, spub), !OuterTLSClient(conn, cb, pq),
+      Fr(~cliX), Fr(~dkPQ), Fr(~cliNonce), Fr(~sid) ]
+  --[ ClientInitHS('HLX9', pq, conn, cb, ~cliNonce) ]->
+    [ ClientHLX9Wait(conn, cb, pq, ~cliX, ~dkPQ, ~cliNonce, ~sid, ssES, cliAuth, spub),
+      Out(<'HLX9', ~cliNonce, cliPub, ekPQ, cliAuth>) ]
+
+rule Server_HLX9_Respond:
+    let
+        ssES    = cliPub^~skS
+        wantA   = kdf5(~psk, 'cli_auth_hlx9', cb, ssES, <cliPub, spub, ekPQ, cliNonce>)
+        srvPub  = 'g'^~srvX
+        ssEE    = cliPub^~srvX
+        ctPQ    = kem_encap_ct(ekPQ, ~rPQ)
+        ssPQ    = kem_encap_ss(ekPQ, ~rPQ)
+        th      = h(<'th_hlx9', cb, cliNonce, cliPub, ekPQ, cliAuth, ~srvNonce, srvPub, ctPQ>)
+        xCtx    = <ctPQ, ekPQ, cliPub, srvPub, spub, cb, th>
+        master  = kdf5(~psk, 'xwing_master_hlx9', ssPQ, ssEE, <ssES, xCtx>)
+        k_c2s   = kdf3(master, 'c2s_hlx9', th)
+        k_s2c   = kdf3(master, 's2c_hlx9', th)
+        resSec  = kdf3(master, 'res_hlx9', th)
+        confirm = kdf4(master, 'cmt4_hlx9', k_c2s, <k_s2c, th>)
+        chain0  = kdf(master, 'spqr_chain_init')
+    in
+    [ !PSK(~psk), !SrvStaticKey(~skS, spub), !OuterTLSServer(conn, cb, pq),
+      In(<'HLX9', cliNonce, cliPub, ekPQ, cliAuth>),
+      Fr(~srvX), Fr(~srvNonce), Fr(~rPQ), Fr(~legS) ]
+  --[ Eq(cliAuth, wantA),
+      Once(<'hs_replay', cliNonce>),
+      ServerAcceptHS('HLX9', pq, th, k_c2s, k_s2c, cb),
+      SessionKey('HLX9', pq, conn, k_c2s),
+      SessionKey('HLX9', pq, conn, k_s2c) ]->
+    [ ServerLegState(~legS, 'ep0', k_c2s, k_s2c, master, resSec, chain0),
+      !ServerSessionMaster(conn, cb, master),
+      Out(<~srvNonce, srvPub, ctPQ, confirm>) ]
+
+rule Client_HLX9_Confirm:
+    let
+        cliPub  = 'g'^~cliX
+        ekPQ    = kem_pk(~dkPQ)
+        ssEE    = srvPub^~cliX
+        ssPQ    = kem_decap(~dkPQ, ctPQ)
+        th      = h(<'th_hlx9', cb, ~cliNonce, cliPub, ekPQ, cliAuth, srvNonce, srvPub, ctPQ>)
+        xCtx    = <ctPQ, ekPQ, cliPub, srvPub, spub, cb, th>
+        master  = kdf5(~psk, 'xwing_master_hlx9', ssPQ, ssEE, <ssES, xCtx>)
+        k_c2s   = kdf3(master, 'c2s_hlx9', th)
+        k_s2c   = kdf3(master, 's2c_hlx9', th)
+        resSec  = kdf3(master, 'res_hlx9', th)
+        wantC   = kdf4(master, 'cmt4_hlx9', k_c2s, <k_s2c, th>)
+        chain0  = kdf(master, 'spqr_chain_init')
+    in
+    [ !PSK(~psk),
+      ClientHLX9Wait(conn, cb, pq, ~cliX, ~dkPQ, ~cliNonce, ~sid, ssES, cliAuth, spub),
+      In(<srvNonce, srvPub, ctPQ, confirm>),
+      Fr(~legC) ]
+  --[ Eq(confirm, wantC),
+      ClientConfirmHS('HLX9', pq, th, k_c2s, k_s2c, cb),
+      SessionKey('HLX9', pq, conn, k_c2s),
+      SessionKey('HLX9', pq, conn, k_s2c) ]->
+    [ ClientLegState(~legC, 'ep0', k_c2s, k_s2c, master, resSec, chain0),
+      !ClientSessionMaster(~sid, conn, cb, master) ]
+
+/* ---- 5. Conflux Secondary-Leg Attach (M-19 / Lemma 6) ---- */
+rule Client_Conflux_Attach:
+    let tag = attach_tag(master, ~sid, ~attachNonce, cb) in
+    [ !ClientSessionMaster(~sid, conn, cb, master), Fr(~attachNonce) ]
+  --[ ClientCreateLeg(~sid, ~attachNonce, cb) ]->
+    [ Out(<'opAttachV2', ~sid, ~attachNonce, tag>) ]
+
+rule Server_Conflux_Attach:
+    let wantTag = attach_tag(master, sid, attachNonce, cb) in
+    [ !ServerSessionMaster(conn, cb, master),
+      In(<'opAttachV2', sid, attachNonce, gotTag>) ]
+  --[ Eq(gotTag, wantTag),
+      Once(<'attach_nonce', attachNonce>),
+      ServerAttachLeg(sid, attachNonce, cb) ]->
+    [ Out('opAttachOKV2') ]
+
+/* ---- 6. Stateful SPQR v2 Epoch Braid + Epoch-MAC + PCS Healing (M-20 / Lemma 5) ---- */
+rule Corrupt_Leg_State_Epoch_i:
+    [ ClientLegState(~legC, 'ep0', k_c2s, k_s2c, master, resSec, chain0) ]
+  --[ RevealState(~legC, 'ep0') ]->
+    [ ClientLegState(~legC, 'ep0_compromised', k_c2s, k_s2c, master, resSec, chain0),
+      Out(<k_c2s, k_s2c, master, resSec, chain0>) ]
+
+rule SPQR_Epoch_Heal_Client_Init:
+    [ ClientLegState(~legC, st, k_c2s, k_s2c, master, resSec, chain0),
+      Fr(~dk_ep1) ]
+  --[ SPQRClientStart(~legC, kem_pk(~dk_ep1)) ]->
+    [ ClientSPQRWait(~legC, ~dk_ep1, k_c2s, k_s2c, master, resSec, chain0),
+      Out(kem_pk(~dk_ep1)) ]
+
+rule SPQR_Epoch_Heal_Server_Encap:
+    let
+        ct1    = kem_encap_ct(ek1, ~r_ep1)
+        ss1    = kem_encap_ss(ek1, ~r_ep1)
+        epMac1 = kdf5(chain0, 'spqr_epoch_mac', 'ep1', h(ek1), <h(ct1), ss1>)
+        chain1 = kdf4(chain0, 'spqr_epoch_chain', 'ep1', <epMac1, ss1>)
+    in
+    [ ServerLegState(~legS, 'ep0', k_c2s, k_s2c, master, resSec, chain0),
+      In(ek1), Fr(~r_ep1) ]
+  --[ SPQRServerEncap(~legS, ek1, ct1) ]->
+    [ ServerSPQRPending(~legS, k_c2s, k_s2c, master, resSec, ss1, epMac1, chain1),
+      Out(ct1) ]
+
+rule SPQR_Epoch_Heal_Client_Ratchet:
+    let
+        ek1      = kem_pk(~dk_ep1)
+        ss1      = kem_decap(~dk_ep1, ct1)
+        epMac1   = kdf5(chain0, 'spqr_epoch_mac', 'ep1', h(ek1), <h(ct1), ss1>)
+        chain1   = kdf4(chain0, 'spqr_epoch_chain', 'ep1', <epMac1, ss1>)
+        k_c2s_2  = kdf4(k_c2s, 'ratchet_spqr_v75', ss1, epMac1)
+        master_2 = kdf3(master, 'spqr_master_v75', ss1)
+        resSec_2 = kdf3(resSec, 'spqr_resume_v75', ss1)
+    in
+    [ ClientSPQRWait(~legC, ~dk_ep1, k_c2s, k_s2c, master, resSec, chain0),
+      In(ct1) ]
+  --[ SPQREpoch2Healed(~legC, k_c2s_2, master_2, resSec_2) ]->
+    [ ClientLegState(~legC, 'ep2', k_c2s_2, k_s2c, master_2, resSec_2, chain1),
+      Out(<'flagRatchet', 'ep1', epMac1>) ]
+
+rule SPQR_Epoch_Heal_Server_Ratchet:
+    let
+        k_c2s_2  = kdf4(k_c2s, 'ratchet_spqr_v75', ss1, epMac1)
+        master_2 = kdf3(master, 'spqr_master_v75', ss1)
+        resSec_2 = kdf3(resSec, 'spqr_resume_v75', ss1)
+    in
+    [ ServerSPQRPending(~legS, k_c2s, k_s2c, master, resSec, ss1, epMac1, chain1),
+      In(<'flagRatchet', 'ep1', gotMac>) ]
+  --[ Eq(gotMac, epMac1),
+      SPQRServerHealed(~legS, k_c2s_2, master_2, resSec_2) ]->
+    [ ServerLegState(~legS, 'ep2', k_c2s_2, k_s2c, master_2, resSec_2, chain1) ]
+
+/* ---- 7. Mandatory 7 Security Lemmas ---- */
+lemma Sanity_Executable_HLC9_And_HLX9:
+    exists-trace
+    "Ex th1 kc1 ks1 cb1 th2 kc2 ks2 cb2 #i #j.
+        ClientConfirmHS('HLC9', '1', th1, kc1, ks1, cb1) @ i
+      & ClientConfirmHS('HLX9', '0', th2, kc2, ks2, cb2) @ j
+      & not (Ex #r. RevealPSK() @ r)
+      & not (Ex #r. RevealSkS() @ r)"
+
+lemma L1_Secrecy_K_C2S_PQ_Gating:
+    "All mode pq conn k #i #j.
+        SessionKey(mode, pq, conn, k) @ i & K(k) @ j
+        ==> (Ex #r1 #r2. RevealPSK() @ r1 & RevealSkS() @ r2 & #r1 < #i & #r2 < #i)
+          | (Ex #q #r. QuantumBreak(conn) @ q & RevealPSK() @ r & mode = 'HLC9' & pq = '0')"
+
+lemma L2_Injective_Agreement_Client_Server:
+    "All mode pq th kc ks cb #i.
+        ClientConfirmHS(mode, pq, th, kc, ks, cb) @ i
+        ==> (Ex #j. ServerAcceptHS(mode, pq, th, kc, ks, cb) @ j & #j < #i
+               & not (Ex #i2. ClientConfirmHS(mode, pq, th, kc, ks, cb) @ i2 & not (#i2 = #i)))
+          | (Ex #r. RevealSkS() @ r)
+          | (Ex conn #q. QuantumBreak(conn) @ q)"
+
+lemma L3_Forward_Secrecy:
+    "All mode pq conn k #i #j.
+        SessionKey(mode, pq, conn, k) @ i & K(k) @ j
+        & (All #r. RevealSkS() @ r ==> #i < #r)
+        & (All #q. QuantumBreak(conn) @ q ==> F)
+        ==> F"
+
+lemma L4_KCI_Resistance_Pinned_Spub:
+    "All mode pq th kc ks cb #i.
+        ClientConfirmHS(mode, pq, th, kc, ks, cb) @ i
+        & not (Ex #r. RevealSkS() @ r)
+        & not (Ex conn #q. QuantumBreak(conn) @ q)
+        ==> (Ex #j. ServerAcceptHS(mode, pq, th, kc, ks, cb) @ j & #j < #i)"
+
+lemma L5_SPQR_v2_Post_Compromise_Security:
+    "All legC legS ek1 ct1 k2 m2 r2 #i #j #k.
+        SPQRClientStart(legC, ek1) @ i
+      & SPQRServerEncap(legS, ek1, ct1) @ j
+      & SPQREpoch2Healed(legC, k2, m2, r2) @ k
+        ==> not (Ex #a. K(k2) @ a)
+          & not (Ex #b. K(m2) @ b)
+          & not (Ex #c. K(r2) @ c)"
+
+lemma L6_Conflux_AttachTag_Authenticity:
+    "All sid n cb #i.
+        ServerAttachLeg(sid, n, cb) @ i
+        & not (Ex #r. RevealSkS() @ r)
+        & not (Ex conn #q. QuantumBreak(conn) @ q)
+        & not (Ex leg ep #s. RevealState(leg, ep) @ s)
+        ==> (Ex #j. ClientCreateLeg(sid, n, cb) @ j & #j < #i)"
+
+lemma L7_Reality_AuthedCert_KeyShare_Binding:
+    "All conn cli_ks ch_rand #i.
+        AuthedCert(conn, cli_ks, ch_rand) @ i
+        & not (Ex #r. RevealSkS() @ r)
+        & not (Ex c #q. QuantumBreak(c) @ q)
+        ==> (Ex #j. ClientRealityHello(cli_ks, ch_rand) @ j & #j < #i)"
+
+end

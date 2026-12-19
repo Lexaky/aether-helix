@@ -1,0 +1,231 @@
+// =============================================================================
+// Aether-Helix v7.5 — Verifpal Symbolic Security Model
+//
+// Models:
+//   1. Reality v7.5 ECDH-bound SessionID (M-01 / OC-01 / OC-02)
+//   2. Outer PQ TLS 1.3 RFC 5705 EKM channel binding (M-06 / OC-03)
+//   3. Inner Helix v7.5 HLX8 (X25519 EE+ES + ML-KEM-768) & HLC8-Compact (pq=1 gated)
+//   4. Conflux secondary-leg ComputeAttachTag authenticity (M-19 / OC-04)
+//   5. SPQR v2 Post-Compromise Security + epoch-MAC chaining + SessionMaster/ResumptionSecret
+//      ratcheting across epoch i -> epoch i+2 (M-20 / OC-06)
+//   6. Forward Secrecy (phase[1] compromise of PSK & skS) & KCI resistance (pinned spub)
+//
+// Run: verifpal verify docs/formal/helix_v75.vp
+// =============================================================================
+
+attacker[active]
+
+principal Server[
+    knows private sk_s
+    knows private psk
+    knows private short_id
+    knows public dom_reality
+    knows public dom_hlx8
+    knows public dom_hlc8
+    knows public dom_attach
+    knows public dom_spqr_mac
+    knows public dom_spqr_key
+    knows public dom_spqr_res
+    // Pinned server static X25519 public key (spub = G^sk_s)
+    spub = G^sk_s
+]
+
+principal Client[
+    knows private psk
+    knows private short_id
+    knows public dom_reality
+    knows public dom_hlx8
+    knows public dom_hlc8
+    knows public dom_attach
+    knows public dom_spqr_mac
+    knows public dom_spqr_key
+    knows public dom_spqr_res
+]
+
+// Out-of-band pinned distribution of spub (mandatory in v7.5, M-18 / OC-07)
+Server -> Client: [spub]
+
+// =============================================================================
+// STAGE 1: Outer Reality TLS 1.3 with ECDH-Bound SessionID (M-01 / Lemma 7)
+//   auth_key = HKDF(ch_rand, spub^e_c_outer, dom_reality)
+//   reality_sid = AEAD_ENC(auth_key, short_id, HASH(ch_rand, g_ec_outer))
+// =============================================================================
+
+principal Client[
+    generates e_c_outer
+    generates ch_rand
+    g_ec_outer = G^e_c_outer
+    outer_ss_auth = spub^e_c_outer
+    auth_key = HKDF(ch_rand, outer_ss_auth, dom_reality)
+    ch_aad = HASH(ch_rand, g_ec_outer)
+    reality_sid = AEAD_ENC(auth_key, short_id, ch_aad)
+]
+
+Client -> Server: g_ec_outer, ch_rand, reality_sid
+
+principal Server[
+    outer_ss_auth_s = g_ec_outer^sk_s
+    auth_key_s = HKDF(ch_rand, outer_ss_auth_s, dom_reality)
+    ch_aad_s = HASH(ch_rand, g_ec_outer)
+    dec_short_id = AEAD_DEC(auth_key_s, reality_sid, ch_aad_s)?
+    _ = ASSERT(dec_short_id, short_id)?
+    // Server issues AuthedCert strictly after ECDH-bound SID verification (Lemma 7)
+    generates e_s_outer
+    generates outer_pq_ss
+    g_es_outer = G^e_s_outer
+    // Outer PQ TLS 1.3 (X25519MLKEM768) RFC 5705 EKM channel binding (pq = 1)
+    outer_ee_s = g_ec_outer^e_s_outer
+    outer_pq_ct = PKE_ENC(g_ec_outer, outer_pq_ss)
+    cb_pq_s = HKDF(ch_rand, CONCAT(outer_ee_s, outer_pq_ss), dom_hlc8)
+    authed_cert_tag = MAC(auth_key_s, CONCAT(g_ec_outer, g_es_outer))
+]
+
+Server -> Client: g_es_outer, outer_pq_ct, authed_cert_tag
+
+principal Client[
+    _ = ASSERT(authed_cert_tag, MAC(auth_key, CONCAT(g_ec_outer, g_es_outer)))?
+    outer_ee_c = g_es_outer^e_c_outer
+    outer_pq_ss_c = PKE_DEC(e_c_outer, outer_pq_ct)
+    cb_pq_c = HKDF(ch_rand, CONCAT(outer_ee_c, outer_pq_ss_c), dom_hlc8)
+]
+
+// =============================================================================
+// STAGE 2: Inner Helix v7.5 HLX8 Handshake (Full X-Wing: X25519 EE+ES + ML-KEM-768)
+//   Used whenever outer TLS is classical (pq=0) or DisableCompactInit=true (M-06).
+// =============================================================================
+
+principal Client[
+    generates cli_x
+    generates cli_nonce
+    generates dk_pq_hs
+    generates sid_conflux
+    cli_pub_x = G^cli_x
+    ek_pq_hs = G^dk_pq_hs
+    ss_es_c = spub^cli_x
+    cli_auth = MAC(psk, HASH(dom_hlx8, cb_pq_c, ss_es_c, cli_pub_x, ek_pq_hs, cli_nonce))
+]
+
+Client -> Server: cli_nonce, cli_pub_x, ek_pq_hs, cli_auth
+
+principal Server[
+    ss_es_s = cli_pub_x^sk_s
+    want_cli_auth = MAC(psk, HASH(dom_hlx8, cb_pq_s, ss_es_s, cli_pub_x, ek_pq_hs, cli_nonce))
+    _ = ASSERT(cli_auth, want_cli_auth)?
+
+    generates srv_x
+    generates srv_nonce
+    generates ss_pq_hs_s
+    srv_pub_x = G^srv_x
+    ss_ee_s = cli_pub_x^srv_x
+    ct_pq_hs = PKE_ENC(ek_pq_hs, ss_pq_hs_s)
+
+    th_s = HASH(dom_hlx8, cb_pq_s, cli_nonce, cli_pub_x, ek_pq_hs, cli_auth, srv_nonce, srv_pub_x, ct_pq_hs)
+    master_s = HKDF(psk, HASH(ss_pq_hs_s, ss_ee_s, ss_es_s, th_s), dom_hlx8)
+    k_c2s_s, k_s2c_s, res_secret_s = HKDF(master_s, th_s, dom_hlx8)
+    // 256-bit CMT-4 key-committing server confirmation
+    srv_confirm = MAC(master_s, HASH(k_c2s_s, k_s2c_s, th_s))
+]
+
+Server -> Client: srv_nonce, srv_pub_x, ct_pq_hs, srv_confirm
+
+principal Client[
+    ss_ee_c = srv_pub_x^cli_x
+    ss_pq_hs_c = PKE_DEC(dk_pq_hs, ct_pq_hs)
+
+    th_c = HASH(dom_hlx8, cb_pq_c, cli_nonce, cli_pub_x, ek_pq_hs, cli_auth, srv_nonce, srv_pub_x, ct_pq_hs)
+    master_c = HKDF(psk, HASH(ss_pq_hs_c, ss_ee_c, ss_es_c, th_c), dom_hlx8)
+    k_c2s_c, k_s2c_c, res_secret_c = HKDF(master_c, th_c, dom_hlx8)
+    want_confirm = MAC(master_c, HASH(k_c2s_c, k_s2c_c, th_c))
+    _ = ASSERT(srv_confirm, want_confirm)?
+]
+
+// =============================================================================
+// STAGE 3: Conflux Secondary-Leg Authenticated Attach (M-19 / OC-04 / Lemma 6)
+//   attach_tag = ComputeAttachTag(SessionMaster, sid, attach_nonce, cb)
+// =============================================================================
+
+principal Client[
+    generates attach_nonce
+    attach_tag = MAC(master_c, HASH(dom_attach, sid_conflux, attach_nonce, cb_pq_c))
+]
+
+Client -> Server: sid_conflux, attach_nonce, attach_tag
+
+principal Server[
+    want_attach_tag = MAC(master_s, HASH(dom_attach, sid_conflux, attach_nonce, cb_pq_s))
+    _ = ASSERT(attach_tag, want_attach_tag)?
+]
+
+// =============================================================================
+// STAGE 4: SPQR v2 Epoch Braid + Chained Epoch-MAC + PCS Healing (M-20 / Lemma 5)
+//   Phase 1 simulates post-session / state compromise (RevealPSK, RevealSkS,
+//   RevealState at epoch i), then epoch i+1 completes ML-KEM-768 + epochMAC
+//   healing traffic key, SessionMaster, and ResumptionSecret at epoch i+2!
+// =============================================================================
+
+phase[1]
+
+principal Server[
+    leaks psk
+    leaks sk_s
+    leaks k_c2s_s
+]
+
+// Epoch i+1 fresh ML-KEM-768 SPQR exchange with chained epoch-MAC
+principal Client[
+    generates dk_spqr_ep1
+    ek_spqr_ep1 = G^dk_spqr_ep1
+    ep_chain_0_c = HASH(dom_spqr_mac, master_c)
+]
+
+Client -> Server: ek_spqr_ep1
+
+principal Server[
+    generates ss_spqr_ep1_s
+    ct_spqr_ep1 = PKE_ENC(ek_spqr_ep1, ss_spqr_ep1_s)
+    ep_chain_0_s = HASH(dom_spqr_mac, master_s)
+    epoch_mac_s = MAC(ep_chain_0_s, HASH(dom_spqr_mac, ek_spqr_ep1, ct_spqr_ep1, ss_spqr_ep1_s))
+]
+
+Server -> Client: ct_spqr_ep1
+
+principal Client[
+    ss_spqr_ep1_c = PKE_DEC(dk_spqr_ep1, ct_spqr_ep1)
+    epoch_mac_c = MAC(ep_chain_0_c, HASH(dom_spqr_mac, ek_spqr_ep1, ct_spqr_ep1, ss_spqr_ep1_c))
+    // Client commits epoch i+1 via flagRatchet(ep, epoch_mac_c) and heals traffic + session secrets
+    k_c2s_ep2_c = HKDF(k_c2s_c, HASH(ss_spqr_ep1_c, epoch_mac_c), dom_spqr_key)
+    master_ep2_c, res_ep2_c = HKDF(master_c, HASH(res_secret_c, ss_spqr_ep1_c), dom_spqr_res)
+]
+
+Client -> Server: epoch_mac_c
+
+principal Server[
+    _ = ASSERT(epoch_mac_c, epoch_mac_s)?
+    k_c2s_ep2_s = HKDF(k_c2s_s, HASH(ss_spqr_ep1_s, epoch_mac_s), dom_spqr_key)
+    master_ep2_s, res_ep2_s = HKDF(master_s, HASH(res_secret_s, ss_spqr_ep1_s), dom_spqr_res)
+]
+
+// =============================================================================
+// FORMAL QUERIES (Mapping all 7 Mandatory Lemmas)
+// =============================================================================
+queries[
+    // Lemma 1 & 3: Confidentiality of k_s2c_c and master_c under Forward Secrecy (phase[1] leaks psk & sk_s)
+    confidentiality? k_s2c_c
+    confidentiality? master_c
+
+    // Lemma 2 & 4: Mutual authentication & KCI resistance with pinned spub
+    authentication? Client -> Server: cli_auth
+    authentication? Server -> Client: srv_confirm
+
+    // Lemma 5: SPQR v2 Post-Compromise Security — healed epoch i+2 keys & ResumptionSecret after k_c2s_s leak
+    confidentiality? k_c2s_ep2_c
+    confidentiality? res_ep2_c
+    authentication? Client -> Server: epoch_mac_c
+
+    // Lemma 6: Conflux secondary-leg attachTag authenticity (M-19)
+    authentication? Client -> Server: attach_tag
+
+    // Lemma 7: Reality ECDH-bound SessionID & AuthedCert authenticity (M-01)
+    authentication? Client -> Server: reality_sid
+    authentication? Server -> Client: authed_cert_tag
+]

@@ -1,0 +1,794 @@
+package core
+
+import (
+	"context"
+	"crypto"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+
+	"golang.org/x/crypto/chacha20poly1305"
+	"golang.org/x/net/http2"
+	"proto-lab/pkg/aether/anytls_tcp"
+	"proto-lab/pkg/aether/conflux"
+	"proto-lab/pkg/aether/diag"
+	"proto-lab/pkg/aether/h2connect"
+	"proto-lab/pkg/aether/helix_crypto"
+	"proto-lab/pkg/aether/netguise_huma"
+	"proto-lab/pkg/aether/netutil"
+	"proto-lab/pkg/aether/reality"
+	"proto-lab/pkg/aether/udpsidecar"
+	"proto-lab/pkg/aether/users"
+	"proto-lab/pkg/aether/xhttp_carrier"
+	"proto-lab/pkg/fep"
+)
+
+type httpConnUserKey struct{}
+
+type httpConnUserVal struct {
+	userID     [8]byte
+	userSecret string
+}
+
+func extractHTTPRequestUser(r *http.Request) ([8]byte, string, bool) {
+	if r == nil {
+		return [8]byte{}, "", false
+	}
+	if v, ok := r.Context().Value(httpConnUserKey{}).(httpConnUserVal); ok && v.userSecret != "" {
+		return v.userID, v.userSecret, true
+	}
+	return [8]byte{}, "", false
+}
+
+// ServerConfig configures the unified Aether-Helix v7.5 multi-carrier server.
+type ServerConfig struct {
+	PublicIP                 string             // Public IP (used by optional full_carriers WebRTC ICE)
+	TCPPort                  int                // Unified HTTPS/HTTP2 port (default 443; explicit overrides e.g. 8443 honored)
+	UDPSidecarPort           int                // Phase C: Lightweight stateless UDP-Sidecar port (0 = same as TCPPort; <0 = disabled)
+	XHTTPPath                string             // Phase D: CDN Split-HTTP base path (default "/api/v2/xhttp")
+	XHTTPOriginAddr          string             // Phase D: Optional local HTTP origin listener (e.g. "127.0.0.1:8080") for Caddy/Nginx/Cloudflare Tunnel
+	QUICPort                 int                // Optional MASQUE QUIC UDP port (full_carriers tag)
+	RTCPort                  int                // Optional Obscura-RTP WebRTC UDP port (full_carriers tag)
+	WATMPort                 int                // Optional WATER WASM TCP port (full_carriers tag)
+	WATMPath                 string             // Optional .wasm WATM module path (full_carriers tag)
+	PSK                      string             // Pre-shared key (legacy single-PSK or fallback when UserStore is also set)
+	UsersFile                string             // Optional path to users.json for v8.0 O(1) per-user accounts + hot-reload
+	UserStore                *users.Store       // Optional pre-constructed in-memory/file UserStore (supersedes UsersFile when set)
+	DisableLegacyPSK         bool               // When true and UserStore has users, reject legacy single-PSK auth
+	ServerStaticSeed         []byte             // Independent 32-byte server static X25519 seed (AUD-08; generated if nil)
+	AllowedShortIDs          [][8]byte          // Optional per-user allowed 8-byte Reality ShortIDs (empty allows default [8]byte{})
+	IdentityKeyPath          string             // Optional file path (mode 0600) to persist ServerStaticSeed
+	RequireExplicitServerKey bool               // Strict AUD-08 mode
+	SNI                      string             // Certificate CommonName/SAN (defaults to RealityDonor host)
+	RealityDonor             string             // Real TLS 1.3 donor host:port for unauthenticated probers
+	DonorAuto                bool               // Enable automatic nearby TLS 1.3+H2 donor selection
+	DonorCandidates          []string           // Optional rotating candidate donor hosts (default: curated 0x1301 ParityCompatible pool)
+	DonorPool                *reality.DonorPool // Optional explicit DonorPool (supersedes DonorCandidates when set)
+	DonorRotationInterval    time.Duration      // Optional donor rotation/parity refresh interval (0 = randomized 6-12h)
+	StealthProfile           string             // "balanced" (default) | "daita-max"
+	AnyTLSPaddingScheme      string   // Optional Stage 2 AnyTLS v2 server-pushed PaddingScheme
+	AllowPrivateForTest      bool     // ONLY for local loopback unit tests; MUST stay false in production (AUD-02)
+	VideoFPSPkt              int      // Optional Obscura-FEC packets per 33ms frame (default 5)
+	DiagLogPath              string   // Rotating JSONL diagnostic log file path (optional)
+}
+
+type Server struct {
+	cfg             ServerConfig
+	ctx             context.Context
+	cancel          context.CancelFunc
+	httpSrv         *http.Server
+	realityLn       *reality.Listener
+	opt             *optServerCarriers
+	helixReg        *conflux.ServerRegistry
+	udpSidecar      *udpsidecar.Server
+	xhttpSrv        *xhttp_carrier.Server
+	xhttpOriginHTTP *http.Server
+	userStore       *users.Store
+	ownsUserStore   bool
+	humaSrv         *netguise_huma.Server
+	anytlsSrv       *anytls_tcp.Server
+	Diag            *diag.Recorder
+	serverStaticPub []byte
+	certPinHex      string
+	certPin         [32]byte
+	effectiveSNI    string
+	realityDonor    string
+}
+
+// ServerStaticPub returns a copy of the server's 32-byte X25519 static public key.
+func (s *Server) ServerStaticPub() []byte {
+	out := make([]byte, len(s.serverStaticPub))
+	copy(out, s.serverStaticPub)
+	return out
+}
+
+// ServerStaticPubB64 returns the base64url-encoded 32-byte server static public key (for aether:// spub=...).
+func (s *Server) ServerStaticPubB64() string {
+	return EncodeKey32(s.serverStaticPub)
+}
+
+// CertPinSHA256 returns the SHA-256 fingerprint of the server's outer Reality TLS SPKI pin.
+func (s *Server) CertPinSHA256() [32]byte {
+	return s.certPin
+}
+
+// CertPinHex returns the hex-encoded SHA-256 SPKI pin matching reality.Listener.CertPinSHA256().
+func (s *Server) CertPinHex() string {
+	if s.realityLn != nil {
+		if p := s.realityLn.CertPinSHA256(); p != "" {
+			return p
+		}
+	}
+	return s.certPinHex
+}
+
+// CertPinB64 returns the base64url-encoded SHA-256 certificate pin (for aether:// certpin=...).
+func (s *Server) CertPinB64() string {
+	if p := s.CertPinHex(); p != "" {
+		if b, err := DecodeKey32(p); err == nil && len(b) == 32 {
+			return EncodeKey32(b)
+		}
+		return p
+	}
+	return EncodeKey32(s.certPin[:])
+}
+
+// SetAnyTLSPaddingScheme updates the live Stage 2 AnyTLS v2 server-pushed PaddingScheme.
+func (s *Server) SetAnyTLSPaddingScheme(raw string) error {
+	if s.anytlsSrv == nil {
+		return fmt.Errorf("anytls server not initialized")
+	}
+	return s.anytlsSrv.SetPaddingScheme(raw)
+}
+
+// EffectiveSNI returns the SNI used by the server certificate.
+func (s *Server) EffectiveSNI() string {
+	return s.effectiveSNI
+}
+
+// AllowedAltSNIs returns deduplicated alternate SNI hostnames from the server's active donor pool
+// (excluding EffectiveSNI) so generated client URIs automatically carry TSPU SNI-rotation fallbacks.
+func (s *Server) AllowedAltSNIs() []string {
+	dp := s.DonorPool()
+	if dp == nil {
+		return nil
+	}
+	primary := strings.ToLower(strings.TrimSpace(s.effectiveSNI))
+	seen := map[string]struct{}{}
+	if primary != "" {
+		seen[primary] = struct{}{}
+	}
+	var out []string
+	for _, cand := range dp.Candidates() {
+		host := strings.TrimSpace(cand)
+		if h, _, err := net.SplitHostPort(host); err == nil && h != "" {
+			host = h
+		}
+		lower := strings.ToLower(host)
+		if lower == "" || net.ParseIP(lower) != nil {
+			continue
+		}
+		if _, dup := seen[lower]; dup {
+			continue
+		}
+		seen[lower] = struct{}{}
+		out = append(out, host)
+	}
+	return out
+}
+
+// RealityDonor returns the active TLS 1.3 Reality fallback donor.
+func (s *Server) RealityDonor() string {
+	if s.realityLn != nil {
+		if d := s.realityLn.ActiveDonor(); d != "" {
+			return d
+		}
+	}
+	return s.realityDonor
+}
+
+// DonorPool returns the server's rotating Reality DonorPool (or nil in single-donor mode).
+func (s *Server) DonorPool() *reality.DonorPool {
+	if s.realityLn == nil {
+		return nil
+	}
+	return s.realityLn.DonorPool()
+}
+
+// XHTTPServer returns the Phase D CDN-compatible Split-HTTP handler (useful for mounting behind custom proxies/tests).
+func (s *Server) XHTTPServer() *xhttp_carrier.Server {
+	if s == nil {
+		return nil
+	}
+	return s.xhttpSrv
+}
+
+// UDPSidecar returns the active Phase C stateless UDP-Sidecar server (nil if disabled).
+func (s *Server) UDPSidecar() *udpsidecar.Server {
+	if s == nil {
+		return nil
+	}
+	return s.udpSidecar
+}
+
+// UserStore returns the active v8.0 per-user store (nil when single-PSK mode is used).
+func (s *Server) UserStore() *users.Store {
+	if s == nil {
+		return nil
+	}
+	return s.userStore
+}
+
+// ReloadUsers reloads users.json from disk and immediately kicks any newly revoked users.
+func (s *Server) ReloadUsers() error {
+	if s == nil || s.userStore == nil {
+		return nil
+	}
+	return s.userStore.Reload()
+}
+
+// KickUser immediately disconnects all active Conflux sessions belonging to userID.
+func (s *Server) KickUser(userID [8]byte) int {
+	if s == nil || s.helixReg == nil {
+		return 0
+	}
+	return s.helixReg.KickUser(userID)
+}
+
+// BuildUserURI generates a personal ready-to-paste v8.0 O(1) multi-user `aether://` URI for rec.
+func (s *Server) BuildUserURI(rec users.Record) string {
+	host := strings.TrimSpace(s.cfg.PublicIP)
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	cliCfg := DefaultConfig(host, rec.Secret)
+	if rec.Label != "" {
+		cliCfg.Name = "Aether (" + rec.Label + ")"
+	}
+	cliCfg.TCPPort = s.cfg.TCPPort
+	cliCfg.QUICPort = s.cfg.QUICPort
+	cliCfg.RTCPort = s.cfg.RTCPort
+	cliCfg.ShortID = rec.ID
+	cliCfg.MultiUserAuth = true
+	cliCfg.SNI = s.EffectiveSNI()
+	cliCfg.QUICSNI = s.EffectiveSNI()
+	cliCfg.AltSNIs = s.AllowedAltSNIs()
+	cliCfg.ServerStaticPub = s.ServerStaticPubB64()
+	cliCfg.ServerCertPin = s.CertPinB64()
+	cliCfg.StealthProfile = NormalizeStealthProfile(s.cfg.StealthProfile)
+	cliCfg.DonorAuto = s.cfg.DonorAuto
+	cliCfg.VideoFPSPkt = s.cfg.VideoFPSPkt
+	return cliCfg.ToURI()
+}
+
+// LoadServerIdentityPins reads (or creates) the server's persistent static X25519 public key and TLS SPKI certpin
+// for offline CLI URI generation (e.g. `aether-server user add`) without requiring the server to be stopped.
+func LoadServerIdentityPins(identityKeyPath string, explicitSeed []byte, sni string) (spubB64, certPinB64 string, err error) {
+	seed := explicitSeed
+	if len(seed) == 0 {
+		seed, err = loadOrCreateServerSeed(identityKeyPath)
+		if err != nil {
+			return "", "", fmt.Errorf("server identity seed: %w", err)
+		}
+	}
+	srvPub, err := helix_crypto.DeriveServerStaticPubFromSeed(seed)
+	if err != nil {
+		return "", "", fmt.Errorf("derive server static pub: %w", err)
+	}
+	tlsKeyPath := ""
+	if p := strings.TrimSpace(identityKeyPath); p != "" {
+		tlsKeyPath = p + ".tls"
+	}
+	if strings.TrimSpace(sni) == "" {
+		sni = defaultSNIFromDonor()
+	}
+	cert, err := loadOrCreateSelfSignedCert(sni, tlsKeyPath)
+	if err != nil {
+		return "", "", fmt.Errorf("server tls cert: %w", err)
+	}
+	pin := certSHA256Pin(cert)
+	return EncodeKey32(srvPub), EncodeKey32(pin[:]), nil
+}
+
+// RotateRealityDonor rotates to the next healthy ParityCompatible donor in the pool while
+// keeping persistent ECDSA/RSA signing keys and SPKI certpin completely unchanged.
+func (s *Server) RotateRealityDonor() (string, error) {
+	if s.realityLn == nil {
+		return "", fmt.Errorf("reality listener not initialized")
+	}
+	return s.realityLn.RotateDonor()
+}
+
+func StartServer(cfg ServerConfig) (*Server, error) {
+	if cfg.TCPPort == 0 {
+		cfg.TCPPort = DefaultTCPPort
+	}
+	explicitDonor := strings.TrimSpace(cfg.RealityDonor)
+	if cfg.RealityDonor == "" {
+		if cfg.DonorPool != nil {
+			cfg.RealityDonor, _, _ = cfg.DonorPool.Active()
+		} else if len(cfg.DonorCandidates) > 0 {
+			cfg.RealityDonor = strings.TrimSpace(cfg.DonorCandidates[0])
+		} else {
+			cfg.RealityDonor = reality.DefaultDonor
+		}
+	}
+	if cfg.SNI == "" {
+		if host, _, err := net.SplitHostPort(cfg.RealityDonor); err == nil && host != "" && net.ParseIP(host) == nil {
+			cfg.SNI = host
+		} else {
+			cfg.SNI = defaultSNIFromDonor()
+		}
+	}
+	cfg.StealthProfile = NormalizeStealthProfile(cfg.StealthProfile)
+	if cfg.VideoFPSPkt <= 0 {
+		cfg.VideoFPSPkt = 5
+	}
+
+	// AUD-08: Independent 32-byte server static X25519 identity seed (decoupled from PSK).
+	seed := cfg.ServerStaticSeed
+	if len(seed) == 0 {
+		var err error
+		seed, err = loadOrCreateServerSeed(cfg.IdentityKeyPath)
+		if err != nil {
+			return nil, fmt.Errorf("server identity seed: %w", err)
+		}
+	}
+	srvPub, err := helix_crypto.DeriveServerStaticPubFromSeed(seed)
+	if err != nil {
+		return nil, fmt.Errorf("derive server static pub: %w", err)
+	}
+
+	tlsKeyPath := ""
+	rsaKeyPath := ""
+	if p := strings.TrimSpace(cfg.IdentityKeyPath); p != "" {
+		tlsKeyPath = p + ".tls"
+		rsaKeyPath = p + ".rsa"
+	}
+	cert, err := loadOrCreateSelfSignedCert(cfg.SNI, tlsKeyPath)
+	if err != nil {
+		return nil, fmt.Errorf("cert: %w", err)
+	}
+	rsaKey, err := loadOrCreateRSASigningKey(rsaKeyPath)
+	if err != nil {
+		return nil, fmt.Errorf("rsa signing key: %w", err)
+	}
+	certPin := certSHA256Pin(cert)
+
+	srvCtx, srvCancel := context.WithCancel(context.Background())
+	rec := diag.NewRecorder("server", cfg.DiagLogPath)
+	proxyOpts := ProxyOptions{
+		AllowPrivateForTest: cfg.AllowPrivateForTest,
+		Context:             srvCtx,
+	}
+
+	// v8.0 Phase A: Optional lock-free O(1) per-user store with fsnotify hot-reload & instant session kick.
+	userStore := cfg.UserStore
+	ownsUserStore := false
+	if userStore == nil && strings.TrimSpace(cfg.UsersFile) != "" {
+		var uerr error
+		userStore, uerr = users.NewStore(cfg.UsersFile)
+		if uerr != nil {
+			srvCancel()
+			rec.Close()
+			return nil, fmt.Errorf("users store %s: %w", cfg.UsersFile, uerr)
+		}
+		ownsUserStore = true
+		if werr := userStore.StartWatch(func(err error) {
+			log.Printf("[Aether-Users] hot-reload warning: %v", err)
+		}); werr != nil {
+			log.Printf("[Aether-Users] fsnotify watch unavailable (%v); SIGHUP reload still active", werr)
+		}
+	}
+	legacyPSK := cfg.PSK
+	if cfg.DisableLegacyPSK && userStore != nil && userStore.HasUsers() {
+		legacyPSK = ""
+	}
+
+	// AUD-10: Classic McEliece /api/v1/pdk endpoint permanently removed (HLX8 X-Wing stdlib ML-KEM-768 only).
+	helixOpts := helix_crypto.Options{
+		ServerStaticSeed:         seed,
+		RequireExplicitServerKey: cfg.RequireExplicitServerKey,
+		StealthProfile:           cfg.StealthProfile,
+		EnableScheduleDriven:     cfg.StealthProfile == StealthDAITAMax,
+	}
+
+	srvSessCfg := conflux.DefaultMultiPathConfig()
+	srvSessCfg.StealthProfile = cfg.StealthProfile
+	srvSessCfg.OnDatagram = func(sess *conflux.Session, flowID uint32, payload []byte) {
+		handleServerUDPDatagram(srvCtx, sess, flowID, payload, rec, proxyOpts)
+	}
+
+	helixReg := conflux.NewServerRegistryWithConfig(legacyPSK, helixOpts, srvSessCfg, func(st io.ReadWriteCloser) {
+		HandleServerStreamFullWithOptions(st, "helix", rec, nil, proxyOpts)
+	})
+
+	// Phase C: Start lightweight zero-dependency Helix-UDP-Sidecar (LWO/CPS datagram fast-path + Brutal BulkStream).
+	var udpSidecarSrv *udpsidecar.Server
+	if cfg.UDPSidecarPort >= 0 {
+		uPort := cfg.UDPSidecarPort
+		if uPort == 0 {
+			uPort = cfg.TCPPort
+		}
+		us, uerr := udpsidecar.StartServer(fmt.Sprintf(":%d", uPort), srvPub, cfg.PSK, func(sess *conflux.Session, bst *udpsidecar.BulkStream) {
+			HandleServerStreamFullWithOptions(bst, "udp-brutal", rec, nil, proxyOpts)
+		})
+		if uerr != nil {
+			log.Printf("[Aether-UDP-Sidecar] disabled on :%d/udp (%v); TCP fallback active", uPort, uerr)
+		} else {
+			udpSidecarSrv = us
+			helixReg.SetSessionLifecycleHooks(
+				func(sess *conflux.Session, master [32]byte) {
+					_ = udpSidecarSrv.BindSession(sess, master)
+				},
+				func(sid [16]byte) {
+					udpSidecarSrv.UnbindSession(sid)
+				},
+			)
+		}
+	}
+	if userStore != nil {
+		helixReg.SetUserCallbacks(userStore.TryAcquireSession, userStore.ReleaseSession)
+		userStore.OnRevoke(func(uid [8]byte) {
+			kicked := helixReg.KickUser(uid)
+			rec.Record(diag.Event{
+				Level:   "info",
+				Carrier: "system",
+				Kind:    "user_revoked_kicked",
+				Detail: map[string]any{
+					"user_id": fmt.Sprintf("%x", uid[:]),
+					"kicked":  kicked,
+				},
+			})
+			log.Printf("[Aether-Users] Revoked user %x -> kicked %d active Conflux session(s)", uid[:], kicked)
+		})
+	}
+
+	humaSrv := netguise_huma.NewServerWithOptions(cfg.PSK, netguise_huma.ServerOptions{}, func(st io.ReadWriteCloser) {
+		HandleServerStreamFullWithOptions(st, "huma", rec, helixReg.HandleCarrierLeg, proxyOpts)
+	})
+	humaSrv.SetDiag(rec)
+
+	anytlsRC := fep.NewReplayCache()
+	anytlsSrv := anytls_tcp.NewServerWithOptions(cfg.PSK, anytls_tcp.ServerOptions{
+		PaddingScheme: cfg.AnyTLSPaddingScheme,
+		AllowEKMAuth:  true,
+		ReplayCache:   anytlsRC,
+	}, func(st io.ReadWriteCloser) {
+		HandleServerStreamFullWithOptions(st, "anytls", rec, helixReg.HandleCarrierLeg, proxyOpts)
+	})
+	anytlsSrv.SetDiag(rec)
+
+	probeKey := sha256.Sum256([]byte("aether-selfprobe-" + cfg.PSK))
+	probeAEAD, _ := chacha20poly1305.New(probeKey[:])
+	diagRC := fep.NewReplayCache()
+	probeRC := fep.NewReplayCache()
+	h2RC := fep.NewReplayCache()
+
+	verifyDiag := func(r *http.Request) bool {
+		return VerifyDiagEKMRequest(r, cfg.PSK, diagRC)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/stream", func(w http.ResponseWriter, r *http.Request) {
+		anytlsSrv.HandleHTTP(w, r, humaSrv)
+	})
+	// AUD-01 / AUD-20 / AUD-29: EKM+nonce-bound HMAC auth (no static token!), POST/DELETE only for reset.
+	mux.HandleFunc("/api/v1/diag", func(w http.ResponseWriter, r *http.Request) {
+		if !verifyDiag(r) {
+			humaSrv.ServeHTTP(w, r)
+			return
+		}
+		if r.Method == http.MethodDelete || (r.Method == http.MethodPost && r.URL.Query().Get("reset") == "1") {
+			rec.Reset()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(rec.Snapshot())
+	})
+	// AUD-20: ReplayCache checked strictly AFTER probeAEAD.Open succeeds (AUD-04).
+	mux.HandleFunc("/api/v1/probe", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			humaSrv.ServeHTTP(w, r)
+			return
+		}
+		ct, err := io.ReadAll(io.LimitReader(r.Body, 4096))
+		if err != nil || len(ct) < 12+chacha20poly1305.Overhead {
+			humaSrv.ServeHTTP(w, r)
+			return
+		}
+		plain, err := probeAEAD.Open(nil, ct[:12], ct[12:], nil)
+		if err != nil || string(plain) != "AETHER-PROBE-V1" {
+			humaSrv.ServeHTTP(w, r)
+			return
+		}
+		var probeKey16 [16]byte
+		probeTag := sha256.Sum256(append([]byte("probe:"), ct[:12]...))
+		copy(probeKey16[:], probeTag[:16])
+		if !probeRC.CheckAndAdd(probeKey16) {
+			humaSrv.ServeHTTP(w, r)
+			return
+		}
+		rec.Record(diag.Event{Carrier: "probe", Kind: "self_probe_ok", Peer: r.RemoteAddr})
+		nonce := make([]byte, 12)
+		_, _ = rand.Read(nonce)
+		resp := probeAEAD.Seal(nonce, nonce, []byte("AETHER-OK-V1"), nil)
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(resp)
+	})
+	mux.HandleFunc(h2connect.EndpointPath, h2connect.NewServerHandlerWithOptions(legacyPSK, h2connect.ServerOptions{
+		CoverHandler:        humaSrv,
+		ReplayCache:         h2RC,
+		AcceptLegacyHeaders: true,
+		UserResolver:        extractHTTPRequestUser,
+	}, func(st io.ReadWriteCloser) {
+		rec.Record(diag.Event{Carrier: "helix", Kind: "session_ok", Detail: map[string]any{"via": "h2connect"}})
+		if err := helixReg.HandleCarrierLeg(st, "h2connect"); err != nil {
+			rec.Record(diag.Event{Level: "warn", Carrier: "helix", Kind: "session_err", Error: err.Error(), Detail: map[string]any{"via": "h2connect"}})
+		}
+	}))
+
+	// Phase D: CDN-compatible Helix-XHTTP Split-HTTP carrier (packet-up POST + stream-down GET + O(1) per-user auth).
+	var xhttpUserLookup func([8]byte) (string, bool)
+	if userStore != nil {
+		xhttpUserLookup = userStore.LookupSecret
+	}
+	xhttpRC := fep.NewReplayCache()
+	xhttpSrv := xhttp_carrier.NewServer(legacyPSK, xhttp_carrier.ServerOptions{
+		BasePath:        cfg.XHTTPPath,
+		ServerStaticPub: srvPub,
+		UserLookup:      xhttpUserLookup,
+		CoverHandler:    humaSrv,
+		ReplayCache:     xhttpRC,
+	}, func(st io.ReadWriteCloser) {
+		rec.Record(diag.Event{Carrier: "helix", Kind: "session_ok", Detail: map[string]any{"via": "xhttp"}})
+		if err := helixReg.HandleCarrierLeg(st, "xhttp"); err != nil {
+			rec.Record(diag.Event{Level: "warn", Carrier: "helix", Kind: "session_err", Error: err.Error(), Detail: map[string]any{"via": "xhttp"}})
+		}
+	})
+	mux.Handle(xhttpSrv.BasePath()+"/", xhttpSrv)
+
+	var xhttpOriginHTTP *http.Server
+	if originAddr := strings.TrimSpace(cfg.XHTTPOriginAddr); originAddr != "" {
+		oLn, oErr := netutil.ListenTCPNoMPTCP(srvCtx, "tcp", originAddr)
+		if oErr != nil {
+			log.Printf("[Aether-XHTTP Origin] listen %s failed: %v", originAddr, oErr)
+		} else {
+			xhttpOriginHTTP = &http.Server{
+				Handler:           xhttpSrv,
+				ReadHeaderTimeout: 10 * time.Second,
+			}
+			go func() { _ = xhttpOriginHTTP.Serve(oLn) }()
+			log.Printf("[Aether-XHTTP Origin] listening on http://%s%s (ready for Caddy/Nginx/Cloudflare Tunnel)",
+				oLn.Addr().String(), xhttpSrv.BasePath())
+		}
+	}
+
+	optSrv, err := startOptServerCarriers(srvCtx, cfg, cert, mux, humaSrv, helixReg, rec, verifyDiag)
+	if err != nil {
+		srvCancel()
+		_ = helixReg.Close()
+		_ = humaSrv.Close()
+		rec.Close()
+		return nil, err
+	}
+
+	// All other paths (including retired /api/v1/pdk) -> NetGuise-Huma v2 + Cover Site
+	mux.Handle("/", humaSrv)
+
+	var ln *reality.Listener
+	// MEM-P1-1: Leave http.Server.IdleTimeout=0 and http2.Server.IdleTimeout=0 to avoid the
+	// x/net/http2 LIFO defer bug where closeAllStreamsOnConnClose() re-arms sc.idleTimer AFTER
+	// defer sc.idleTimer.Stop(), pinning ~20-33 MiB of closed serverConn graphs for 30s!
+	// Use http2.Server.ReadIdleTimeout + PingTimeout instead (cleanly stopped on defer, never re-armed).
+	httpSrv := &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       0,
+		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
+			if ln != nil {
+				if uid, sec, ok := ln.LookupConnUser(c); ok {
+					return context.WithValue(ctx, httpConnUserKey{}, httpConnUserVal{userID: uid, userSecret: sec})
+				}
+			}
+			return ctx
+		},
+		ConnState: func(c net.Conn, cs http.ConnState) {
+			if (cs == http.StateClosed || cs == http.StateHijacked) && ln != nil {
+				ln.ForgetConnUser(c)
+			}
+		},
+	}
+	if err := http2.ConfigureServer(httpSrv, &http2.Server{
+		MaxUploadBufferPerConnection: 16 << 20, // 16MB connection window for high-BDP WAN
+		MaxUploadBufferPerStream:     4 << 20,  // 4MB per-stream window
+		MaxReadFrameSize:             65536,    // 64KB max H2 DATA frame
+		IdleTimeout:                  0,
+		ReadIdleTimeout:              45 * time.Second,
+		PingTimeout:                  15 * time.Second,
+	}); err != nil {
+		srvCancel()
+		optSrv.Close()
+		_ = helixReg.Close()
+		_ = humaSrv.Close()
+		rec.Close()
+		return nil, err
+	}
+
+	rawLn, err := netutil.ListenTCPNoMPTCP(srvCtx, "tcp", fmt.Sprintf(":%d", cfg.TCPPort))
+	if err != nil {
+		srvCancel()
+		optSrv.Close()
+		_ = helixReg.Close()
+		_ = humaSrv.Close()
+		rec.Close()
+		return nil, fmt.Errorf("tcp listen :%d: %w", cfg.TCPPort, err)
+	}
+	isLoopbackDonor := strings.HasPrefix(cfg.RealityDonor, "127.0.0.1:") || strings.HasPrefix(cfg.RealityDonor, "[::1]:")
+	isLocalhostDonor := strings.HasPrefix(strings.ToLower(cfg.RealityDonor), "localhost:")
+	skipInitialProbe := isLoopbackDonor && cfg.DonorPool == nil && len(cfg.DonorCandidates) == 0
+
+	donorPool := cfg.DonorPool
+	if donorPool == nil {
+		if len(cfg.DonorCandidates) > 0 {
+			cands := make([]string, 0, 1+len(cfg.DonorCandidates))
+			if explicitDonor != "" {
+				cands = append(cands, explicitDonor)
+			}
+			cands = append(cands, cfg.DonorCandidates...)
+			donorPool = reality.NewDonorPool(cands)
+		} else if (explicitDonor == "" || cfg.DonorAuto) && !isLoopbackDonor && !isLocalhostDonor {
+			cands := make([]string, 0, 1+len(reality.DefaultDonors))
+			if cfg.RealityDonor != "" {
+				cands = append(cands, cfg.RealityDonor)
+			}
+			cands = append(cands, reality.DefaultDonors...)
+			donorPool = reality.NewDonorPool(cands)
+		}
+	}
+	donorList := cfg.DonorCandidates
+	if len(donorList) == 0 && donorPool != nil {
+		donorList = donorPool.Candidates()
+	}
+
+	var rsaSigner crypto.Signer
+	if rsaKey != nil {
+		rsaSigner = rsaKey
+	}
+	var userLookupFn func([8]byte) (string, bool)
+	if userStore != nil {
+		userLookupFn = userStore.LookupSecret
+	}
+	ln = reality.NewListenerWithOptions(rawLn, cert, legacyPSK, cfg.RealityDonor, rec, reality.ListenerOptions{
+		ServerStaticSeed:      seed,
+		AllowedShortIDs:       cfg.AllowedShortIDs,
+		UserLookup:            userLookupFn,
+		DonorList:             donorList,
+		DonorPool:             donorPool,
+		AutoScanDonor:         cfg.DonorAuto,
+		ParityRefreshInterval: cfg.DonorRotationInterval,
+		SkipInitialProbe:      skipInitialProbe,
+		SigningKeyRSA:         rsaSigner,
+	})
+	ln.SetDirectHandler(func(c net.Conn) {
+		defer c.Close()
+		// Stage 2: Bind outer Reality TLS 1.3 RFC 5705 EKM directly into inner HLX8/HLX9 handshake.
+		// Phase B (ZTB v2): Skip outer Hop-2 EKM wrapping on bridge-relayed connections so the client's
+		// end-to-end HLX9 X-Wing handshake (pinned to ExitStaticPub) completes cleanly across the RU bridge!
+		leg := c
+		via := "direct"
+		if reality.IsBridgeRelayConn(c) {
+			via = "ztb-direct"
+		} else {
+			leg = reality.WrapEKMConn(c)
+		}
+		rec.Record(diag.Event{Carrier: "helix", Kind: "session_ok", Peer: c.RemoteAddr().String(), Detail: map[string]any{"via": via}})
+		if err := helixReg.HandleCarrierLeg(leg, via); err != nil {
+			rec.Record(diag.Event{Level: "warn", Carrier: "helix", Kind: "session_err", Error: err.Error(), Detail: map[string]any{"via": via}})
+		}
+	})
+	go func() { _ = httpSrv.Serve(ln) }()
+
+	pinHex := ln.CertPinSHA256()
+	if pinBytes, perr := DecodeKey32(pinHex); perr == nil && len(pinBytes) == 32 {
+		copy(certPin[:], pinBytes)
+	}
+
+	activeDonor := ln.ActiveDonor()
+	poolSize := 1
+	if donorPool != nil && donorPool.Len() > 0 {
+		poolSize = donorPool.Len()
+	}
+	srv := &Server{
+		cfg:             cfg,
+		ctx:             srvCtx,
+		cancel:          srvCancel,
+		httpSrv:         httpSrv,
+		realityLn:       ln,
+		opt:             optSrv,
+		helixReg:        helixReg,
+		udpSidecar:      udpSidecarSrv,
+		xhttpSrv:        xhttpSrv,
+		xhttpOriginHTTP: xhttpOriginHTTP,
+		userStore:       userStore,
+		ownsUserStore:   ownsUserStore,
+		humaSrv:         humaSrv,
+		anytlsSrv:       anytlsSrv,
+		Diag:            rec,
+		serverStaticPub: srvPub,
+		certPinHex:      pinHex,
+		certPin:         certPin,
+		effectiveSNI:    cfg.SNI,
+		realityDonor:    activeDonor,
+	}
+	rec.Record(diag.Event{
+		Carrier: "system",
+		Kind:    "server_started",
+		Detail: map[string]any{
+			"version":         "Aether-Helix v8.0",
+			"public_ip":       cfg.PublicIP,
+			"tcp_port":        cfg.TCPPort,
+			"sni":             cfg.SNI,
+			"reality_donor":   activeDonor,
+			"donor_pool_size": poolSize,
+			"stealth_profile": cfg.StealthProfile,
+			"spub_prefix":     srv.ServerStaticPubB64()[:min(8, len(srv.ServerStaticPubB64()))],
+			"pq_algo":         "Helix-v8.0(O1Users+ZTBv2+UDPSidecar+XHTTP+HLX9+SPQRv2+CenShaper)",
+			"carriers":        optSrv.Banner(),
+			"diag_log":        cfg.DiagLogPath,
+		},
+	})
+
+	log.Printf("[Aether-Helix v8.0 Server] READY -> Reality+O1Users+NoMPTCP+(:%d/tcp -> %s, pool=%d) | XHTTP=%s | UDP-Sidecar=%v | Stealth=%s | %s",
+		cfg.TCPPort, activeDonor, poolSize, xhttpSrv.BasePath(), udpSidecarSrv != nil, cfg.StealthProfile, optSrv.Banner())
+	return srv, nil
+}
+
+func (s *Server) Close() error {
+	// Cancel server shutdown context FIRST so all active proxy splices and upstream dials
+	// tear down immediately with zero 15s half-close wedge (MEM-P1-3).
+	if s.cancel != nil {
+		s.cancel()
+	}
+	if s.opt != nil {
+		s.opt.Close()
+	}
+	var firstErr error
+	if s.httpSrv != nil {
+		if err := s.httpSrv.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	// MEM-P2-3: Close realityLn explicitly in case Close() races ahead of httpSrv.Serve(ln) trackListener.
+	if s.realityLn != nil {
+		_ = s.realityLn.Close()
+	}
+	if s.helixReg != nil {
+		_ = s.helixReg.Close()
+	}
+	if s.udpSidecar != nil {
+		_ = s.udpSidecar.Close()
+	}
+	if s.xhttpOriginHTTP != nil {
+		_ = s.xhttpOriginHTTP.Close()
+	}
+	if s.xhttpSrv != nil {
+		_ = s.xhttpSrv.Close()
+	}
+	if s.ownsUserStore && s.userStore != nil {
+		_ = s.userStore.Close()
+	}
+	if s.humaSrv != nil {
+		_ = s.humaSrv.Close()
+	}
+	if s.Diag != nil {
+		s.Diag.Close()
+	}
+	return firstErr
+}

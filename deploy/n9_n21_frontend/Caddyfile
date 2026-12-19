@@ -1,0 +1,26 @@
+# =============================================================================
+# N9: Production Caddy v2 Front-End (Automatic ACME TLS + Native HTTP/2 & HTTP/3)
+#     in front of Aether-Helix v6.0 `/wt/v6` & `/api/v1/pdk`
+# =============================================================================
+
+YOUR_DOMAIN.EXAMPLE {
+    encode zstd gzip
+
+    # N8/N7 Full-duplex unbuffered reverse proxy to local Aether-Helix v6.0 backend
+    @helix_wt path /wt/v6 /api/v1/pdk /api/v1/watm /api/v1/probe
+    handle @helix_wt {
+        reverse_proxy https://127.0.0.1:18443 {
+            flush_interval -1
+            transport http {
+                tls_insecure_skip_verify
+                versions h2 1.1
+            }
+        }
+    }
+
+    # Authentic public cover site for any active prober
+    handle {
+        root * /var/www/html
+        file_server
+    }
+}

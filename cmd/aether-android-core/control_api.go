@@ -1,0 +1,267 @@
+package main
+
+import (
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"strings"
+	"sync/atomic"
+
+	"proto-lab/pkg/aether/core"
+)
+
+const (
+	apiTokenHeader = "X-Aether-Token"
+)
+
+type tunController interface {
+	Active() bool
+	ResetDNSConn()
+	ResetNetwork()
+	StopTun()
+}
+
+// peerCredListener wraps a Unix Domain Socket listener and verifies SO_PEERCRED (same UID)
+// on every accepted connection before handing it to http.Server.
+type peerCredListener struct {
+	*net.UnixListener
+	sockPath    string
+	expectedUID uint32
+	verifyPeer  func(uc *net.UnixConn, expectedUID uint32) error
+	rejected    atomic.Int64
+}
+
+func newControlUnixListener(sockPath string, expectedUID uint32) (*peerCredListener, error) {
+	if strings.TrimSpace(sockPath) == "" {
+		return nil, errors.New("control unix socket path is required")
+	}
+	_ = os.Remove(sockPath)
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: sockPath, Net: "unix"})
+	if err != nil {
+		return nil, fmt.Errorf("listen control unix socket %s: %w", sockPath, err)
+	}
+	ln.SetUnlinkOnClose(true)
+	if err := os.Chmod(sockPath, 0600); err != nil {
+		_ = ln.Close()
+		return nil, fmt.Errorf("chmod 0600 %s: %w", sockPath, err)
+	}
+	return &peerCredListener{
+		UnixListener: ln,
+		sockPath:     sockPath,
+		expectedUID:  expectedUID,
+		verifyPeer:   verifyUnixPeerUID,
+	}, nil
+}
+
+func (l *peerCredListener) Accept() (net.Conn, error) {
+	for {
+		uc, err := l.UnixListener.AcceptUnix()
+		if err != nil {
+			return nil, err
+		}
+		if l.verifyPeer != nil {
+			if verr := l.verifyPeer(uc, l.expectedUID); verr != nil {
+				l.rejected.Add(1)
+				log.Printf("[SEC] Rejected control unix socket peer: %v", verr)
+				_ = uc.Close()
+				continue
+			}
+		}
+		return uc, nil
+	}
+}
+
+func extractRequestToken(r *http.Request) string {
+	if tok := strings.TrimSpace(r.Header.Get(apiTokenHeader)); tok != "" {
+		return tok
+	}
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+		return strings.TrimSpace(auth[7:])
+	}
+	return ""
+}
+
+// requireAPIToken enforces constant-time per-session token verification on EVERY control API route.
+func requireAPIToken(expectedToken string, next http.Handler) http.Handler {
+	expectedBytes := []byte(expectedToken)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if len(expectedBytes) == 0 {
+			writeJSONError(w, http.StatusUnauthorized, "control api token not configured")
+			return
+		}
+		got := extractRequestToken(r)
+		if len(got) != len(expectedBytes) || subtle.ConstantTimeCompare([]byte(got), expectedBytes) != 1 {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func writeJSONError(w http.ResponseWriter, code int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+}
+
+func applyAndroidConfigDefaults(cfg *core.Config) {
+	if cfg.SocksAddr == "" {
+		cfg.SocksAddr = "127.0.0.1:10808"
+	}
+	if cfg.HTTPAddr == "" {
+		cfg.HTTPAddr = "127.0.0.1:10809"
+	}
+	if cfg.TCPPort == 0 {
+		cfg.TCPPort = core.DefaultTCPPort
+	}
+	if cfg.QUICPort == 0 {
+		cfg.QUICPort = cfg.TCPPort
+	}
+	if cfg.RTCPort == 0 {
+		if cfg.TCPPort == core.DefaultTCPPort {
+			cfg.RTCPort = 8444
+		} else {
+			cfg.RTCPort = cfg.TCPPort + 1
+		}
+	}
+	if cfg.SNI == "" || strings.EqualFold(cfg.SNI, "cdn.example.net") {
+		cfg.SNI = core.DefaultConfig("", "").SNI
+	}
+	if cfg.QUICSNI == "" || strings.EqualFold(cfg.QUICSNI, "cdn.example.net") {
+		cfg.QUICSNI = cfg.SNI
+	}
+	cfg.StealthProfile = core.NormalizeStealthProfile(cfg.StealthProfile)
+	cfg.DesyncMode = core.NormalizeDesyncMode(cfg.DesyncMode)
+	if cfg.VideoFPSPkt <= 0 {
+		cfg.VideoFPSPkt = 5
+	}
+}
+
+func newControlMux(engine *core.ClientEngine, tunMgr tunController, cronet *cronetBridge) *http.ServeMux {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeJSONError(w, http.StatusMethodNotAllowed, "GET only")
+			return
+		}
+		st := engine.Status()
+		out := struct {
+			core.EngineStatus
+			TunActive         bool   `json:"tun_active"`
+			TunStack          string `json:"tun_stack"`
+			CronetBridgeReady bool   `json:"cronet_bridge_ready"`
+		}{
+			EngineStatus:      st,
+			TunActive:         tunMgr.Active(),
+			TunStack:          "sing-tun",
+			CronetBridgeReady: cronet != nil && cronet.Available(),
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(out)
+	})
+
+	mux.HandleFunc("/api/start", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSONError(w, http.StatusMethodNotAllowed, "POST only")
+			return
+		}
+		cfg := core.Config{UDPRelay: true}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&cfg); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		applyAndroidConfigDefaults(&cfg)
+		if err := engine.Start(cfg); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(engine.Status())
+	})
+
+	mux.HandleFunc("/api/stop", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSONError(w, http.StatusMethodNotAllowed, "POST only")
+			return
+		}
+		tunMgr.StopTun()
+		engine.Stop()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(engine.Status())
+	})
+
+	// Android Wi-Fi <-> LTE roaming hook: resets non-blocking DNS pool, purges sing-tun NAT,
+	// and proactively spins up a fresh Helix leg without waiting for TCP timeout.
+	mux.HandleFunc("/api/network-change", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSONError(w, http.StatusMethodNotAllowed, "POST only")
+			return
+		}
+		tunMgr.ResetDNSConn()
+		tunMgr.ResetNetwork()
+		engine.TriggerNetworkHandover()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+
+	mux.HandleFunc("/api/probe", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSONError(w, http.StatusMethodNotAllowed, "POST only")
+			return
+		}
+		cfg := core.Config{UDPRelay: true}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&cfg); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		applyAndroidConfigDefaults(&cfg)
+		rep := engine.RunSelfProbe(cfg)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(rep)
+	})
+
+	mux.HandleFunc("/api/parse-uri", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSONError(w, http.StatusMethodNotAllowed, "POST only")
+			return
+		}
+		var req struct {
+			URI string `json:"uri"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		cfg, err := core.ParseURI(req.URI)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(cfg)
+	})
+
+	mux.HandleFunc("/api/build-uri", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSONError(w, http.StatusMethodNotAllowed, "POST only")
+			return
+		}
+		cfg := core.Config{UDPRelay: true}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&cfg); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		applyAndroidConfigDefaults(&cfg)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"uri": cfg.ToURI()})
+	})
+
+	return mux
+}

@@ -1,0 +1,51 @@
+name: Formal Verification (Aether-Helix v7.6)
+
+on:
+  push:
+    paths:
+      - 'docs/formal/**'
+      - 'pkg/aether/helix_crypto/**'
+      - 'pkg/aether/reality/**'
+      - '.github/workflows/formal-verify.yml'
+  pull_request:
+    paths:
+      - 'docs/formal/**'
+      - 'pkg/aether/helix_crypto/**'
+      - 'pkg/aether/reality/**'
+  workflow_dispatch:
+
+jobs:
+  verifpal:
+    name: Verifpal 1.6.9 Symbolic Proof (v7.6 Models)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Verifpal 1.6.9 (Linux amd64)
+        run: |
+          curl -fsSL -o verifpal.zip https://github.com/symbolicsoft/verifpal/releases/download/v1.6.9/verifpal_1.6.9_linux_amd64.zip
+          curl -fsSL -o checksums.txt https://github.com/symbolicsoft/verifpal/releases/download/v1.6.9/verifpal_1.6.9_checksums.txt
+          grep "verifpal_1.6.9_linux_amd64.zip" checksums.txt | sed 's/verifpal_1.6.9_linux_amd64.zip/verifpal.zip/' | sha256sum -c -
+          unzip -o verifpal.zip -d /tmp/verifpal
+          chmod +x /tmp/verifpal/verifpal
+          /tmp/verifpal/verifpal --version
+      - name: Verify Helix v7.6 Verifpal Models (2 concurrent sessions + CRQC HNDL)
+        run: |
+          /tmp/verifpal/verifpal verify --fail-on-attack --result-code \
+            docs/formal/helix_v76_reality.vp \
+            docs/formal/helix_v76_handshake.vp \
+            docs/formal/helix_v76_spqr.vp
+
+  proverif:
+    name: ProVerif Unbounded Proof (helix_v76.pv)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ProVerif
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y proverif
+      - name: Verify Helix v7.6 ProVerif Model
+        run: |
+          proverif docs/formal/helix_v76.pv | tee proverif.log
+          ! grep -q "RESULT .* is false" proverif.log
+          ! grep -q "RESULT .* cannot be proved" proverif.log

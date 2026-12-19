@@ -1,0 +1,1104 @@
+package com.aether.vpn;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.StatusBarManager;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.ComponentName;
+import android.content.Intent;
+import android.content.ServiceConnection;
+import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.Icon;
+import android.net.Uri;
+import android.net.VpnService;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.os.PowerManager;
+import android.provider.Settings;
+import android.text.InputType;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowManager;
+import android.widget.AdapterView;
+import android.widget.ArrayAdapter;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.Spinner;
+import android.widget.Switch;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+public class MainActivity extends Activity {
+    public static final String EXTRA_AUTO_CONNECT = "com.aether.vpn.AUTO_CONNECT";
+    private static final int REQ_VPN = 4201;
+    private static final int REQ_NOTIF = 4202;
+    private static final String DEFAULT_SNI = "github.com";
+
+    private static final String[] CARRIER_KEYS = {"auto", "helix", "anytls", "obscura", "huma", "masque"};
+    private static final String[] CARRIER_LABELS = {
+            "AUTO — Aether-Helix v8.0 (HLX9 + Multi-Node Failover + UDP Fast-Path + gVisor)",
+            "HELIX — v7.5 Direct + H2Connect + Cronet + MultiPath + cmdDATAGRAM",
+            "ANYTLS — AnyTLS v2 (Reality Chrome 133+ + PaddingScheme)",
+            "OBSCURA — Obscura-FEC UDP (опциональный режим)",
+            "HUMA — NetGuise-Huma v2 GET-only (анти-ML TCP)",
+            "MASQUE — QUICstep UDP (опциональный режим)"
+    };
+
+    private static final String[] STEALTH_KEYS = {
+            AetherConfigStore.STEALTH_BALANCED,
+            AetherConfigStore.STEALTH_DAITA_MAX
+    };
+    private static final String[] STEALTH_LABELS = {
+            "Balanced — ≤15% BWO, 0 мс задержка (рекомендовано)",
+            "DAITA-Max — Maybenot-v2 + SAC (~2.2× BWO, макс. анти-ML)"
+    };
+
+    private static final String[] DESYNC_KEYS = {
+            AetherConfigStore.DESYNC_AUTO,
+            AetherConfigStore.DESYNC_TLSREC_SOFT,
+            AetherConfigStore.DESYNC_TLSREC
+    };
+    private static final String[] DESYNC_LABELS = {
+            "Auto — чистый старт + быстрый torst при RST (рекомендовано)",
+            "Soft Fragment — мягкая 3-4 фрагментация ClientHello",
+            "TLSRec — 2-record сплит внутри SNI"
+    };
+
+    private TextView tvStatusBadge, tvCarrierBadge, tvStats, tvProbeResult, tvLogs;
+    private Button btnConnect, btnProbe, btnQuickTile, btnBattery;
+    private EditText etUri, etHost, etTcpPort, etQuicPort, etRtcPort, etPsk, etSni, etQuicSni, etVideoPpf;
+    private EditText etServerStaticPub, etCertPin;
+    private Spinner spCarrier, spStealthProfile, spDesyncMode;
+    private Switch swSplitTunnel, swUdpRelay;
+
+    private boolean donorAutoFlag = false;
+    private String savedShortId = "";
+    private JSONArray savedAltSnis = null;
+    private JSONArray savedDirectDomains = null;
+    private JSONArray savedProxyDomains = null;
+
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    // CODE-P2-10 & CODE-P3-04b: Dedicated background executors for Keystore/disk I/O and bounded status polling.
+    private final ExecutorService storeExec = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "aether-ui-store");
+        t.setDaemon(true);
+        return t;
+    });
+    private final ExecutorService pollExec = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "aether-ui-poll");
+        t.setDaemon(true);
+        return t;
+    });
+    private final AtomicBoolean pollInFlight = new AtomicBoolean(false);
+    private boolean pendingConnectAfterVpn = false;
+    private boolean currentlyRunning = false;
+    private boolean bindRequested = false;
+    private boolean coreBound = false;
+    // M-15 / Code-F-08: Suppress spinner/switch writes until initial saved config finishes loading
+    // AND verify actual value change in onItemSelected so Android's async initial layout pass never
+    // overwrites saved stealth_profile or desync_mode back to index 0!
+    private boolean suppressStealthSave = true;
+    private boolean suppressDesyncSave = true;
+    private boolean suppressSplitSave = true;
+    private boolean suppressUdpSave = true;
+    private String lastSavedStealth = AetherConfigStore.STEALTH_BALANCED;
+    private String lastSavedDesync = AetherConfigStore.DESYNC_AUTO;
+
+    // Binds to persistent :vpn process so libaether_core.so ALWAYS runs EXCLUSIVELY inside :vpn!
+    private final ServiceConnection coreConn = new ServiceConnection() {
+        @Override
+        public void onServiceConnected(ComponentName name, IBinder service) {
+            coreBound = true;
+        }
+
+        @Override
+        public void onServiceDisconnected(ComponentName name) {
+            coreBound = false;
+        }
+    };
+
+    private final Runnable pollTask = new Runnable() {
+        @Override
+        public void run() {
+            pollStatus();
+            uiHandler.postDelayed(this, 2000);
+        }
+    };
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        // M-25 / F-18: Prevent screenshots / recents thumbnails from capturing PSK & keys.
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        if (Build.VERSION.SDK_INT >= 33) {
+            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIF);
+            }
+        }
+        buildUi();
+        loadSavedConfig();
+        // AUD-28: Cronet HttpEngine is initialized exclusively inside :vpn AetherVpnService, never in UI!
+        handleAutoConnectIntent(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleAutoConnectIntent(intent);
+    }
+
+    private void handleAutoConnectIntent(Intent intent) {
+        if (intent != null && intent.getBooleanExtra(EXTRA_AUTO_CONNECT, false)) {
+            intent.removeExtra(EXTRA_AUTO_CONNECT);
+            uiHandler.postDelayed(() -> {
+                if (!currentlyRunning) onToggleConnect();
+            }, 250);
+        }
+    }
+
+    private void bindVpnCoreService() {
+        if (bindRequested) return;
+        try {
+            Intent bindIt = new Intent(this, AetherVpnService.class);
+            bindIt.setAction(AetherVpnService.ACTION_BIND_CORE);
+            // CODE-P2-10: Track bindRequested synchronously so onStop() always unbinds even before onServiceConnected().
+            if (bindService(bindIt, coreConn, BIND_AUTO_CREATE)) {
+                bindRequested = true;
+            }
+        } catch (Exception ignored) {}
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        bindVpnCoreService();
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        if (bindRequested || coreBound) {
+            try { unbindService(coreConn); } catch (Exception ignored) {}
+            bindRequested = false;
+            coreBound = false;
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        uiHandler.removeCallbacksAndMessages(null);
+        storeExec.shutdownNow();
+        pollExec.shutdownNow();
+        super.onDestroy();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        refreshBatteryButtonState();
+        uiHandler.post(pollTask);
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        uiHandler.removeCallbacks(pollTask);
+    }
+
+    private int dp(int v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    private GradientDrawable cardBg(int color, int radiusDp, int strokeColor) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(color);
+        d.setCornerRadius(dp(radiusDp));
+        if (strokeColor != 0) d.setStroke(dp(1), strokeColor);
+        return d;
+    }
+
+    private void buildUi() {
+        ScrollView sv = new ScrollView(this);
+        sv.setBackgroundColor(Color.parseColor("#0B1120"));
+        sv.setFillViewport(true);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(16), dp(20), dp(16), dp(28));
+        sv.addView(root);
+
+        // Title header
+        TextView title = new TextView(this);
+        title.setText("Aether-Helix v8.0");
+        title.setTextColor(Color.parseColor("#F8FAFC"));
+        title.setTextSize(22);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        root.addView(title);
+
+        TextView sub = new TextView(this);
+        sub.setText("gVisor User-Space TUN • HLX9/NoMPTCP • Chrome 133+ • Keystore • Unix IPC");
+        sub.setTextColor(Color.parseColor("#94A3B8"));
+        sub.setTextSize(12);
+        sub.setPadding(0, dp(2), 0, dp(14));
+        root.addView(sub);
+
+        // Status Card
+        LinearLayout statusCard = makeCard();
+        LinearLayout badgeRow = new LinearLayout(this);
+        badgeRow.setOrientation(LinearLayout.HORIZONTAL);
+        badgeRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        tvStatusBadge = new TextView(this);
+        tvStatusBadge.setText("ОТКЛЮЧЕНО");
+        tvStatusBadge.setTextColor(Color.parseColor("#FCA5A5"));
+        tvStatusBadge.setTextSize(13);
+        tvStatusBadge.setTypeface(Typeface.DEFAULT_BOLD);
+        tvStatusBadge.setPadding(dp(10), dp(5), dp(10), dp(5));
+        tvStatusBadge.setBackground(cardBg(Color.parseColor("#450A0A"), 8, Color.parseColor("#991B1B")));
+        badgeRow.addView(tvStatusBadge);
+
+        tvCarrierBadge = new TextView(this);
+        tvCarrierBadge.setText("CARRIER: —");
+        tvCarrierBadge.setTextColor(Color.parseColor("#7DD3FC"));
+        tvCarrierBadge.setTextSize(12);
+        tvCarrierBadge.setTypeface(Typeface.MONOSPACE);
+        tvCarrierBadge.setPadding(dp(10), dp(5), dp(10), dp(5));
+        LinearLayout.LayoutParams cbLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cbLp.leftMargin = dp(8);
+        tvCarrierBadge.setLayoutParams(cbLp);
+        tvCarrierBadge.setBackground(cardBg(Color.parseColor("#082F49"), 8, Color.parseColor("#0369A1")));
+        badgeRow.addView(tvCarrierBadge);
+        statusCard.addView(badgeRow);
+
+        tvStats = new TextView(this);
+        tvStats.setText("TX: 0 KB  |  RX: 0 KB  |  Conns: 0  |  TUN: OFF");
+        tvStats.setTextColor(Color.parseColor("#CBD5E1"));
+        tvStats.setTextSize(12);
+        tvStats.setTypeface(Typeface.MONOSPACE);
+        tvStats.setPadding(0, dp(10), 0, dp(12));
+        statusCard.addView(tvStats);
+
+        btnConnect = makeButton("ПОДКЛЮЧИТЬ VPN", "#0D9488", "#FFFFFF");
+        btnConnect.setOnClickListener(v -> onToggleConnect());
+        statusCard.addView(btnConnect);
+
+        // Quick Settings Tile + Background Battery Unrestriction buttons
+        LinearLayout quickRow = new LinearLayout(this);
+        quickRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnQuickTile = makeButton("Плитка в шторку", "#1E293B", "#E2E8F0");
+        btnBattery = makeButton("Фон: Батарея", "#1E293B", "#FCD34D");
+        LinearLayout.LayoutParams qLp1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        qLp1.topMargin = dp(8);
+        qLp1.rightMargin = dp(5);
+        btnQuickTile.setLayoutParams(qLp1);
+        LinearLayout.LayoutParams qLp2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        qLp2.topMargin = dp(8);
+        qLp2.leftMargin = dp(5);
+        btnBattery.setLayoutParams(qLp2);
+        btnQuickTile.setOnClickListener(v -> onAddQuickTile());
+        btnBattery.setOnClickListener(v -> onRequestIgnoreBattery());
+        quickRow.addView(btnQuickTile);
+        quickRow.addView(btnBattery);
+        statusCard.addView(quickRow);
+        root.addView(statusCard);
+
+        // URI Import/Export Card
+        LinearLayout uriCard = makeCard();
+        uriCard.addView(makeSectionLabel("Быстрый импорт / экспорт aether://"));
+        etUri = makeInput("Вставьте aether://... URI с сервера", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        uriCard.addView(etUri);
+
+        LinearLayout uriBtns = new LinearLayout(this);
+        uriBtns.setOrientation(LinearLayout.HORIZONTAL);
+        Button btnImport = makeButton("Импорт URI", "#1E40AF", "#FFFFFF");
+        Button btnCopy = makeButton("Копировать URI", "#334155", "#E2E8F0");
+        LinearLayout.LayoutParams half = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        half.topMargin = dp(8);
+        half.rightMargin = dp(6);
+        btnImport.setLayoutParams(half);
+        LinearLayout.LayoutParams half2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        half2.topMargin = dp(8);
+        half2.leftMargin = dp(6);
+        btnCopy.setLayoutParams(half2);
+        btnImport.setOnClickListener(v -> onImportUri());
+        btnCopy.setOnClickListener(v -> onCopyUri());
+        uriBtns.addView(btnImport);
+        uriBtns.addView(btnCopy);
+        uriCard.addView(uriBtns);
+        root.addView(uriCard);
+
+        // Settings Card
+        LinearLayout cfgCard = makeCard();
+        cfgCard.addView(makeSectionLabel("Настройки сервера и скрытности"));
+
+        cfgCard.addView(makeFieldLabel("Транспортный режим (Carrier)"));
+        spCarrier = new Spinner(this);
+        ArrayAdapter<String> ad = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, CARRIER_LABELS);
+        ad.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        spCarrier.setAdapter(ad);
+        spCarrier.setBackground(cardBg(Color.parseColor("#1E293B"), 8, Color.parseColor("#334155")));
+        spCarrier.setPadding(dp(8), dp(8), dp(8), dp(8));
+        cfgCard.addView(spCarrier);
+
+        cfgCard.addView(makeFieldLabel("Профиль анти-ML скрытности (Stealth Profile)"));
+        spStealthProfile = new Spinner(this);
+        ArrayAdapter<String> stealthAd = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, STEALTH_LABELS);
+        stealthAd.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        spStealthProfile.setAdapter(stealthAd);
+        spStealthProfile.setBackground(cardBg(Color.parseColor("#1E293B"), 8, Color.parseColor("#334155")));
+        spStealthProfile.setPadding(dp(8), dp(8), dp(8), dp(8));
+        spStealthProfile.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int pos, long id) {
+                if (suppressStealthSave) return;
+                final String profile = STEALTH_KEYS[pos >= 0 && pos < STEALTH_KEYS.length ? pos : 0];
+                if (profile.equals(lastSavedStealth)) return;
+                lastSavedStealth = profile;
+                final android.content.Context appCtx = getApplicationContext();
+                storeExec.execute(() -> AetherConfigStore.setStealthProfile(appCtx, profile));
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {}
+        });
+        cfgCard.addView(spStealthProfile);
+
+        cfgCard.addView(makeFieldLabel("Фрагментация ClientHello (Desync / Fast torst)"));
+        spDesyncMode = new Spinner(this);
+        ArrayAdapter<String> desyncAd = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, DESYNC_LABELS);
+        desyncAd.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        spDesyncMode.setAdapter(desyncAd);
+        spDesyncMode.setBackground(cardBg(Color.parseColor("#1E293B"), 8, Color.parseColor("#334155")));
+        spDesyncMode.setPadding(dp(8), dp(8), dp(8), dp(8));
+        spDesyncMode.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int pos, long id) {
+                if (suppressDesyncSave) return;
+                final String mode = DESYNC_KEYS[pos >= 0 && pos < DESYNC_KEYS.length ? pos : 0];
+                if (mode.equals(lastSavedDesync)) return;
+                lastSavedDesync = mode;
+                final android.content.Context appCtx = getApplicationContext();
+                storeExec.execute(() -> AetherConfigStore.setDesyncMode(appCtx, mode));
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {}
+        });
+        cfgCard.addView(spDesyncMode);
+
+        swSplitTunnel = new Switch(this);
+        swSplitTunnel.setText("Split Tunneling (РФ / банки / LAN напрямую)");
+        swSplitTunnel.setTextColor(Color.parseColor("#E2E8F0"));
+        swSplitTunnel.setTextSize(13);
+        swSplitTunnel.setChecked(AetherConfigStore.DEFAULT_SPLIT_TUNNEL);
+        swSplitTunnel.setPadding(dp(4), dp(12), dp(4), dp(6));
+        swSplitTunnel.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            if (suppressSplitSave) return;
+            final android.content.Context appCtx = getApplicationContext();
+            storeExec.execute(() -> AetherConfigStore.setSplitTunnelEnabled(appCtx, isChecked));
+        });
+        cfgCard.addView(swSplitTunnel);
+
+        swUdpRelay = new Switch(this);
+        swUdpRelay.setText("UDP-over-Helix (игры, Discord, WebRTC, звонки; QUIC 443 → TCP)");
+        swUdpRelay.setTextColor(Color.parseColor("#E2E8F0"));
+        swUdpRelay.setTextSize(13);
+        swUdpRelay.setChecked(AetherConfigStore.DEFAULT_UDP_RELAY);
+        swUdpRelay.setPadding(dp(4), dp(6), dp(4), dp(6));
+        swUdpRelay.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            if (suppressUdpSave) return;
+            final android.content.Context appCtx = getApplicationContext();
+            storeExec.execute(() -> AetherConfigStore.setUdpRelayEnabled(appCtx, isChecked));
+        });
+        cfgCard.addView(swUdpRelay);
+
+        cfgCard.addView(makeFieldLabel("Сервер (IP или домен)"));
+        etHost = makeInput("vpn.example.com или IP сервера", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        cfgCard.addView(etHost);
+
+        LinearLayout portRow = new LinearLayout(this);
+        portRow.setOrientation(LinearLayout.HORIZONTAL);
+        etTcpPort = makePortCol(portRow, "TCP/HTTPS", "443");
+        etQuicPort = makePortCol(portRow, "QUIC UDP", "443");
+        etRtcPort = makePortCol(portRow, "RTC UDP", "8444");
+        cfgCard.addView(portRow);
+
+        cfgCard.addView(makeFieldLabel("Pre-Shared Key (PSK, шифруется Android Keystore)"));
+        etPsk = makeInput("Ключ из вывода aether-server", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        cfgCard.addView(etPsk);
+
+        cfgCard.addView(makeFieldLabel("Server Static PubKey (spub, опционально)"));
+        etServerStaticPub = makeInput("base64url 32B pubkey из aether://", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        cfgCard.addView(etServerStaticPub);
+
+        cfgCard.addView(makeFieldLabel("Reality Cert Pin (SHA-256, опционально)"));
+        etCertPin = makeInput("SHA-256 hex/base64url certpin", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        cfgCard.addView(etCertPin);
+
+        cfgCard.addView(makeFieldLabel("Внешний Cover SNI (Chrome 133+ ALPS 17613)"));
+        etSni = makeInput(DEFAULT_SNI, InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        cfgCard.addView(etSni);
+
+        cfgCard.addView(makeFieldLabel("Внутренний QUIC SNI (скрыт через QUICstep)"));
+        etQuicSni = makeInput(DEFAULT_SNI, InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        cfgCard.addView(etQuicSni);
+
+        cfgCard.addView(makeFieldLabel("Obscura-RTP пакетов на видеокадр (5 ≈ 135 KB/s)"));
+        etVideoPpf = makeInput("5", InputType.TYPE_CLASS_NUMBER);
+        cfgCard.addView(etVideoPpf);
+
+        btnProbe = makeButton("SELF-PROBE (проверить ТСПУ и носители)", "#4338CA", "#FFFFFF");
+        LinearLayout.LayoutParams pbLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pbLp.topMargin = dp(12);
+        btnProbe.setLayoutParams(pbLp);
+        btnProbe.setOnClickListener(v -> onRunProbe());
+        cfgCard.addView(btnProbe);
+
+        tvProbeResult = new TextView(this);
+        tvProbeResult.setTextColor(Color.parseColor("#A5F3FC"));
+        tvProbeResult.setTextSize(12);
+        tvProbeResult.setTypeface(Typeface.MONOSPACE);
+        tvProbeResult.setPadding(0, dp(8), 0, 0);
+        tvProbeResult.setVisibility(View.GONE);
+        cfgCard.addView(tvProbeResult);
+        root.addView(cfgCard);
+
+        // Logs Card
+        LinearLayout logCard = makeCard();
+        logCard.addView(makeSectionLabel("Живые логи ядра Aether"));
+        tvLogs = new TextView(this);
+        tvLogs.setText("Ожидание запуска...");
+        tvLogs.setTextColor(Color.parseColor("#94A3B8"));
+        tvLogs.setTextSize(11);
+        tvLogs.setTypeface(Typeface.MONOSPACE);
+        tvLogs.setBackgroundColor(Color.parseColor("#020617"));
+        tvLogs.setPadding(dp(10), dp(10), dp(10), dp(10));
+        logCard.addView(tvLogs);
+        root.addView(logCard);
+
+        setContentView(sv);
+    }
+
+    private LinearLayout makeCard() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(cardBg(Color.parseColor("#111827"), 14, Color.parseColor("#1F2937")));
+        card.setPadding(dp(14), dp(14), dp(14), dp(14));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dp(12);
+        card.setLayoutParams(lp);
+        return card;
+    }
+
+    private TextView makeSectionLabel(String txt) {
+        TextView tv = new TextView(this);
+        tv.setText(txt);
+        tv.setTextColor(Color.parseColor("#E2E8F0"));
+        tv.setTextSize(14);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setPadding(0, 0, 0, dp(8));
+        return tv;
+    }
+
+    private TextView makeFieldLabel(String txt) {
+        TextView tv = new TextView(this);
+        tv.setText(txt);
+        tv.setTextColor(Color.parseColor("#94A3B8"));
+        tv.setTextSize(12);
+        tv.setPadding(0, dp(8), 0, dp(4));
+        return tv;
+    }
+
+    private EditText makeInput(String hint, int inputType) {
+        EditText et = new EditText(this);
+        et.setHint(hint);
+        et.setHintTextColor(Color.parseColor("#475569"));
+        et.setTextColor(Color.parseColor("#F8FAFC"));
+        et.setTextSize(14);
+        et.setInputType(inputType);
+        et.setSingleLine(true);
+        et.setBackground(cardBg(Color.parseColor("#1E293B"), 8, Color.parseColor("#334155")));
+        et.setPadding(dp(10), dp(9), dp(10), dp(9));
+        return et;
+    }
+
+    private EditText makePortCol(LinearLayout row, String label, String defVal) {
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        lp.rightMargin = dp(6);
+        col.setLayoutParams(lp);
+        col.addView(makeFieldLabel(label));
+        EditText et = makeInput(defVal, InputType.TYPE_CLASS_NUMBER);
+        et.setText(defVal);
+        col.addView(et);
+        row.addView(col);
+        return et;
+    }
+
+    private Button makeButton(String text, String bgHex, String fgHex) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setTextColor(Color.parseColor(fgHex));
+        b.setTextSize(13);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setAllCaps(false);
+        b.setBackground(cardBg(Color.parseColor(bgHex), 10, 0));
+        b.setPadding(dp(12), dp(12), dp(12), dp(12));
+        return b;
+    }
+
+    private int parseIntOr(EditText et, int def) {
+        try {
+            return Integer.parseInt(et.getText().toString().trim());
+        } catch (Exception e) {
+            return def;
+        }
+    }
+
+    private String selectedStealthProfile() {
+        int pos = spStealthProfile != null ? spStealthProfile.getSelectedItemPosition() : 0;
+        return STEALTH_KEYS[pos >= 0 && pos < STEALTH_KEYS.length ? pos : 0];
+    }
+
+    private String selectedDesyncMode() {
+        int pos = spDesyncMode != null ? spDesyncMode.getSelectedItemPosition() : 0;
+        return DESYNC_KEYS[pos >= 0 && pos < DESYNC_KEYS.length ? pos : 0];
+    }
+
+    private JSONObject buildConfigJson() throws Exception {
+        JSONObject o = new JSONObject();
+        o.put("name", "Aether Android");
+        o.put("host", etHost.getText().toString().trim());
+        o.put("tcp_port", parseIntOr(etTcpPort, 443));
+        o.put("quic_port", parseIntOr(etQuicPort, 443));
+        o.put("rtc_port", parseIntOr(etRtcPort, 8444));
+        o.put("psk", etPsk.getText().toString().trim());
+        String spub = etServerStaticPub.getText().toString().trim();
+        if (!spub.isEmpty()) o.put("server_static_pub", spub);
+        String cpin = etCertPin.getText().toString().trim();
+        if (!cpin.isEmpty()) o.put("cert_pin", cpin);
+        if (savedShortId != null && !savedShortId.isEmpty()) o.put("short_id", savedShortId);
+        if (donorAutoFlag) o.put("donor_auto", true);
+        if (savedAltSnis != null && savedAltSnis.length() > 0) o.put("alt_snis", savedAltSnis);
+        if (savedDirectDomains != null && savedDirectDomains.length() > 0) o.put("direct_domains", savedDirectDomains);
+        if (savedProxyDomains != null && savedProxyDomains.length() > 0) o.put("proxy_domains", savedProxyDomains);
+        o.put("split_tunnel", swSplitTunnel != null && swSplitTunnel.isChecked());
+        o.put("udp_relay", swUdpRelay == null || swUdpRelay.isChecked());
+        String sniVal = etSni.getText().toString().trim();
+        String qsniVal = etQuicSni.getText().toString().trim();
+        o.put("sni", sniVal.isEmpty() ? DEFAULT_SNI : sniVal);
+        o.put("quic_sni", qsniVal.isEmpty() ? (sniVal.isEmpty() ? DEFAULT_SNI : sniVal) : qsniVal);
+        int pos = spCarrier.getSelectedItemPosition();
+        o.put("carrier", CARRIER_KEYS[pos >= 0 && pos < CARRIER_KEYS.length ? pos : 0]);
+        o.put("stealth_profile", selectedStealthProfile());
+        String dm = selectedDesyncMode();
+        if (!dm.isEmpty()) o.put("desync_mode", dm);
+        o.put("socks_addr", "127.0.0.1:10808");
+        o.put("http_addr", "127.0.0.1:10809");
+        o.put("video_ppf", parseIntOr(etVideoPpf, 5));
+        return o;
+    }
+
+    private void saveConfigAsync(Runnable onSuccess, Runnable onFailure) {
+        final String serialized;
+        try {
+            serialized = buildConfigJson().toString();
+        } catch (Exception e) {
+            if (onFailure != null) onFailure.run();
+            return;
+        }
+        final android.content.Context appCtx = getApplicationContext();
+        storeExec.execute(() -> {
+            boolean ok = AetherConfigStore.saveConfigJson(appCtx, serialized);
+            if (ok) {
+                AetherTileService.requestRefresh(appCtx);
+                if (onSuccess != null) {
+                    uiHandler.post(onSuccess);
+                }
+            } else {
+                if (onFailure != null) {
+                    uiHandler.post(onFailure);
+                } else {
+                    uiHandler.post(() -> Toast.makeText(MainActivity.this, "Ошибка сохранения в Android Keystore", Toast.LENGTH_LONG).show());
+                }
+            }
+        });
+    }
+
+    private void saveConfig() {
+        saveConfigAsync(null, null);
+    }
+
+    private void loadSavedConfig() {
+        etHost.setText("");
+        etTcpPort.setText("443");
+        etQuicPort.setText("443");
+        etRtcPort.setText("8444");
+        etSni.setText(DEFAULT_SNI);
+        etQuicSni.setText(DEFAULT_SNI);
+        etVideoPpf.setText("5");
+        final android.content.Context appCtx = getApplicationContext();
+        storeExec.execute(() -> {
+            final String raw = AetherConfigStore.loadConfigJson(appCtx);
+            final String fallbackProfile = raw.isEmpty() ? AetherConfigStore.getStealthProfile(appCtx) : AetherConfigStore.STEALTH_BALANCED;
+            final boolean fallbackSplit = AetherConfigStore.isSplitTunnelEnabled(appCtx);
+            final String fallbackDesync = AetherConfigStore.getDesyncMode(appCtx);
+            final boolean fallbackUdp = AetherConfigStore.isUdpRelayEnabled(appCtx);
+            uiHandler.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (raw.isEmpty()) {
+                    selectStealthSpinner(fallbackProfile);
+                    selectDesyncSpinner(fallbackDesync);
+                    setSplitSwitch(fallbackSplit);
+                    setUdpSwitch(fallbackUdp);
+                    return;
+                }
+                try {
+                    applyConfigJson(new JSONObject(raw), fallbackProfile, fallbackSplit, fallbackDesync, fallbackUdp);
+                } catch (Exception ignored) {
+                    selectStealthSpinner(fallbackProfile);
+                    selectDesyncSpinner(fallbackDesync);
+                    setSplitSwitch(fallbackSplit);
+                    setUdpSwitch(fallbackUdp);
+                }
+            });
+        });
+    }
+
+    private void setSplitSwitch(boolean enabled) {
+        if (swSplitTunnel == null) return;
+        suppressSplitSave = true;
+        try {
+            swSplitTunnel.setChecked(enabled);
+        } finally {
+            suppressSplitSave = false;
+        }
+    }
+
+    private void setUdpSwitch(boolean enabled) {
+        if (swUdpRelay == null) return;
+        suppressUdpSave = true;
+        try {
+            swUdpRelay.setChecked(enabled);
+        } finally {
+            suppressUdpSave = false;
+        }
+    }
+
+    private void selectStealthSpinner(String profile) {
+        if (spStealthProfile == null) return;
+        String norm = AetherConfigStore.normalizeStealthProfile(profile);
+        lastSavedStealth = norm;
+        suppressStealthSave = true;
+        int idx = 0;
+        for (int i = 0; i < STEALTH_KEYS.length; i++) {
+            if (STEALTH_KEYS[i].equals(norm)) {
+                idx = i;
+                break;
+            }
+        }
+        spStealthProfile.setSelection(idx, false);
+        spStealthProfile.post(() -> suppressStealthSave = false);
+    }
+
+    private void selectDesyncSpinner(String mode) {
+        if (spDesyncMode == null) return;
+        String norm = AetherConfigStore.normalizeDesyncMode(mode);
+        lastSavedDesync = norm;
+        suppressDesyncSave = true;
+        int idx = 0;
+        for (int i = 0; i < DESYNC_KEYS.length; i++) {
+            if (DESYNC_KEYS[i].equals(norm)) {
+                idx = i;
+                break;
+            }
+        }
+        spDesyncMode.setSelection(idx, false);
+        spDesyncMode.post(() -> suppressDesyncSave = false);
+    }
+
+    /**
+     * AUD-23: MainActivity NEVER spawns libaether_core.so directly!
+     * It asks :vpn AetherVpnService (via bindService ACTION_BIND_CORE) and waits for the Unix API socket.
+     */
+    private void ensureVpnCoreReady() throws Exception {
+        if (AetherCoreBridge.isApiAlive(this)) return;
+        uiHandler.post(this::bindVpnCoreService);
+        if (!AetherCoreBridge.waitForApi(this, 4500)) {
+            throw new Exception("Сервис :vpn не отвечает по Unix API (перезапустите приложение)");
+        }
+    }
+
+    private void onAddQuickTile() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            StatusBarManager sbm = getSystemService(StatusBarManager.class);
+            if (sbm != null) {
+                sbm.requestAddTileService(
+                        new ComponentName(this, AetherTileService.class),
+                        "Aether Helix",
+                        Icon.createWithResource(this, R.drawable.ic_qs_aether),
+                        getMainExecutor(),
+                        result -> {
+                            if (result == StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED) {
+                                Toast.makeText(this, "Плитка «Aether Helix» добавлена в шторку!", Toast.LENGTH_SHORT).show();
+                            } else if (result == StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED) {
+                                Toast.makeText(this, "Плитка «Aether Helix» уже есть в шторке", Toast.LENGTH_SHORT).show();
+                            } else {
+                                Toast.makeText(this, "Откройте шторку → Изменить → перетащите «Aether Helix»", Toast.LENGTH_LONG).show();
+                            }
+                        }
+                );
+                return;
+            }
+        }
+        Toast.makeText(this, "Смахните шторку вниз → Изменить (карандаш) → добавьте плитку «Aether Helix»", Toast.LENGTH_LONG).show();
+    }
+
+    private void refreshBatteryButtonState() {
+        if (btnBattery == null) return;
+        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+        boolean ignoring = pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+        if (ignoring) {
+            btnBattery.setText("Фон: Без ограничений ✓");
+            btnBattery.setTextColor(Color.parseColor("#86EFAC"));
+            btnBattery.setBackground(cardBg(Color.parseColor("#052E16"), 10, Color.parseColor("#15803D")));
+        } else {
+            btnBattery.setText("Фон: Снять лимит батареи");
+            btnBattery.setTextColor(Color.parseColor("#FCD34D"));
+            btnBattery.setBackground(cardBg(Color.parseColor("#451A03"), 10, Color.parseColor("#B45309")));
+        }
+    }
+
+    private void onRequestIgnoreBattery() {
+        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+        if (pm != null && pm.isIgnoringBatteryOptimizations(getPackageName())) {
+            Toast.makeText(this, "Фоновая работа уже разрешена без ограничений батареи!", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        try {
+            Intent it = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+            it.setData(Uri.parse("package:" + getPackageName()));
+            startActivity(it);
+        } catch (Exception e) {
+            try {
+                startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+            } catch (Exception ex) {
+                Toast.makeText(this, "Откройте Настройки → Батарея → Aether Stealth → Без ограничений", Toast.LENGTH_LONG).show();
+            }
+        }
+    }
+
+    private void applyConfigJson(JSONObject c, String fallbackStealthProfile, boolean fallbackSplit, String fallbackDesync, boolean fallbackUdp) {
+        etHost.setText(c.optString("host", ""));
+        etTcpPort.setText(String.valueOf(c.optInt("tcp_port", 443)));
+        etQuicPort.setText(String.valueOf(c.optInt("quic_port", 443)));
+        etRtcPort.setText(String.valueOf(c.optInt("rtc_port", 8444)));
+        etPsk.setText(c.optString("psk", ""));
+        etServerStaticPub.setText(c.optString("server_static_pub", ""));
+        etCertPin.setText(c.optString("cert_pin", ""));
+        savedShortId = c.optString("short_id", "").trim();
+        donorAutoFlag = c.optBoolean("donor_auto", false);
+        savedAltSnis = c.optJSONArray("alt_snis");
+        savedDirectDomains = c.optJSONArray("direct_domains");
+        savedProxyDomains = c.optJSONArray("proxy_domains");
+        boolean splitVal = c.has("split_tunnel") ? c.optBoolean("split_tunnel", fallbackSplit) : fallbackSplit;
+        setSplitSwitch(splitVal);
+        boolean udpVal = c.has("udp_relay") ? c.optBoolean("udp_relay", fallbackUdp) : fallbackUdp;
+        setUdpSwitch(udpVal);
+        String sni = c.optString("sni", DEFAULT_SNI);
+        if ("cdn.example.net".equalsIgnoreCase(sni) || sni.isEmpty()) sni = DEFAULT_SNI;
+        String qsni = c.optString("quic_sni", sni);
+        if ("cdn.example.net".equalsIgnoreCase(qsni) || qsni.isEmpty()) qsni = sni;
+        etSni.setText(sni);
+        etQuicSni.setText(qsni);
+        etVideoPpf.setText(String.valueOf(c.optInt("video_ppf", 5)));
+        String car = c.optString("carrier", "auto");
+        for (int i = 0; i < CARRIER_KEYS.length; i++) {
+            if (CARRIER_KEYS[i].equalsIgnoreCase(car)) {
+                spCarrier.setSelection(i);
+                break;
+            }
+        }
+        selectStealthSpinner(c.optString("stealth_profile", fallbackStealthProfile));
+        selectDesyncSpinner(c.has("desync_mode") ? c.optString("desync_mode", fallbackDesync) : fallbackDesync);
+    }
+
+    private void onImportUri() {
+        String uri = etUri.getText().toString().trim();
+        if (uri.isEmpty()) {
+            ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (cm != null && cm.hasPrimaryClip() && cm.getPrimaryClip() != null && cm.getPrimaryClip().getItemCount() > 0) {
+                CharSequence cs = cm.getPrimaryClip().getItemAt(0).getText();
+                if (cs != null) uri = cs.toString().trim();
+            }
+        }
+        if (uri.isEmpty()) {
+            Toast.makeText(this, "Вставьте aether:// URI в поле или скопируйте в буфер", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final String finalUri = uri;
+        new Thread(() -> {
+            try {
+                ensureVpnCoreReady();
+                JSONObject req = new JSONObject().put("uri", finalUri);
+                JSONObject cfg = AetherCoreBridge.httpJson(getApplicationContext(), "POST", "/api/parse-uri", req, 4000);
+                String fallbackProf = AetherConfigStore.getStealthProfile(getApplicationContext());
+                boolean fallbackSplit = AetherConfigStore.isSplitTunnelEnabled(getApplicationContext());
+                String fallbackDesync = AetherConfigStore.getDesyncMode(getApplicationContext());
+                boolean fallbackUdp = AetherConfigStore.isUdpRelayEnabled(getApplicationContext());
+                uiHandler.post(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    applyConfigJson(cfg, fallbackProf, fallbackSplit, fallbackDesync, fallbackUdp);
+                    etUri.setText(finalUri);
+                    saveConfigAsync(
+                            () -> Toast.makeText(this, "Конфигурация импортирована и зашифрована Keystore!", Toast.LENGTH_SHORT).show(),
+                            () -> Toast.makeText(this, "Ошибка шифрования Android Keystore — конфигурация не сохранена!", Toast.LENGTH_LONG).show()
+                    );
+                });
+            } catch (Exception e) {
+                uiHandler.post(() -> Toast.makeText(this, "Ошибка URI: " + e.getMessage(), Toast.LENGTH_LONG).show());
+            }
+        }, "aether-import-uri").start();
+    }
+
+    private void onCopyUri() {
+        saveConfig();
+        final JSONObject cfg;
+        try {
+            cfg = buildConfigJson();
+        } catch (Exception e) {
+            Toast.makeText(this, "Ошибка: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+            return;
+        }
+        new Thread(() -> {
+            try {
+                ensureVpnCoreReady();
+                JSONObject resp = AetherCoreBridge.httpJson(getApplicationContext(), "POST", "/api/build-uri", cfg, 4000);
+                String uri = resp.optString("uri", "");
+                uiHandler.post(() -> {
+                    ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                    if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("aether", uri));
+                    etUri.setText(uri);
+                    Toast.makeText(this, "aether:// URI скопирован в буфер!", Toast.LENGTH_SHORT).show();
+                });
+            } catch (Exception e) {
+                uiHandler.post(() -> Toast.makeText(this, "Ошибка: " + e.getMessage(), Toast.LENGTH_SHORT).show());
+            }
+        }, "aether-copy-uri").start();
+    }
+
+    private void onRunProbe() {
+        if (etHost.getText().toString().trim().isEmpty()) {
+            Toast.makeText(this, "Укажите IP/домен сервера", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        saveConfig();
+        final JSONObject probeCfg;
+        try {
+            probeCfg = buildConfigJson();
+        } catch (Exception e) {
+            Toast.makeText(this, "Ошибка конфигурации: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+            return;
+        }
+        btnProbe.setEnabled(false);
+        btnProbe.setText("Выполняется Self-Probe...");
+        tvProbeResult.setVisibility(View.VISIBLE);
+        tvProbeResult.setText("Тестируем Reality Chrome 133+, H2Connect, Obscura-RTP...");
+        new Thread(() -> {
+            try {
+                ensureVpnCoreReady();
+                JSONObject rep = AetherCoreBridge.httpJson(getApplicationContext(), "POST", "/api/probe", probeCfg, 25000);
+                String txt = String.format(
+                        "TCP/Reality: %s (%.0f ms)\nMASQUE UDP:  %s (%.0f ms)\nObscura-RTP: %s (%.0f ms)\nРекомендован: %s",
+                        rep.optBoolean("tcp_probe_ok") ? "OK" : "BLOCKED", rep.optDouble("tcp_rtt_ms"),
+                        rep.optBoolean("masque_ok") ? "OK" : "BLOCKED", rep.optDouble("masque_rtt_ms"),
+                        rep.optBoolean("obscura_ok") ? "OK" : "BLOCKED", rep.optDouble("obscura_rtt_ms"),
+                        rep.optString("recommended", "helix").toUpperCase()
+                );
+                uiHandler.post(() -> {
+                    tvProbeResult.setText(txt);
+                    btnProbe.setEnabled(true);
+                    btnProbe.setText("SELF-PROBE (проверить ТСПУ и носители)");
+                });
+            } catch (Exception e) {
+                uiHandler.post(() -> {
+                    tvProbeResult.setText("Ошибка Self-Probe: " + e.getMessage());
+                    btnProbe.setEnabled(true);
+                    btnProbe.setText("SELF-PROBE (проверить ТСПУ и носители)");
+                });
+            }
+        }, "aether-probe").start();
+    }
+
+    private void onToggleConnect() {
+        if (currentlyRunning) {
+            Intent stop = new Intent(this, AetherVpnService.class);
+            stop.setAction(AetherVpnService.ACTION_DISCONNECT);
+            startService(stop);
+            btnConnect.setText("ОТКЛЮЧЕНИЕ...");
+            return;
+        }
+        if (etHost.getText().toString().trim().isEmpty() || etPsk.getText().toString().trim().isEmpty()) {
+            Toast.makeText(this, "Заполните Сервер и PSK (или импортируйте aether:// URI)", Toast.LENGTH_LONG).show();
+            return;
+        }
+        // CODE-P2-10 & CODE-P3-03: Persist encrypted config off the UI thread BEFORE starting :vpn service
+        // without passing plaintext PSK inside Intent extras!
+        saveConfigAsync(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            Intent perm = VpnService.prepare(this);
+            if (perm != null) {
+                pendingConnectAfterVpn = true;
+                startActivityForResult(perm, REQ_VPN);
+            } else {
+                launchVpnService();
+            }
+        }, () -> Toast.makeText(this, "Не удалось сохранить конфигурацию в Keystore", Toast.LENGTH_LONG).show());
+    }
+
+    @Override
+    protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (req == REQ_VPN && res == RESULT_OK && pendingConnectAfterVpn) {
+            pendingConnectAfterVpn = false;
+            launchVpnService();
+        }
+    }
+
+    private void launchVpnService() {
+        try {
+            Intent it = new Intent(this, AetherVpnService.class);
+            it.setAction(AetherVpnService.ACTION_CONNECT);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(it);
+            } else {
+                startService(it);
+            }
+            btnConnect.setText("ПОДКЛЮЧЕНИЕ...");
+        } catch (Exception e) {
+            Toast.makeText(this, "Ошибка запуска VPN: " + e.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void pollStatus() {
+        // CODE-P3-04b: Coalesce status polls on a single executor so slow IPC never spawns unbounded threads.
+        if (!pollInFlight.compareAndSet(false, true)) {
+            return;
+        }
+        final android.content.Context appCtx = getApplicationContext();
+        try {
+            pollExec.execute(() -> {
+                try {
+                    JSONObject st = AetherCoreBridge.httpJson(appCtx, "GET", "/api/status", null, 1500);
+                    String lastErr = AetherConfigStore.getLastError(appCtx);
+                    uiHandler.post(() -> {
+                        if (!isFinishing() && !isDestroyed()) {
+                            renderStatus(st, lastErr);
+                        }
+                    });
+                } catch (Exception ignored) {
+                    String err = AetherConfigStore.getLastError(appCtx);
+                    if (!err.isEmpty()) {
+                        uiHandler.post(() -> {
+                            if (!isFinishing() && !isDestroyed()) {
+                                tvLogs.setText("ERROR: " + err);
+                            }
+                        });
+                    }
+                } finally {
+                    pollInFlight.set(false);
+                }
+            });
+        } catch (Exception e) {
+            pollInFlight.set(false);
+        }
+    }
+
+    private void renderStatus(JSONObject st, String lastErr) {
+        boolean running = st.optBoolean("running", false);
+        boolean tun = st.optBoolean("tun_active", false);
+        boolean cronetReady = st.optBoolean("cronet_bridge_ready", false);
+        String tunStack = st.optString("tun_stack", "sing-tun");
+        currentlyRunning = running;
+
+        if (running) {
+            tvStatusBadge.setText("ПОДКЛЮЧЕНО");
+            tvStatusBadge.setTextColor(Color.parseColor("#86EFAC"));
+            tvStatusBadge.setBackground(cardBg(Color.parseColor("#052E16"), 8, Color.parseColor("#15803D")));
+            btnConnect.setText("ОТКЛЮЧИТЬ VPN");
+            btnConnect.setBackground(cardBg(Color.parseColor("#B91C1C"), 10, 0));
+        } else {
+            tvStatusBadge.setText("ОТКЛЮЧЕНО");
+            tvStatusBadge.setTextColor(Color.parseColor("#FCA5A5"));
+            tvStatusBadge.setBackground(cardBg(Color.parseColor("#450A0A"), 8, Color.parseColor("#991B1B")));
+            btnConnect.setText("ПОДКЛЮЧИТЬ VPN");
+            btnConnect.setBackground(cardBg(Color.parseColor("#0D9488"), 10, 0));
+        }
+
+        String car = st.optString("active_carrier", "—");
+        String hCar = st.optString("helix_carrier", "");
+        tvCarrierBadge.setText("CARRIER: " + (car.isEmpty() ? "—" : car.toUpperCase()) + (hCar.isEmpty() ? "" : " [" + hCar.toUpperCase() + "]"));
+
+        long tx = st.optLong("tx_bytes", 0);
+        long rx = st.optLong("rx_bytes", 0);
+        long ac = st.optLong("active_conns", 0);
+        long legs = st.optLong("helix_legs", 0);
+        long rot = st.optLong("helix_rotations", 0);
+        long z0 = st.optLong("helix_zero_rtt", 0);
+        long ho = st.optLong("helix_handovers", 0);
+        long fec = st.optLong("fec_recovered", 0);
+        long up = st.optLong("uptime_sec", 0);
+        boolean splitOn = st.optBoolean("split_tunnel", false);
+        long directConns = st.optLong("direct_conns", 0);
+        boolean udpOn = st.optBoolean("udp_relay", true);
+        String activeDesync = st.optString("desync_mode", "");
+        tvStats.setText(String.format(
+                "TX: %s | RX: %s | Conns: %d%s | Legs: %d | 0-RTT: %d | Rot: %d | HO: %d | Up: %ds | TUN: %s%s%s%s",
+                fmtBytes(tx), fmtBytes(rx), ac,
+                splitOn ? (" | Split Direct: " + directConns) : "",
+                legs, z0, rot, ho, up,
+                tun ? (tunStack + " ON") : "OFF",
+                udpOn ? " | UDP" : "",
+                activeDesync.isEmpty() ? "" : (" | Desync:" + activeDesync),
+                cronetReady ? " | Cronet" : ""
+        ));
+
+        JSONArray logs = st.optJSONArray("logs");
+        if (logs != null && logs.length() > 0) {
+            StringBuilder sb = new StringBuilder();
+            int start = Math.max(0, logs.length() - 18);
+            for (int i = start; i < logs.length(); i++) {
+                sb.append(logs.optString(i)).append('\n');
+            }
+            if (lastErr != null && !lastErr.isEmpty()) {
+                sb.append("[ERR] ").append(lastErr);
+            }
+            tvLogs.setText(sb.toString().trim());
+        }
+    }
+
+    private String fmtBytes(long b) {
+        if (b < 1024) return b + " B";
+        if (b < 1024 * 1024) return String.format("%.1f KB", b / 1024.0);
+        return String.format("%.2f MB", b / (1024.0 * 1024.0));
+    }
+}
