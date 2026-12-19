@@ -458,6 +458,16 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 		foldedSess    *Session
 	)
 	hsOpts := r.opts
+	hsOpts.OnUserAuthenticated = func(uid [8]byte, sec string) error {
+		if hasAuthUser && authUID != uid {
+			return fmt.Errorf("conflux r4-wire cross-user mismatch")
+		}
+		authUID = uid
+		authSecret = sec
+		hasAuthUser = true
+		effectivePSK = sec
+		return nil
+	}
 	hsOpts.OnHandshakePayload = func(cliPay []byte) ([]byte, error) {
 		sid, cliLastRx, cliConsumed, cliStreamWin, cliSessWin, hasAuth, attachNonce, attachTag, ok := decodeAttachV2Payload(cliPay)
 		if !ok {

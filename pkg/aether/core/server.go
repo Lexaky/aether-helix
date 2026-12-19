@@ -76,6 +76,7 @@ type ServerConfig struct {
 	DonorCandidates          []string           // Optional rotating candidate donor hosts (default: curated 0x1301 ParityCompatible pool)
 	DonorPool                *reality.DonorPool // Optional explicit DonorPool (supersedes DonorCandidates when set)
 	DonorRotationInterval    time.Duration      // Optional donor rotation/parity refresh interval (0 = randomized 6-12h)
+	AnonPQRotateInterval     time.Duration      // Optional R4 ML-KEM-768 anonymity key rotation interval (0 = 6h, <0 disables auto-rotate)
 	StealthProfile           string             // "balanced" (default) | "daita-max"
 	AnyTLSPaddingScheme      string   // Optional Stage 2 AnyTLS v2 server-pushed PaddingScheme
 	AllowPrivateForTest      bool     // ONLY for local loopback unit tests; MUST stay false in production (AUD-02)
@@ -451,6 +452,10 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("derive server static pub: %w", err)
 	}
+	srvStaticPriv, err := helix_crypto.DeriveServerStaticKeyFromSeed(seed)
+	if err != nil {
+		return nil, fmt.Errorf("derive server static key: %w", err)
+	}
 
 	tlsKeyPath := ""
 	rsaKeyPath := ""
@@ -498,12 +503,29 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 		legacyPSK = ""
 	}
 
+	// R4 (ePrint 2026/1926 + PQLint ePrint 2026/3182): Initialize epoch-rotated ML-KEM-768
+	// anonymity key ring (cap=2: current + 1 grace epoch) BEFORE Conflux & XHTTP so both
+	// share the exact same live PQ forward-secret key ring.
+	anonPQRing, aerr := helix_crypto.NewAnonPQKeyRing(2)
+	if aerr != nil {
+		srvCancel()
+		rec.Close()
+		return nil, fmt.Errorf("anon pq ring: %w", aerr)
+	}
+
+	var anonUserLookup func([8]byte) (string, bool)
+	if userStore != nil {
+		anonUserLookup = userStore.LookupSecret
+	}
+
 	// Strict explicit server identity key enforcement by default (never silently fall back to PSK derivation).
 	helixOpts := helix_crypto.Options{
 		ServerStaticSeed:         seed,
 		RequireExplicitServerKey: !cfg.AllowPSKServerKeyFallback,
 		StealthProfile:           cfg.StealthProfile,
 		EnableScheduleDriven:     cfg.StealthProfile == StealthDAITAMax,
+		AnonPQRing:               anonPQRing,
+		AnonUserLookup:           anonUserLookup,
 	}
 
 	srvSessCfg := conflux.DefaultMultiPathConfig()
@@ -520,17 +542,11 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 	// from the server identity seed and prepare the initial Epoch=1 signed manifest!
 	manifestPub, manifestPriv, merr := helix_crypto.DeriveManifestSigningKey(seed)
 	if merr != nil {
+		anonPQRing.Close()
+		_ = helixReg.Close()
 		srvCancel()
 		rec.Close()
 		return nil, fmt.Errorf("manifest key: %w", merr)
-	}
-	// R4 (ePrint 2026/1926 + PQLint ePrint 2026/3182): Initialize epoch-rotated ML-KEM-768
-	// anonymity key ring (cap=2: current + 1 grace epoch) for PQ forward-secret masked-UserID.
-	anonPQRing, aerr := helix_crypto.NewAnonPQKeyRing(2)
-	if aerr != nil {
-		srvCancel()
-		rec.Close()
-		return nil, fmt.Errorf("anon pq ring: %w", aerr)
 	}
 	var srvRef atomic.Pointer[Server]
 
@@ -694,11 +710,13 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 	}
 	xhttpRC := fep.NewReplayCache()
 	xhttpSrv := xhttp_carrier.NewServer(legacyPSK, xhttp_carrier.ServerOptions{
-		BasePath:        cfg.XHTTPPath,
-		ServerStaticPub: srvPub,
-		UserLookup:      xhttpUserLookup,
-		CoverHandler:    humaSrv,
-		ReplayCache:     xhttpRC,
+		BasePath:         cfg.XHTTPPath,
+		ServerStaticPub:  srvPub,
+		ServerStaticPriv: srvStaticPriv,
+		AnonPQRing:       anonPQRing,
+		UserLookup:       xhttpUserLookup,
+		CoverHandler:     humaSrv,
+		ReplayCache:      xhttpRC,
 	}, func(st io.ReadWriteCloser) {
 		rec.Record(diag.Event{Carrier: "helix", Kind: "session_ok", Detail: map[string]any{"via": "xhttp"}})
 		if err := helixReg.HandleCarrierLeg(st, "xhttp"); err != nil {
@@ -723,12 +741,28 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 		}
 	}
 
-	optSrv, err := startOptServerCarriers(srvCtx, cfg, cert, mux, humaSrv, helixReg, rec, verifyDiag)
-	if err != nil {
+	cleanupInit := func() {
 		srvCancel()
+		if xhttpOriginHTTP != nil {
+			_ = xhttpOriginHTTP.Close()
+		}
+		if xhttpSrv != nil {
+			_ = xhttpSrv.Close()
+		}
+		if udpSidecarSrv != nil {
+			_ = udpSidecarSrv.Close()
+		}
+		if anonPQRing != nil {
+			anonPQRing.Close()
+		}
 		_ = helixReg.Close()
 		_ = humaSrv.Close()
 		rec.Close()
+	}
+
+	optSrv, err := startOptServerCarriers(srvCtx, cfg, cert, mux, humaSrv, helixReg, rec, verifyDiag)
+	if err != nil {
+		cleanupInit()
 		return nil, err
 	}
 
@@ -766,21 +800,15 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 		ReadIdleTimeout:              45 * time.Second,
 		PingTimeout:                  15 * time.Second,
 	}); err != nil {
-		srvCancel()
 		optSrv.Close()
-		_ = helixReg.Close()
-		_ = humaSrv.Close()
-		rec.Close()
+		cleanupInit()
 		return nil, err
 	}
 
 	rawLn, err := netutil.ListenTCPNoMPTCP(srvCtx, "tcp", fmt.Sprintf(":%d", cfg.TCPPort))
 	if err != nil {
-		srvCancel()
 		optSrv.Close()
-		_ = helixReg.Close()
-		_ = humaSrv.Close()
-		rec.Close()
+		cleanupInit()
 		return nil, fmt.Errorf("tcp listen :%d: %w", cfg.TCPPort, err)
 	}
 	isLoopbackDonor := strings.HasPrefix(cfg.RealityDonor, "127.0.0.1:") || strings.HasPrefix(cfg.RealityDonor, "[::1]:")
@@ -890,14 +918,36 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 		DirectUDPHost: strings.TrimSpace(cfg.PublicIP),
 		DirectUDPPort: udpSidecarActualPort,
 		XHTTPPath:     xhttpSrv.BasePath(),
-		Capabilities:  []string{"swrlnc", "olympus-rlcc", "uniproxy", "stork", "h2wf", "netguise", "hlx91", "akem-pq-fs"},
+		Capabilities:  []string{"swrlnc", "olympus-rlcc", "uniproxy", "stork", "h2wf", "netguise", "hlx91", "akem-pq-fs", "akem-pq-wire"},
 	})
 	srvRef.Store(srv)
+	// R4-wire: Periodically rotate the ML-KEM-768 anonymity key ring (default 6h, 12h grace window)
+	// so expired decapsulation seeds are proactively evicted & wiped in production for Forward Secrecy.
+	rotInterval := cfg.AnonPQRotateInterval
+	if rotInterval == 0 {
+		rotInterval = 6 * time.Hour
+	}
+	if rotInterval > 0 {
+		go func(ctx context.Context, s *Server, interval time.Duration) {
+			t := time.NewTicker(interval)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-t.C:
+					if ep, _, rerr := s.RotateAnonPQEpoch(); rerr == nil {
+						log.Printf("[Aether-R4] Rotated ML-KEM-768 anonymity epoch -> %d (evicted expired keys wiped)", ep)
+					}
+				}
+			}
+		}(srvCtx, srv, rotInterval)
+	}
 	rec.Record(diag.Event{
 		Carrier: "system",
 		Kind:    "server_started",
 		Detail: map[string]any{
-			"version":         "Aether-Helix v8.1.1",
+			"version":         "Aether-Helix v8.2.0",
 			"public_ip":       cfg.PublicIP,
 			"tcp_port":        cfg.TCPPort,
 			"sni":             cfg.SNI,
@@ -905,13 +955,13 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 			"donor_pool_size": poolSize,
 			"stealth_profile": cfg.StealthProfile,
 			"spub_prefix":     srv.ServerStaticPubB64()[:min(8, len(srv.ServerStaticPubB64()))],
-			"pq_algo":         "Helix-v8.1(SWRLNC+OlympusRLCC+UniProxy+NetGuise+Stork+SignedManifest+H2WF+HLX9.1)",
+			"pq_algo":         "Helix-v8.2(HLXA/R4-PQAnonFS+SWRLNC-R6+OlympusRLCC-R6+UniProxy+Stork+SignedManifest+H2WF)",
 			"carriers":        optSrv.Banner(),
 			"diag_log":        cfg.DiagLogPath,
 		},
 	})
 
-	log.Printf("[Aether-Helix v8.1.1 Server] READY -> Reality+O1Users+NoMPTCP+(:%d/tcp -> %s, pool=%d) | XHTTP=%s(H2WF) | UDP-Sidecar=%v(SW-RLNC+Olympus+Stork) | Stealth=%s | %s",
+	log.Printf("[Aether-Helix v8.2.0 Server] READY -> Reality+O1Users+R4Wire(HLXA+XHTTP-PQ)+NoMPTCP+(:%d/tcp -> %s, pool=%d) | XHTTP=%s(H2WF) | UDP-Sidecar=%v(SW-RLNC-R6+Olympus+Stork) | Stealth=%s | %s",
 		cfg.TCPPort, activeDonor, poolSize, xhttpSrv.BasePath(), udpSidecarSrv != nil, cfg.StealthProfile, optSrv.Banner())
 	return srv, nil
 }

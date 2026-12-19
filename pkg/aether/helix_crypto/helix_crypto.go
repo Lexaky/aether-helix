@@ -152,6 +152,17 @@ type Options struct {
 	EnableScheduleDriven bool
 	ScheduleConfig       morph.ScheduleConfig
 
+	// R4-wire ("HLXA"): Post-Quantum Forward-Secret Anonymous Multi-User Handshake.
+	// Client sets (AnonPQUserID, AnonPQEpoch, AnonPQEK) learned from Ed25519 SignedServerStatement;
+	// Server sets (AnonPQRing, AnonUserLookup, OnUserAuthenticated) to identify users in O(1)
+	// without exposing UserID in classical outer Reality SessionID or XHTTP headers.
+	AnonPQUserID        [8]byte
+	AnonPQEpoch         uint64
+	AnonPQEK            []byte
+	AnonPQRing          *AnonPQKeyRing
+	AnonUserLookup      func(uid [8]byte) (string, bool)
+	OnUserAuthenticated func(uid [8]byte, userSecret string) error
+
 	// Internal handoff from handshake to newStream so st.morpher is immutable before pacer start.
 	initialMorpher *morph.StreamMorpher
 }
@@ -177,6 +188,7 @@ type HandshakeInfo struct {
 	PQAlgo         string `json:"pq_algo"`
 	ZeroRTT        bool   `json:"zero_rtt"`
 	ZeroRTTPQFS    bool   `json:"zero_rtt_pq_fs"`
+	PQAnonFS       bool   `json:"pq_anon_fs,omitempty"`
 	HandshakeMs    int64  `json:"handshake_ms"`
 	ChannelBound   bool   `json:"channel_bound,omitempty"`
 	StealthProfile string `json:"stealth_profile,omitempty"`
@@ -229,6 +241,8 @@ type Stream struct {
 	SessionMaster        [32]byte // N27: Ticketless multipath leg binding secret (SPQR v2 ratcheted)
 	channelBinding       []byte   // Negotiated RFC 5705 EKM channel binding (M-19 attachTag)
 	lastMixedSessionSPQR uint32   // Monotonic guard preventing duplicate SPQR mixing into SessionMaster/ResumptionSecret
+	authUserID           [8]byte  // R4-wire ("HLXA") authenticated per-user ID
+	hasAuthUser          bool
 	peerHSPayload        []byte   // Optional encrypted HLX8 handshake payload from peer (DPI-P0-3)
 	morpher              *morph.StreamMorpher
 	pacer                *streamSlotPacer
@@ -513,6 +527,25 @@ func (s *Stream) ChannelBinding() []byte {
 	out := make([]byte, len(s.channelBinding))
 	copy(out, s.channelBinding)
 	return out
+}
+
+func (s *Stream) setAuthenticatedUser(uid [8]byte) {
+	s.resMu.Lock()
+	s.authUserID = uid
+	s.hasAuthUser = uid != ([8]byte{})
+	s.resMu.Unlock()
+}
+
+// AuthenticatedUser returns the R4-wire ("HLXA") authenticated 8-byte UserID, if present.
+func (s *Stream) AuthenticatedUser() ([8]byte, bool) {
+	if s == nil {
+		return [8]byte{}, false
+	}
+	s.resMu.Lock()
+	uid := s.authUserID
+	ok := s.hasAuthUser
+	s.resMu.Unlock()
+	return uid, ok
 }
 
 // ResSecret returns the stream's current ratcheted 0-RTT resumption secret (AUD-09).

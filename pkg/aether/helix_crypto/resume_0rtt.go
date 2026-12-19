@@ -19,6 +19,9 @@ import (
 // =============================================================================
 
 func ClientHandshake(raw io.ReadWriteCloser, psk string, opts Options) (*Stream, error) {
+	if opts.AnonPQUserID != ([8]byte{}) && opts.AnonPQEpoch > 0 && len(opts.AnonPQEK) == mlkem.EncapsulationKeySize768 {
+		return clientHandshakeV82AnonPQ(raw, psk, opts)
+	}
 	return clientHandshakeV6(raw, psk, opts)
 }
 
@@ -193,19 +196,48 @@ func ServerHandshakeOrResumeMulti(
 		return nil, [16]byte{}, false, fmt.Errorf("helix v5 server read prefix: %w", err)
 	}
 	cliNonce := prefix[:32]
-	preMask := blake3XOF(pskKey[:], 15, []byte("helix-obfukem-c2s-v5"), cliNonce)
-	var prePlain [15]byte
-	xorBytes(prePlain[:], prefix[32:47], preMask)
-
-	magic := string(prePlain[0:4])
-	tsSec := int64(binary.BigEndian.Uint64(prePlain[4:12]))
-	hsPad := int(binary.BigEndian.Uint16(prePlain[12:14]))
-	if hsPad > 2048 {
-		return nil, [16]byte{}, false, fmt.Errorf("helix v5 bad hsPad %d", hsPad)
-	}
 	nowSec := time.Now().Unix()
-	if nowSec-tsSec > maxClockSkewSec || tsSec-nowSec > maxClockSkewSec {
-		return nil, [16]byte{}, false, fmt.Errorf("helix v5 timestamp skew rejected (%ds)", nowSec-tsSec)
+
+	// Try standard PSK-masked magic dispatch ("HLC9", "HLX9", "HLR6", or fail-closed legacy) when psk != "".
+	// If psk is empty OR prefix does not decode to a valid PSK-masked magic+timestamp and the server has
+	// R4-wire AnonPQRing + AnonUserLookup configured, dispatch cleanly to "HLXA" PQ anonymous multi-user auth!
+	var prePlain [15]byte
+	var magic string
+	var hsPad int
+	pskMagicValid := false
+	if psk != "" {
+		preMask := blake3XOF(pskKey[:], 15, []byte("helix-obfukem-c2s-v5"), cliNonce)
+		xorBytes(prePlain[:], prefix[32:47], preMask)
+		magic = string(prePlain[0:4])
+		tsSec := int64(binary.BigEndian.Uint64(prePlain[4:12]))
+		hsPad = int(binary.BigEndian.Uint16(prePlain[12:14]))
+		isKnownMagic := magic == magicV76Compact || magic == magicV76XWing || magic == magicRes51 ||
+			magic == magicV6 || magic == magicV7Compact || magic == magicV7XWing ||
+			magic == magicV5 || magic == magicResV5 || magic == magicV51
+		if isKnownMagic && hsPad <= 2048 && nowSec-tsSec <= maxClockSkewSec && tsSec-nowSec <= maxClockSkewSec {
+			pskMagicValid = true
+		} else if isKnownMagic && opts.AnonPQRing == nil {
+			// Preserve exact error diagnostics for standard PSK clients when R4-wire isn't enabled.
+			if hsPad > 2048 {
+				return nil, [16]byte{}, false, fmt.Errorf("helix v5 bad hsPad %d", hsPad)
+			}
+			return nil, [16]byte{}, false, fmt.Errorf("helix v5 timestamp skew rejected (%ds)", nowSec-tsSec)
+		}
+	}
+	if !pskMagicValid {
+		if opts.AnonPQRing != nil && opts.AnonUserLookup != nil {
+			return serverHandshakeV82AnonPQ(raw, srvStaticKey, rc, cb, prefix, opts, t0)
+		}
+		if psk == "" {
+			return nil, [16]byte{}, false, errors.New("helix server handshake: missing PSK and R4 AnonPQRing")
+		}
+		tsSec := int64(binary.BigEndian.Uint64(prePlain[4:12]))
+		if hsPad > 2048 {
+			return nil, [16]byte{}, false, fmt.Errorf("helix v5 bad hsPad %d", hsPad)
+		}
+		if nowSec-tsSec > maxClockSkewSec || tsSec-nowSec > maxClockSkewSec {
+			return nil, [16]byte{}, false, fmt.Errorf("helix v5 timestamp skew rejected (%ds)", nowSec-tsSec)
+		}
 	}
 
 	// -------------------- PATH 0: CANONICAL 1-RTT ("HLC9"/"HLX9") --------------------

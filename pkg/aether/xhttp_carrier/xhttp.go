@@ -3,9 +3,12 @@ package xhttp_carrier
 import (
 	"bytes"
 	"context"
+	"crypto/ecdh"
+	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/subtle"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -21,6 +24,7 @@ import (
 	utls "github.com/refraction-networking/utls"
 	"golang.org/x/net/http2"
 	"lukechampine.com/blake3"
+	"proto-lab/pkg/aether/helix_crypto"
 	"proto-lab/pkg/aether/netutil"
 	"proto-lab/pkg/fep"
 )
@@ -56,26 +60,30 @@ const (
 
 // ServerOptions configures the Helix-XHTTP server handler.
 type ServerOptions struct {
-	BasePath        string                                     // URL prefix (default "/api/v2/xhttp")
-	ServerStaticPub []byte                                     // 32B server static pubkey for O(1) masked-UserID unmasking
-	UserLookup      func(userID [8]byte) (string, bool)        // Optional O(1) per-user secret lookup
-	CoverHandler    http.Handler                               // Cover site served to unauthenticated probes/scanners
-	ReplayCache     *fep.ReplayCache                           // Optional shared ReplayCache (checked strictly AFTER MAC)
-	MaxSessions     int
-	SessionIdle     time.Duration
+	BasePath         string                                     // URL prefix (default "/api/v2/xhttp")
+	ServerStaticPub  []byte                                     // 32B server static pubkey for O(1) masked-UserID unmasking
+	ServerStaticPriv *ecdh.PrivateKey                           // Optional server static X25519 private key for R4-wire PQ Bearer auth
+	AnonPQRing       *helix_crypto.AnonPQKeyRing                // Optional epoch-rotated ML-KEM-768 ring for R4-wire PQ Bearer auth
+	UserLookup       func(userID [8]byte) (string, bool)        // Optional O(1) per-user secret lookup
+	CoverHandler     http.Handler                               // Cover site served to unauthenticated probes/scanners
+	ReplayCache      *fep.ReplayCache                           // Optional shared ReplayCache (checked strictly AFTER MAC)
+	MaxSessions      int
+	SessionIdle      time.Duration
 }
 
 // Server implements the server side of Helix-XHTTP (mount on http.ServeMux or behind Caddy/Nginx/Cloudflare).
 type Server struct {
-	psk             string
-	basePath        string
-	serverStaticPub []byte
-	userLookup      func([8]byte) (string, bool)
-	cover           http.Handler
-	rc              *fep.ReplayCache
-	maxSessions     int
-	sessionIdle     time.Duration
-	onStream        func(io.ReadWriteCloser)
+	psk              string
+	basePath         string
+	serverStaticPub  []byte
+	serverStaticPriv *ecdh.PrivateKey
+	anonPQRing       *helix_crypto.AnonPQKeyRing
+	userLookup       func([8]byte) (string, bool)
+	cover            http.Handler
+	rc               *fep.ReplayCache
+	maxSessions      int
+	sessionIdle      time.Duration
+	onStream         func(io.ReadWriteCloser)
 
 	mu        sync.Mutex
 	sessions  map[string]*serverSession
@@ -84,6 +92,7 @@ type Server struct {
 
 	SessionsTotal atomic.Int64
 	PostsHandled  atomic.Int64
+	R4AuthTotal   atomic.Int64
 }
 
 type serverSession struct {
@@ -284,17 +293,19 @@ func NewServer(psk string, opts ServerOptions, onStream func(io.ReadWriteCloser)
 		})
 	}
 	s := &Server{
-		psk:             psk,
-		basePath:        bp,
-		serverStaticPub: append([]byte(nil), opts.ServerStaticPub...),
-		userLookup:      opts.UserLookup,
-		cover:           cover,
-		rc:              rc,
-		maxSessions:     maxSess,
-		sessionIdle:     idle,
-		onStream:        onStream,
-		sessions:        make(map[string]*serverSession),
-		closed:          make(chan struct{}),
+		psk:              psk,
+		basePath:         bp,
+		serverStaticPub:  append([]byte(nil), opts.ServerStaticPub...),
+		serverStaticPriv: opts.ServerStaticPriv,
+		anonPQRing:       opts.AnonPQRing,
+		userLookup:       opts.UserLookup,
+		cover:            cover,
+		rc:               rc,
+		maxSessions:      maxSess,
+		sessionIdle:      idle,
+		onStream:         onStream,
+		sessions:         make(map[string]*serverSession),
+		closed:           make(chan struct{}),
 	}
 	go s.gcLoop()
 	return s
@@ -378,24 +389,59 @@ func computeXHTTPMAC(secret, sidHex string, ts int64, nonceHex, encUIDHex string
 	return hex.EncodeToString(h.Sum(nil)[:16])
 }
 
-func buildAuthHeaders(hdr http.Header, sidHex, secret string, userID [8]byte, multiUser bool, spub []byte) {
+func computeXHTTPR4Nonce(sidHex string, ts int64, nonceHex string) [32]byte {
+	h := blake3.New(32, nil)
+	_, _ = h.Write([]byte("helix-xhttp-r4-nonce-v82:"))
+	_, _ = h.Write([]byte(sidHex))
+	_, _ = h.Write([]byte(":"))
+	_, _ = h.Write([]byte(strconv.FormatInt(ts, 10)))
+	_, _ = h.Write([]byte(":"))
+	_, _ = h.Write([]byte(strings.ToLower(nonceHex)))
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+func buildAuthHeaders(hdr http.Header, sidHex, secret string, userID [8]byte, multiUser bool, spub []byte, anonPQEpoch uint64, anonPQEK []byte) {
 	ts := time.Now().Unix()
 	var nb [16]byte
 	_, _ = rand.Read(nb[:])
 	nonceHex := hex.EncodeToString(nb[:])
 
 	var tok string
-	if multiUser && userID != ([8]byte{}) {
-		mask := computeXHTTPUserMask(spub, sidHex, nonceHex)
-		var encUID [8]byte
-		for i := 0; i < 8; i++ {
-			encUID[i] = userID[i] ^ mask[i]
+	if multiUser && userID != ([8]byte{}) && anonPQEpoch > 0 && len(anonPQEK) == mlkem.EncapsulationKeySize768 && len(spub) == 32 {
+		// R4-wire PQ Forward-Secret Bearer: CDN edge cannot unmask UserID even knowing spub,
+		// and historical requests stay anonymous under Phase-1 CRQC + sk_s compromise once epoch rotates!
+		if srvPub, err := ecdh.X25519().NewPublicKey(spub); err == nil {
+			if cliX, err := ecdh.X25519().GenerateKey(rand.Reader); err == nil {
+				if ephemSS, err := cliX.ECDH(srvPub); err == nil {
+					r4Nonce := computeXHTTPR4Nonce(sidHex, ts, nonceHex)
+					if pqID, err := helix_crypto.SealAnonymousAKEMIdentityPQ(
+						userID, []byte(secret), ephemSS, cliX.PublicKey().Bytes(), spub,
+						anonPQEpoch, anonPQEK, r4Nonce[:],
+					); err == nil {
+						if wire, err := helix_crypto.MarshalPQMaskedIdentityWithPub(pqID, cliX.PublicKey().Bytes()); err == nil {
+							tok = "r4." + base64.RawURLEncoding.EncodeToString(wire)
+						}
+					}
+					clear(ephemSS)
+				}
+			}
 		}
-		encUIDHex := hex.EncodeToString(encUID[:])
-		mac := computeXHTTPMAC(secret, sidHex, ts, nonceHex, encUIDHex)
-		tok = encUIDHex + "." + mac
-	} else {
-		tok = computeXHTTPMAC(secret, sidHex, ts, nonceHex, "")
+	}
+	if tok == "" {
+		if multiUser && userID != ([8]byte{}) {
+			mask := computeXHTTPUserMask(spub, sidHex, nonceHex)
+			var encUID [8]byte
+			for i := 0; i < 8; i++ {
+				encUID[i] = userID[i] ^ mask[i]
+			}
+			encUIDHex := hex.EncodeToString(encUID[:])
+			mac := computeXHTTPMAC(secret, sidHex, ts, nonceHex, encUIDHex)
+			tok = encUIDHex + "." + mac
+		} else {
+			tok = computeXHTTPMAC(secret, sidHex, ts, nonceHex, "")
+		}
 	}
 
 	// Standard browser-like headers (zero X-Aether-* headers!)
@@ -437,7 +483,47 @@ func (s *Server) authenticateRequest(r *http.Request, sidHex string) (uid [8]byt
 		return uid, "", false, false
 	}
 
-	if dot := strings.IndexByte(tok, '.'); dot == 16 && s.userLookup != nil {
+	isR4Auth := false
+	const expectedR4TokLen = 3 + 1536 // "r4." + RawURLEncoding(1152B PQMaskedIdentityWithPub)
+	if strings.HasPrefix(tok, "r4.") && len(tok) == expectedR4TokLen && s.anonPQRing != nil && s.serverStaticPriv != nil && s.userLookup != nil && len(s.serverStaticPub) == 32 {
+		rawWire, berr := base64.RawURLEncoding.DecodeString(tok[3:])
+		if berr != nil {
+			return [8]byte{}, "", false, false
+		}
+		pqID, ephemPubBytes, perr := helix_crypto.UnmarshalPQMaskedIdentityWithPub(rawWire)
+		if perr != nil {
+			return [8]byte{}, "", false, false
+		}
+		ephemPub, eerr := ecdh.X25519().NewPublicKey(ephemPubBytes)
+		if eerr != nil {
+			return [8]byte{}, "", false, false
+		}
+		ephemSS, derr := s.serverStaticPriv.ECDH(ephemPub)
+		if derr != nil {
+			return [8]byte{}, "", false, false
+		}
+		defer clear(ephemSS)
+		r4Nonce := computeXHTTPR4Nonce(sidHex, ts, nonceHex)
+		var resolvedSec string
+		gotUID, valid := helix_crypto.OpenAnonymousAKEMIdentityPQ(
+			pqID, s.anonPQRing, ephemSS, ephemPubBytes, s.serverStaticPub, r4Nonce[:],
+			func(cand [8]byte) ([]byte, bool) {
+				sec, found := s.userLookup(cand)
+				if !found || sec == "" {
+					return nil, false
+				}
+				resolvedSec = sec
+				return []byte(sec), true
+			},
+		)
+		if !valid || resolvedSec == "" {
+			return [8]byte{}, "", false, false
+		}
+		uid = gotUID
+		secret = resolvedSec
+		hasUser = true
+		isR4Auth = true
+	} else if dot := strings.IndexByte(tok, '.'); dot == 16 && s.userLookup != nil {
 		encUIDHex := tok[:16]
 		gotMAC := tok[17:]
 		encBytes, derr := hex.DecodeString(encUIDHex)
@@ -469,13 +555,16 @@ func (s *Server) authenticateRequest(r *http.Request, sidHex string) (uid [8]byt
 		secret = s.psk
 	}
 
-	// AUD-04: ReplayCache updated strictly AFTER MAC authentication succeeds!
+	// AUD-04: ReplayCache updated strictly AFTER MAC/R4 authentication succeeds!
 	if s.rc != nil {
 		var rkey [16]byte
 		copy(rkey[:], nb)
 		if !s.rc.CheckAndAdd(rkey) {
 			return [8]byte{}, "", false, false
 		}
+	}
+	if isR4Auth {
+		s.R4AuthTotal.Add(1)
 	}
 	return uid, secret, hasUser, true
 }
@@ -616,8 +705,10 @@ type DialOptions struct {
 	DialIP             string                                                            // Optional clean CDN edge IP override (e.g. "104.16.x.x")
 	PSK                string                                                            // Per-user secret or legacy PSK
 	UserID             [8]byte                                                           // Optional v8.0 O(1) UserID
-	MultiUserAuth      bool                                                              // Use v8.0 O(1) masked-UserID Bearer auth
+	MultiUserAuth      bool                                                              // Use v8.0 O(1) masked-UserID Bearer auth (upgrades to R4 PQ when AnonPQEK is set)
 	ServerStaticPub    []byte                                                            // Server 32B static pubkey (used for UserID masking)
+	AnonPQEpoch        uint64                                                            // Optional R4-wire epoch ID from SignedServerStatement
+	AnonPQEK           []byte                                                            // Optional R4-wire 1184B ML-KEM-768 anonymity EK from SignedServerStatement
 	DialContext        func(ctx context.Context, network, addr string) (net.Conn, error) // Optional custom TCP dialer
 	InsecureSkipVerify bool                                                              // ONLY for local self-signed mock CDN tests!
 	UsePlainHTTP       bool                                                              // Optional plain HTTP/1.1 mode for local origin tests
@@ -779,7 +870,7 @@ func Dial(ctx context.Context, opts DialOptions) (io.ReadWriteCloser, error) {
 	if downSNI != "" {
 		req.Host = downSNI
 	}
-	buildAuthHeaders(req.Header, sidHex, opts.PSK, opts.UserID, opts.MultiUserAuth, opts.ServerStaticPub)
+	buildAuthHeaders(req.Header, sidHex, opts.PSK, opts.UserID, opts.MultiUserAuth, opts.ServerStaticPub, opts.AnonPQEpoch, opts.AnonPQEK)
 
 	hsTimeout := opts.HandshakeTimeout
 	if hsTimeout <= 0 {
@@ -907,7 +998,7 @@ func (c *clientStream) Write(p []byte) (int, error) {
 			req.Host = c.upSNI
 		}
 		req.Header.Set("Content-Type", "application/octet-stream")
-		buildAuthHeaders(req.Header, c.sidHex, c.opts.PSK, c.opts.UserID, c.opts.MultiUserAuth, c.opts.ServerStaticPub)
+		buildAuthHeaders(req.Header, c.sidHex, c.opts.PSK, c.opts.UserID, c.opts.MultiUserAuth, c.opts.ServerStaticPub, c.opts.AnonPQEpoch, c.opts.AnonPQEK)
 
 		cli := c.getUploadClient()
 		resp, err := cli.Do(req)

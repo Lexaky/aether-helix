@@ -1088,7 +1088,15 @@ func (e *ClientEngine) dialSingleHelixCarrier(ctx context.Context, cfg Config, c
 		if downHost != "" && !strings.Contains(downHost, ":") {
 			downHost = fmt.Sprintf("%s:%d", downHost, cfg.TCPPort)
 		}
-		return xhttp_carrier.Dial(ctx, xhttp_carrier.DialOptions{
+		var anonEp uint64
+		var anonEK []byte
+		if fm := e.getFailoverManager(); fm != nil {
+			if ep, ek, ok := fm.ManifestAnonPQWire(); ok {
+				anonEp = ep
+				anonEK = ek
+			}
+		}
+		st, xerr := xhttp_carrier.Dial(ctx, xhttp_carrier.DialOptions{
 			BasePath:           cfg.XHTTPPath,
 			UploadHost:         addr,
 			DownloadHost:       downHost,
@@ -1098,10 +1106,19 @@ func (e *ClientEngine) dialSingleHelixCarrier(ctx context.Context, cfg Config, c
 			UserID:             rOpts.ShortID,
 			MultiUserAuth:      rOpts.MultiUserAuth,
 			ServerStaticPub:    rOpts.ServerStaticPub,
+			AnonPQEpoch:        anonEp,
+			AnonPQEK:           anonEK,
 			DialContext:        rOpts.DialContext,
 			InsecureSkipVerify: cfg.XHTTPInsecureSkipVerify,
 			HandshakeTimeout:   8 * time.Second,
 		})
+		if xerr != nil && anonEp > 0 {
+			// If a long-offline client tried an evicted PQ anonymity epoch, clear cached epoch so retry re-syncs cleanly.
+			if fm := e.getFailoverManager(); fm != nil {
+				fm.ClearManifestAnonPQKey()
+			}
+		}
+		return st, xerr
 	}
 	var raw io.ReadWriteCloser
 	switch c {
@@ -1377,6 +1394,15 @@ func (e *ClientEngine) dialSessionForEndpoint(baseCfg Config, fm *FailoverManage
 		RequireExplicitServerKey: exitSpubStr != "",
 		StealthProfile:           normStealth,
 		EnableScheduleDriven:     normStealth == StealthDAITAMax,
+	}
+	if epCfg.MultiUserAuth && fm != nil {
+		if ep, ek, ok := fm.ManifestAnonPQWire(); ok {
+			if uid, uerr := ParseShortID(epCfg.ShortID); uerr == nil && uid != ([8]byte{}) {
+				hOpts.AnonPQUserID = uid
+				hOpts.AnonPQEpoch = ep
+				hOpts.AnonPQEK = ek
+			}
+		}
 	}
 
 	preferred := "direct"

@@ -62,6 +62,7 @@ type FailoverManager struct {
 	manifestAltSNIs     []string
 	manifestAnonPQEpoch uint64
 	manifestAnonPQEK    []byte
+	manifestAnonPQWire  bool
 }
 
 // NewFailoverManager creates a tiered FailoverManager from cfg.NormalizedEndpoints().
@@ -450,6 +451,14 @@ func (fm *FailoverManager) ApplySignedManifest(
 	if m.AnonPQEpoch > 0 && len(m.AnonPQEK) > 0 {
 		fm.manifestAnonPQEpoch = m.AnonPQEpoch
 		fm.manifestAnonPQEK = append([]byte(nil), m.AnonPQEK...)
+		hasWireCap := false
+		for _, capStr := range m.Capabilities {
+			if capStr == "akem-pq-wire" {
+				hasWireCap = true
+				break
+			}
+		}
+		fm.manifestAnonPQWire = hasWireCap
 	}
 
 	// Merge any newly advertised backup/CDN/Bridge endpoints (deduplicated by host:port:tier).
@@ -529,4 +538,33 @@ func (fm *FailoverManager) ManifestAnonPQKey() (uint64, []byte) {
 	ek := append([]byte(nil), fm.manifestAnonPQEK...)
 	fm.mu.Unlock()
 	return ep, ek
+}
+
+// ManifestAnonPQWire returns (epoch, ek, true) only when the server has explicitly advertised BOTH
+// a valid ML-KEM-768 anonymity key AND the "akem-pq-wire" capability (safe rolling upgrade).
+func (fm *FailoverManager) ManifestAnonPQWire() (uint64, []byte, bool) {
+	if fm == nil {
+		return 0, nil, false
+	}
+	fm.mu.Lock()
+	ep := fm.manifestAnonPQEpoch
+	ek := append([]byte(nil), fm.manifestAnonPQEK...)
+	ok := fm.manifestAnonPQWire && ep > 0 && len(ek) > 0
+	fm.mu.Unlock()
+	if !ok {
+		return 0, nil, false
+	}
+	return ep, ek, true
+}
+
+// ClearManifestAnonPQKey clears a cached R4 anonymity key (e.g. if an offline client encounters an expired epoch).
+func (fm *FailoverManager) ClearManifestAnonPQKey() {
+	if fm == nil {
+		return
+	}
+	fm.mu.Lock()
+	fm.manifestAnonPQEpoch = 0
+	fm.manifestAnonPQEK = nil
+	fm.manifestAnonPQWire = false
+	fm.mu.Unlock()
 }
