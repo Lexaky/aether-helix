@@ -189,7 +189,28 @@ authTag      = BLAKE3-LP(tagKey, "helix-akem-tag-pq-v82",
 
 - All shared secrets (`ssPQ`, `ephemSS`) are rejected in constant time if all-zero; `anonPQEK` is validated as a canonical 1184-byte FIPS 203 `ML-KEM-768` encapsulation key.
 - Golden test vector: `akem_masked_uid_pq` in `docs/spec/test_vectors.json` (`TestSpecGoldenVectors`).
-- Wire compatibility: `ServerManifest` fields `anon_pq_epoch` and `anon_pq_ek` use JSON `omitempty`, preserving full backward compatibility with v8.1.1 endpoints.
+- Wire compatibility: `ServerManifest` fields `anon_pq_epoch` and `anon_pq_ek` use JSON `omitempty`, preserving full backward compatibility with v8.1.x endpoints. Client auto-upgrade is gated on capability `"akem-pq-wire"` in `ServerManifest`.
+
+### 4.6 R4-wire Live Transport Envelopes (`HLXA` & `XHTTP r4.<b64>`, v8.2.0)
+
+1. **Canonical Wire Encodings (`akem_wire.go`, fuzzed by `FuzzPQMaskedIdentityUnmarshal`):**
+   - `PQMaskedIdentityWireLen` (1120B): `[epoch(8B BE)][ctPQ(1088B)][maskedUID(8B)][authTag(16B)]`
+   - `PQMaskedIdentityWithPubWireLen` (1152B): `[epoch(8B BE)][ephemPubX(32B)][ctPQ(1088B)][maskedUID(8B)][authTag(16B)]`
+2. **`HLXA` 1-RTT Anonymous PQ Multi-User Handshake (zero plaintext headers):**
+   ```text
+   Flight 1 (Client -> Server):
+     [0..31]             cliNonce       (32B CSPRNG)
+     [32..63]            maskedCliPubX  = cliPubX XOR BLAKE3-XOF(srvStaticPub, 32, "helix-hlxa-pubx-v82", cliNonce)
+     [64..1183]          maskedPQID     = pqIDWire(1120B) XOR BLAKE3-XOF(ssES, 1120, "helix-hlxa-id-v82", cliNonce, cliPubX, srvStaticPub)
+     [1184..2382+hsPad]  maskedBody     = ("HLXA" || ts(8B) || hsPad(2B) || flags|cipher(1B) || ekWire(1184B) || appData+pad)
+                                           XOR BLAKE3-XOF(userPSKKey, len, "helix-hlxa-c2s-v82", cliNonce, pqID.AuthTag)
+     [..+32B]            cliAuth        = BLAKE3-LP(userPSKKey, "helix-cli-auth-hlxa",
+                                           ssES, cliPubX, srvStaticPub, pqIDWire, ekWire, plainBody, cliNonce, cb)
+   ```
+   Server recovers `(uid, userSecret)` in O(1) via `OpenAnonymousAKEMIdentityPQ` against its epoch-rotated `AnonPQKeyRing` (auto-rotated every 6h by default, 2-epoch grace window), verifies `cliAuth` in constant time, records `cliNonce` in `ReplayCache` strictly AFTER authentication (`AUD-04`), and replies with the standard `HLX9` X-Wing ServerHello whose transcript `th` hashes the full `HLXA` Flight 1 bytes.
+3. **`Helix-XHTTP` R4 PQ Bearer (`xhttp_carrier/xhttp.go`):**
+   - `Authorization: Bearer r4.<RawURLEncoding(1152B PQMaskedIdentityWithPub)>` (strict exact length `1539` chars enforced before base64 allocation).
+   - `r4Nonce = BLAKE3("helix-xhttp-r4-nonce-v82:" || sidHex || ":" || ts || ":" || nonceHex)` binds session ID, timestamp, and `X-Request-Id` nonce into the PQ-AKEM seal so CDN edges cannot unmask `UserID` even knowing `srvStaticPub`.
 
 ---
 

@@ -1,5 +1,5 @@
 {
-  "spec_version": "Aether-Helix-v8.1.2",
+  "spec_version": "Aether-Helix-v8.2.0",
   "psk_derivation": {
     "psk_utf8": "aether-helix-spec-vector-psk-2026",
     "psk_key_hex": "09956c49648dd9ff358745ef6363f582848ec25a2a78c6de98829b7c26d27d5f"

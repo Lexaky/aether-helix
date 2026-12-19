@@ -1,6 +1,6 @@
-# Aether-Helix v8.1 (`proto-lab`)
+# Aether-Helix v8.2 (`proto-lab`)
 
-Исследовательский и личный крипто-транспортный стек обхода сигнатурного DPI и активного пробинга (**Reality TLS 1.3 + постквантовое криптоядро `HLX9`/`HLC9`/`HLR6` + мультиплексор `Conflux` + CDN `Helix-XHTTP` + `UDP-Sidecar`**) с клиентами для Windows TUI и Android VPN.
+Исследовательский и личный крипто-транспортный стек обхода сигнатурного DPI и активного пробинга (**Reality TLS 1.3 + постквантовое криптоядро `HLX9`/`HLXA`/`HLC9`/`HLR6` + мультиплексор `Conflux` + CDN `Helix-XHTTP` (R4 PQ Bearer) + `UDP-Sidecar` (R6 SW-RLNC + RL-CC)**) с клиентами для Windows TUI и Android VPN.
 
 > **Статус и ограничения (прочитайте до использования):**
 > - Проект **не проходил независимый внешний криптографический аудит** и не предназначен для пользователей из групп высокого риска.
@@ -17,6 +17,7 @@
 - **[docs/spec/OPERATIONS.md](docs/spec/OPERATIONS.md)** — развёртывание `systemd`, `users.json`, ротация ключей, Caddy/Nginx/Cloudflare CDN для `XHTTP`.
 - **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** — воспроизводимые замеры рукопожатий, пропускной способности и BWO (`tools/bench/run_benchmarks.ps1`).
 - **[docs/formal/README.md](docs/formal/README.md)** — символьные модели Verifpal 1.6.9, ProVerif и Tamarin.
+- **[docs/ROADMAP_NEXT.md](docs/ROADMAP_NEXT.md)** — упорядоченный план следующих целей после R6 и R4-wire с обязательными пост-аудитами на каждом этапе.
 
 ---
 
@@ -25,13 +26,13 @@
 | Слой | Пакет | Что реально реализовано |
 | :--- | :--- | :--- |
 | **Внешняя маскировка (`Reality`)** | `pkg/aether/reality` | Chrome 133 `uTLS` (`ALPS 17613`, `X25519MLKEM768`), ECDH-bound `SessionID` (вкл. O(1) masked-`UserID`), Zero-Parse Fallback Splice на живого донора, `SetMultipathTCP(false)`, ротация пула из 28 проверенных SNI, экспорт RFC 5705 `EKM` |
-| **Криптоядро (`HLX9` / `HLC9` / `HLR6`)** | `pkg/aether/helix_crypto` | Только канонические рукопожатия (`HLX5/HLR5/HLX6/HLX7/HLX8/HLC8` отключены fail-closed): X-Wing (`X25519 EE+ES` + Kemeleon FIPS 203 `ML-KEM-768`), `HLC9` (строго при `outerPQ && len(cb) >= 32`), 0-RTT `HLR6` с одноразовыми преключами N1 и 4-слотным `resSecretRing`, 256-бит Bellare-Hoang `CTX` (`CMT-4`), фоновый PQ-PCS рэтчет `SPQR v2`, Ed25519 Signed Server Manifest + R4 эпохальное кольцо `AnonPQKeyRing` (`ML-KEM-768`) для PQ-FS `maskedUID` |
+| **Криптоядро (`HLX9` / `HLXA` / `HLC9` / `HLR6`)** | `pkg/aether/helix_crypto` | Только канонические рукопожатия (`HLX5/HLR5/HLX6/HLX7/HLX8/HLC8` отключены fail-closed): X-Wing (`X25519 EE+ES` + Kemeleon FIPS 203 `ML-KEM-768`), R4-wire `HLXA` (1-RTT PQ Forward-Secret анонимная multi-user аутентификация с 6-часовой авторотацией `AnonPQKeyRing`), `HLC9` (строго при `outerPQ && len(cb) >= 32`), 0-RTT `HLR6`, 256-бит Bellare-Hoang `CTX` (`CMT-4`), `SPQR v2`, Ed25519 Signed Server Manifest |
 | **Мультиплексор (`Conflux`)** | `pkg/aether/conflux` | Многопутевой мультиплексор потоков, скоринг очередей интерактивных/bulk-потоков (эвристика по мотивам UniProxy), `BBRv3`-подобный пейсинг, `opAttachV2` + `opAttachExpired (0xA5)`, `CmdManifest (0x0E)`, `CmdUDPMigrate (0x0F)`, `cmdDATAGRAM` |
 | **Эвристический шейпинг (`Morph`)** | `pkg/aether/morph` | Компактные эвристики раннего окна и бюджетного паддинга (`balanced` `+11.4%` BWO, `adaptive` `+12.5%` BWO). **Не является доказанной защитой от ML-DPI** |
 | **Per-User O(1) аккаунты** | `pkg/aether/users` | Lock-free `UserStore` (`users.json`, mode `0600`), независимые 256-бит ключи, `MaxConns`, `fsnotify`/`SIGHUP` hot-reload, мгновенный `KickUser`, CLI `aether-server user <add\|revoke\|enable\|delete\|list\|uri>` |
-| **Failover & ZTB v2** | `pkg/aether/core`, `pkg/aether/ztb` | Каскад `Direct → CDN XHTTP → RU-Bridge`, обновление пула/SNI через подписанный манифест, Zero-Trust мост |
-| **CDN-транспорт (`Helix-XHTTP`)** | `pkg/aether/xhttp_carrier` | Split-HTTP (`packet-up` POST + `stream-down` GET + `xmux` + `DialIP`) поверх стандартного HTTP/2 + ранняя эвристика чанкинга `H2WF` (`X-Edge-Pad`), сквозной E2E `HLX9` |
-| **UDP-Sidecar** | `pkg/aether/udpsidecar` | Stateless UDP-транспорт, блочно-скользящий FEC (`SW-RLNC`), компактный 6→16→3 MLP-контроллер (`rlcc.go`, оффлайн-обучение в `tools/rlcc_train/train_olympus.py`), 1-RTT миграция на прямой UDP |
+| **Failover & ZTB v2** | `pkg/aether/core`, `pkg/aether/ztb` | Каскад `Direct → CDN XHTTP → RU-Bridge`, обновление пула/SNI и `AnonPQEK` через подписанный манифест (`"akem-pq-wire"`), Zero-Trust мост |
+| **CDN-транспорт (`Helix-XHTTP`)** | `pkg/aether/xhttp_carrier` | Split-HTTP (`packet-up` POST + `stream-down` GET + `xmux` + `DialIP`) поверх HTTP/2 + R4-wire `Authorization: Bearer r4.<b64>` (CDN не видит `UserID`) + `H2WF`, сквозной E2E `HLX9`/`HLXA` |
+| **UDP-Sidecar (R6)** | `pkg/aether/udpsidecar` | Stateless UDP-транспорт, гибридный FEC (`Block K=6` ↔ `SW-RLNC W=12` с выведенным порогом `p* = 0.030`), переобученный 6→16→3 RL-CC с Safety Shield + 10s оконным `minRTT` под хэндоверы ([r6_eval_report.json](tools/rlcc_train/r6_eval_report.json)), 1-RTT Stork-миграция |
 | **Клиенты** | `cmd/aether-pc`, `cmd/aether-android-core`, `android/` | Windows TUI (`WinTun` + Split Tunneling), Android APK (`sing-tun` gVisor, Quick Tile, Split Tunneling) |
 
 ---
@@ -62,7 +63,7 @@
 
 ## CI и формальная верификация
 
-- **[.github/workflows/go-ci.yml](.github/workflows/go-ci.yml)**: `go vet`, сборка всех 3 продакшн-бинарей (Linux server, Windows PC, Android arm64 core), `go test -race`, 4 fuzz smoke-теста (`FuzzHelixFrameDecode`, `FuzzSPQRShardDecode`, `FuzzParseClientHello`, `FuzzVerifySessionID`), `govulncheck`, статическая проверка `JA4T`.
+- **[.github/workflows/go-ci.yml](.github/workflows/go-ci.yml)**: `go vet`, сборка всех 3 продакшн-бинарей (Linux server, Windows PC, Android arm64 core), `go test -race`, 5 fuzz smoke-тестов (`FuzzHelixFrameDecode`, `FuzzSPQRShardDecode`, `FuzzPQMaskedIdentityUnmarshal`, `FuzzParseClientHello`, `FuzzVerifySessionID`), `govulncheck`, статическая проверка `JA4T`.
 - **[.github/workflows/formal-verify.yml](.github/workflows/formal-verify.yml)**: запускает все **6 моделей Verifpal 1.6.9** (`30/30` символьных запросов, включая `helix_v81_akem_privacy.vp` с `phase[1]` CRQC + `leaks sk_s`) и **ProVerif** (`helix_v76.pv`). Ограничения символьных моделей (идеализация фрейминга и классическая граница 32B Reality `SessionID`) явно описаны в [docs/formal/README.md](docs/formal/README.md) и [docs/spec/THREAT_MODEL.md](docs/spec/THREAT_MODEL.md).
 
 ---

@@ -38,6 +38,7 @@ jobs:
         run: |
           go test -run=^$ -fuzz=FuzzHelixFrameDecode -fuzztime=5s ./pkg/aether/helix_crypto
           go test -run=^$ -fuzz=FuzzSPQRShardDecode -fuzztime=5s ./pkg/aether/helix_crypto
+          go test -run=^$ -fuzz=FuzzPQMaskedIdentityUnmarshal -fuzztime=5s ./pkg/aether/helix_crypto
           go test -run=^$ -fuzz=FuzzParseClientHello -fuzztime=5s ./pkg/aether/reality
           go test -run=^$ -fuzz=FuzzVerifySessionID -fuzztime=5s ./pkg/aether/reality
 

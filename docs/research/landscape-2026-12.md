@@ -269,14 +269,13 @@
 - **Приёмка:** unit/интеграционные тесты атак; совместимость со старыми клиентами (versioning); описание протокола в `spec/`.
 - **Риски:** лишняя сложность; хранение состояния на клиенте; нужна миграция.
 
-### R6 (P1/P2). Реалистичный RL-CC/FEC в UDP-Sidecar
+### R6 (P1/P2). Реалистичный RL-CC/FEC в UDP-Sidecar — СТАТУС: РЕАЛИЗОВАНО (v8.2.0)
 
-- **Гипотеза:** замена 652-байтного ES-MLP и неверного порога crossover на модель, обученную/провалидированную на реалистичных трассах (эмуляция потерь/задержек/MTU/полосы), даёт измеримый выигрыш по goodput/p95 против BBRv3/Brutal/RS-FEC.
-- **Опора:** Olympus 2612.14711, SW-RLNC 2610.28097, RLNC vs RS 2610.35649, MPQUIC adaptive FEC 2607.14482, PRISM 2611.02032.
-- **Минимальный эксперимент:** стенд с управляемой эмуляцией (netem/Mahimahi/Go-симулятор с реалистичными Gilbert-Elliott + queue); baseline: Brutal, BBRv3, фиксированный RS; метрики: goodput, p95 RTT, residual loss, overhead, CPU. Пересчитать/вывести порог crossover и задокументировать. Если оставляете MLP — обучите на этом стенде, добавьте веса-артефакт/seed.
-- **Интеграция:** `pkg/aether/udpsidecar/rlcc.go`, `rlcc_weights.go`, `swrlnc.go`, `bulk_stream.go`, `sidecar.go`, `tools/rlcc_train/train_olympus.py`.
-- **Приёмка:** таблица результатов + воспроизводимый скрипт; нет регрессий на clean link; safety shield проверяется property-тестами; константы имеют вывод/ссылку.
-- **Риски:** RL-CC переобучение на симулятор; сложность отладки; мобильные CPU/батарея.
+- **Статус после реализации (2026-12-20):**
+  - [tools/rlcc_train/train_olympus.py](../../tools/rlcc_train/train_olympus.py) переписан на пакетный эмулятор (MTU=1180B, 2-состояний марковский Gilbert-Elliott, FIFO-очередь / TSPU-полисер, джиттер, 6 тренировочных + 2 отложенных режима `heldout_mobile_handover` и `heldout_cross_traffic`).
+  - Воспроизводимый отчёт [tools/rlcc_train/r6_eval_report.json](../../tools/rlcc_train/r6_eval_report.json) (seed `20261220`, eval `9001`, 200 шагов = 10с/режим): выведен порог crossover `p* = 0.030` (`CrossoverLossThreshold = 0.030` в `swrlnc.go`), проверено реальным Go-кодом в `TestR6RealGoCrossoverBlockVsSWRLNC` (ниже `p*` Block(K=6) в 3.7× дешевле по CPU, на Gilbert-Elliott 3.5–8% SW-RLNC снижает остаточные потери на 30–37%).
+  - Переобученный 6→16→3 `rlcc_weights.go` опережает `Brutal` (`-0.610`), `BBRv3+Block` (`+0.521`) и `BBRv3+SW-RLNC` (`+0.629`) с общим скором **`+0.712`** (`+0.647` на отложенных режимах).
+  - Property-тест `TestR6SafetyShieldProperties` (2000 кейсов, NaN/Inf, 0 allocs/op) выявил и исправил реальный баг залипания `minRTTUs` при хэндовере Wi-Fi ↔ LTE (`rlcc.go` + 10s оконный `minRTT` в `bulk_stream.go`), добавлен clean-link FEC-shield (0% паразитного FEC на чистом канале).
 
 ### R7 (P2). Модель устойчивости ротации SNI/endpoint’ов (Block-A-Mole для вашего пула)
 
@@ -534,3 +533,12 @@ wire_traces.jsonl labels: benign_matched_h2=100, helix_v811_balanced=100, helix_
   6. CI: `.github/workflows/formal-verify.yml` теперь триггерится и на `pkg/aether/conflux/**`; `.github/workflows/go-ci.yml` компилирует `./tools/...` (`go test -run '^$' ./tools/...`).
   7. Уточнение по `GenerateUserID` (`pkg/aether/users/store.go:119-130`): это НЕ баг — цикл содержит ранний `if id != ([8]byte{}) { return id, nil }`, то есть в норме выполняется ровно 1 чтение 8 байт (16 — потолок ретраев при нулевом ID).
 - **Реализация R4 (v8.1.2):** `AnonPQKeyRing` + `Seal/OpenAnonymousAKEMIdentityPQ` (`pkg/aether/helix_crypto/akem_pq.go`), валидация `AnonPQEK` в `manifest.go`, интеграция в `core.Server` (`RotateAnonPQEpoch`) и `core.FailoverManager` (`ManifestAnonPQKey`), golden-вектор `akem_masked_uid_pq` в `docs/spec/test_vectors.json`, и локальная верификация всех 6 моделей Verifpal 1.6.9 (**30/30 PASS**), включая `helix_v81_akem_privacy.vp` с `phase[1]` + CRQC + `leaks sk_s`.
+
+---
+
+## 13. Журнал закрытия R6 + R4-wire и пост-аудита (ревизия 4, v8.2.0, 2026-12-20)
+
+- **R6 (UDP-Sidecar):** пакетный симулятор Gilbert-Elliott + FIFO/policer (`tools/rlcc_train/train_olympus.py`), отчёт `tools/rlcc_train/r6_eval_report.json` (6 тренировочных + 2 отложенных режима), эмпирически выведен `CrossoverLossThreshold = 0.030`, проверен реальным Go-кодом (`r6_eval_test.go`), переобучены веса `rlcc_weights.go`, исправлен баг залипания `minRTTUs` на хэндовере (`rlcc.go`, `bulk_stream.go`), добавлен clean-link FEC-shield.
+- **R4-wire (живой провод):** реализован 1-RTT PQ forward-secret анонимный multi-user хендшейк `HLXA` (`akem_wire.go`) и `Helix-XHTTP` PQ Bearer `Authorization: Bearer r4.<b64>` (`xhttp.go`), автообновление клиента по флагу `"akem-pq-wire"` в `SignedServerStatement`, 6-часовая авторотация `AnonPQKeyRing` с затиранием вытесненных ключей (`server.go`), E2E-тест `TestR4WireXHTTPAndHLXAEndToEnd` и fuzz-цель `FuzzPQMaskedIdentityUnmarshal` (включена в `go-ci.yml`).
+- **Пост-аудит R6 + R4-wire:** исправлены pre-auth лимит длины `r4.` токена до base64-декодирования (`xhttp.go`), учёт `R4AuthTotal` строго после `ReplayCache`, `defer wipe` всех промежуточных XOF-масок (`akem_wire.go`), очистка `anonPQRing`/`xhttpSrv`/`udpSidecar` на error-путях `StartServer` (`server.go`) и 10-секундное окно `minRTT` в `BulkStream`.
+- **Следующие цели:** зафиксированы по порядку с обязательными аудитами в `docs/ROADMAP_NEXT.md`.
