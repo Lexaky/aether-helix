@@ -197,10 +197,6 @@ func main() {
 	udpSidecarPort := flag.Int("udp-sidecar-port", 0, "Phase C: Stateless UDP-Sidecar port (0 = same as -tcp-port; -1 = disabled)")
 	xhttpPath := flag.String("xhttp-path", "/api/v2/xhttp", "Phase D: CDN Split-HTTP route prefix")
 	xhttpOrigin := flag.String("xhttp-origin", "", "Phase D: Optional local HTTP origin listener (e.g. 127.0.0.1:8080) for Cloudflare Tunnel / Caddy / Nginx")
-	quicPort := flag.Int("quic-port", core.DefaultTCPPort, "MASQUE QUIC UDP port (default 443)")
-	rtcPort := flag.Int("rtc-port", 8444, "Obscura-RTP WebRTC UDP port")
-	watmPort := flag.Int("watm-port", 0, "Optional WATER WASM TCP port (0 = disabled)")
-	watmPath := flag.String("watm-path", "", "Optional path to .wasm WATM module")
 	psk := flag.String("psk", "", "Pre-shared key (auto-generated if empty)")
 	usersFile := flag.String("users-file", "", "Optional path to users.json for v8.0 O(1) per-user accounts + hot-reload")
 	disableLegacyPSK := flag.Bool("disable-legacy-psk", false, "Reject legacy single-PSK connections when -users-file has users")
@@ -345,12 +341,8 @@ func main() {
 		PublicIP:            *publicIP,
 		TCPPort:             *tcpPort,
 		UDPSidecarPort:      *udpSidecarPort,
-		XHTTPPath:           *xhttpPath,
-		XHTTPOriginAddr:     *xhttpOrigin,
-		QUICPort:            *quicPort,
-		RTCPort:             *rtcPort,
-		WATMPort:            *watmPort,
-		WATMPath:            *watmPath,
+		XHTTPPath:                *xhttpPath,
+		XHTTPOriginAddr:          *xhttpOrigin,
 		PSK:                      *psk,
 		UsersFile:                *usersFile,
 		DisableLegacyPSK:         *disableLegacyPSK,
@@ -375,8 +367,6 @@ func main() {
 	// Print ready-to-paste client URI for Windows & Android with spub & certpin!
 	cliCfg := core.DefaultConfig(*publicIP, *psk)
 	cliCfg.TCPPort = *tcpPort
-	cliCfg.QUICPort = *quicPort
-	cliCfg.RTCPort = *rtcPort
 	cliCfg.SNI = srv.EffectiveSNI()
 	cliCfg.QUICSNI = srv.EffectiveSNI()
 	cliCfg.AltSNIs = srv.AllowedAltSNIs()

@@ -265,8 +265,8 @@ func runV811MatchedCapture(outDir string) error {
 			_ = cli.Close()
 		}
 		time.Sleep(40 * time.Millisecond)
-		pubCount += len(tap.ResetFlows())
 		_ = tap.Close()
+		pubCount += len(tap.ResetFlows())
 	}
 	for rep := 0; rep < 3; rep++ {
 		for _, t := range pubTargets {
@@ -436,7 +436,7 @@ func runV811MatchedCapture(outDir string) error {
 		_ = os.WriteFile(parityPath, pb, 0644)
 	}
 
-	// Capture 3 concurrent 20s idle checks (separate label so NEVER mixed into active ML eval!)
+	// Capture 1 concurrent 20s idle check on default balanced profile (separate label, never mixed into active ML eval).
 	var idleWG sync.WaitGroup
 	for _, tc := range []struct {
 		lbl, prof string

@@ -62,7 +62,7 @@ $env:JAVA_HOME = $JdkHome
 $env:PATH = "$JdkBin;$env:PATH"
 
 if (-not $SkipGoBuild) {
-    Write-Host "[1/7] Compiling Go native core (arm64-v8a & armeabi-v7a, -tags 'aether_slim with_gvisor', sing-tun gVisor)..."
+    Write-Host "[1/7] Compiling Go native core (arm64-v8a & armeabi-v7a, -tags 'with_gvisor', sing-tun gVisor)..."
     New-Item -ItemType Directory -Force -Path "$LibsJni\arm64-v8a","$LibsJni\armeabi-v7a" | Out-Null
 
     Push-Location $RepoRoot
@@ -76,12 +76,12 @@ if (-not $SkipGoBuild) {
 
         $env:GOARCH = "arm64"
         Remove-Item Env:GOARM -ErrorAction SilentlyContinue
-        & go build -tags "aether_slim with_gvisor" -trimpath -ldflags="-s -w" -o "$LibsJni\arm64-v8a\libaether_core.so" ./cmd/aether-android-core
+        & go build -tags "with_gvisor" -trimpath -ldflags="-s -w" -o "$LibsJni\arm64-v8a\libaether_core.so" ./cmd/aether-android-core
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
         $env:GOARCH = "arm"
         $env:GOARM = "7"
-        & go build -tags "aether_slim with_gvisor" -trimpath -ldflags="-s -w" -o "$LibsJni\armeabi-v7a\libaether_core.so" ./cmd/aether-android-core
+        & go build -tags "with_gvisor" -trimpath -ldflags="-s -w" -o "$LibsJni\armeabi-v7a\libaether_core.so" ./cmd/aether-android-core
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     } finally {
         $env:CGO_ENABLED = $prevCgo

@@ -31,8 +31,11 @@ import (
 // =============================================================================
 
 const (
-	// CrossoverLossThreshold is the analytical p* (3.5%) above which SW-RLNC
-	// dominates systematic fixed-block parity under dynamic/bursty loss (arXiv:2610.35649).
+	// CrossoverLossThreshold is the empirical terrestrial/LTE UDP loss threshold (3.5%)
+	// above which this implementation switches from systematic block parity to SW-RLNC.
+	// Note: arXiv:2610.35649 analytically studies a different regime (satellite channels at
+	// matched rate 0.800, where rate-normalized crossover is p* ≈ 0.21); 0.035 is a local
+	// low-latency heuristic chosen for bursty cellular/ISP UDP links.
 	CrossoverLossThreshold = 0.035
 
 	swrlncMinWindow     = 4

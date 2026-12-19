@@ -1,6 +1,6 @@
 {
   "benign_matched_h2": 100,
-  "benign_public_https": 0,
+  "benign_public_https": 48,
   "donor": "github.com:443",
   "ephemeral_keys_cleaned": true,
   "flows_per_workload": 25,

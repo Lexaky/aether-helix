@@ -6,15 +6,12 @@ import (
 )
 
 // =============================================================================
-// Helix v8.1 P0.2:
-//   1. NetGuise Budgeted Early-Window Adversarial Morpher (arXiv:2610.27456)
-//      Target-conditioned padding strictly over the first N_early records under
-//      hard MTU, cumulative byte-overhead, and latency budgets (0ms in Balanced,
-//      zero overhead after early window -> preserves steady-state bulk throughput).
-//   2. Anti-Local-Order Countermeasure (arXiv:2611.19864 "Local Order Matters")
-//      Tracks directional run-lengths and local 2-gram directional entropy H2
-//      across the last 16 frames; triggers bidirectional micro-chaff / stream
-//      interleave hints whenever monotonic runs expose local ordering to 1D-CNNs!
+// Early-Window Budgeted Padding & Run-Length Heuristics
+// (inspired by NetGuise arXiv:2610.27456 & Local Order arXiv:2611.19864):
+//   1. NetGuiseBudget: lightweight early-window padding cap under MTU/byte budgets
+//      (heuristic template only — no classifier-in-the-loop; see THREAT_MODEL.md).
+//   2. LocalOrderTracker: tracks directional run-lengths and local 2-gram entropy
+//      across the last 16 frames to emit opportunistic micro-chaff hints.
 // =============================================================================
 
 const (

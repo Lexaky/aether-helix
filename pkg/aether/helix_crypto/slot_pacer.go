@@ -11,13 +11,11 @@ import (
 )
 
 // =============================================================================
-// Helix v7.6 P2-A (obfsgen, arXiv:2611.15019):
-//   Schedule-Driven StreamSlotPacer
+// Schedule-Driven StreamSlotPacer (heuristic inspired by obfsgen, arXiv:2611.15019):
 //
-// Decouples outer TLS/Helix wire transmission schedule (record size + timing)
-// from inner application Write() calls in DAITA-Max (continuous) and Balanced
-// early-window mode (exiting cleanly into 0-overhead bulk pass-through once the
-// early classification window finishes).
+// Decouples outer wire emission slots from application Write() calls using
+// configurable slot intervals/sizes (exiting into 0-delay bulk pass-through in
+// Balanced mode after the early window; heuristic only, not a generative model).
 // =============================================================================
 
 const maxPacerQueueBytes = 256 * 1024

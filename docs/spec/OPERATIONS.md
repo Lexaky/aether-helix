@@ -47,8 +47,8 @@ ExecStart=/usr/local/bin/aether-server \
   -users-file /etc/aether/users.json \
   -disable-legacy-psk \
   -sni github.com \
-  -donor github.com:443 \
-  -stealth balanced
+  -reality-donor github.com:443 \
+  -stealth-profile balanced
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=3
@@ -117,6 +117,6 @@ location /api/v2/xhttp {
 
 ## 5. Troubleshooting
 
-- **Donor SNI blocked by ISP:** Pass `-donor <working-host>:443 -sni <working-host>` or enable `-donor-auto`. The server also pushes alternate verified SNIs to connected clients via signed `CmdManifest` (`0x0E`).
+- **Donor SNI blocked by ISP:** Pass `-reality-donor <working-host>:443 -sni <working-host>` or enable `-donor-auto`. The server also pushes alternate verified SNIs to connected clients via signed `CmdManifest` (`0x0E`).
 - **Stalls or sudden disconnects:** Check `journalctl -u aether-helix -n 100`. Verify UDP `:443` isn't blocked if using `UDP-Sidecar`, and confirm clock skew between client and server is `< 60s` (`HLX9`/`HLC9`/`HLR6` reject skew > 60s).
 - **Diagnostic bundles:** All recorded error strings and sensitive detail keys (`psk`, `secret`, `token`, `aether://` URIs, 64-hex strings) are automatically redacted by `pkg/aether/diag.RedactSecrets` before logging or export.

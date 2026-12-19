@@ -6,14 +6,11 @@ import (
 )
 
 // =============================================================================
-// Helix v7.6 P1-A (CenShaper, arXiv:2611.31016):
-//   Per-Donor Empirical HTTP/2 Traffic Profiling (0 MB ML weights!)
+// Per-Donor Empirical HTTP/2 Template Heuristic (inspired by CenShaper, arXiv:2611.31016):
 //
-// CenShaper proved across ~12M real ISP TLS connections that every real TLS server
-// has a distinct post-TLS record-size, burst, and IAT signature. Rather than
-// mimicking a single generic HTTPS corpus across all servers, Reality probes the
-// exact active donor (e.g., en.wikipedia.org:443) with 3-5 real HTTP/2 GETs and
-// feeds its live DonorTrafficProfile directly into StreamMorpher.
+// Lightweight template profiler that probes the active Reality donor with 3-5 HTTP/2 GETs
+// and derives empirical record-size hints for StreamMorpher (NOT a full generative ML model
+// trained on millions of ISP connections; see docs/spec/THREAT_MODEL.md).
 // =============================================================================
 
 // DonorTrafficProfile captures the empirical post-TLS HTTP/2 traffic footprint of a

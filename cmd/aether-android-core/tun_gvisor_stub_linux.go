@@ -5,7 +5,7 @@ package main
 import tun "github.com/sagernet/sing-tun"
 
 // Fallback for plain linux builds without -tags with_gvisor.
-// Production Android APKs MUST be built with -tags "aether_slim with_gvisor".
+// Production Android APKs MUST be built with -tags with_gvisor.
 const androidTunStackName = "system"
 
 func wrapTrackedTun(raw tun.Tun) (*trackedTun, tun.Tun) {

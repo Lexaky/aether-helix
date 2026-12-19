@@ -19,8 +19,10 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Go vet
-        run: go vet ./pkg/... ./cmd/...
+      - name: Go vet & compile auxiliary tools (including leak_audit)
+        run: |
+          go vet ./pkg/... ./cmd/...
+          go test -run '^$' ./tools/...
 
       - name: Build production binaries (Linux server, Windows PC, Android arm64 core)
         run: |
