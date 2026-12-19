@@ -109,14 +109,17 @@ func (c *OlympusController) Step(st CCState) CCAction {
 	defer c.mu.Unlock()
 	c.updates++
 
-	if st.MinRTTUs > 0 {
-		if c.minRTTUs == 0 || st.MinRTTUs < c.minRTTUs {
-			c.minRTTUs = st.MinRTTUs
+	baseUs := st.MinRTTUs
+	if baseUs > 0 {
+		// Trust caller-supplied windowed/current-path MinRTTUs so Wi-Fi <-> LTE handovers
+		// to a higher base-RTT path never look like permanent bufferbloat.
+		c.minRTTUs = baseUs
+	} else {
+		if st.SRTTUs > 0 && (c.minRTTUs == 0 || st.SRTTUs < c.minRTTUs) {
+			c.minRTTUs = st.SRTTUs
 		}
-	} else if st.SRTTUs > 0 && (c.minRTTUs == 0 || st.SRTTUs < c.minRTTUs) {
-		c.minRTTUs = st.SRTTUs
+		baseUs = c.minRTTUs
 	}
-	baseUs := c.minRTTUs
 	if baseUs < 1_000 {
 		baseUs = 20_000 // 20ms safe default floor
 	}
@@ -173,10 +176,16 @@ func (c *OlympusController) Step(st CCState) CCAction {
 			shield = true
 		}
 	}
-	if st.LossRate < 0.005 && queueMs < 10.0 && rawMult < 0.85 {
-		// Clean uncongested link: never under-utilize below 0.85x!
-		rawMult = 0.85
-		shield = true
+	if st.LossRate < 0.005 && queueMs < 10.0 {
+		// Clean uncongested link: never under-utilize below 0.85x and never waste bandwidth on spurious FEC!
+		if rawMult < 0.85 {
+			rawMult = 0.85
+			shield = true
+		}
+		if st.Burstiness < 0.05 && fecRed > 0.0 {
+			fecRed = 0.0
+			shield = true
+		}
 	}
 	clampedMult := clampF64(rawMult, 0.35, 1.50)
 	if clampedMult != rawMult {

@@ -1,0 +1,679 @@
+{
+  "spec_version": "Aether-Helix-v8.2-R6",
+  "seed": 20261220,
+  "eval_seed": 9001,
+  "train_iters": 80,
+  "weight_bytes": 652,
+  "mtu_payload_bytes": 1120,
+  "mtu_wire_bytes": 1180,
+  "regimes": [
+    {
+      "name": "clean_broadband",
+      "bw_mbps": 50.0,
+      "base_rtt_ms": 22.0,
+      "jitter_ms": 1.5,
+      "buffer_ms": 40.0,
+      "p_good": 0.0005,
+      "p_bad": 0.08,
+      "p_gb": 0.001,
+      "p_bg": 0.7,
+      "tspu_policer": false,
+      "handover_profile": false,
+      "sine_bw_profile": false,
+      "held_out": false
+    },
+    {
+      "name": "wifi_light_loss",
+      "bw_mbps": 35.0,
+      "base_rtt_ms": 28.0,
+      "jitter_ms": 4.0,
+      "buffer_ms": 65.0,
+      "p_good": 0.01,
+      "p_bad": 0.25,
+      "p_gb": 0.015,
+      "p_bg": 0.55,
+      "tspu_policer": false,
+      "handover_profile": false,
+      "sine_bw_profile": false,
+      "held_out": false
+    },
+    {
+      "name": "cellular_bufferbloat",
+      "bw_mbps": 18.0,
+      "base_rtt_ms": 42.0,
+      "jitter_ms": 7.0,
+      "buffer_ms": 220.0,
+      "p_good": 0.008,
+      "p_bad": 0.2,
+      "p_gb": 0.02,
+      "p_bg": 0.45,
+      "tspu_policer": false,
+      "handover_profile": false,
+      "sine_bw_profile": false,
+      "held_out": false
+    },
+    {
+      "name": "lte_bursty_5pct",
+      "bw_mbps": 25.0,
+      "base_rtt_ms": 50.0,
+      "jitter_ms": 10.0,
+      "buffer_ms": 95.0,
+      "p_good": 0.012,
+      "p_bad": 0.55,
+      "p_gb": 0.035,
+      "p_bg": 0.35,
+      "tspu_policer": false,
+      "handover_profile": false,
+      "sine_bw_profile": false,
+      "held_out": false
+    },
+    {
+      "name": "tspu_policer_throttle",
+      "bw_mbps": 12.0,
+      "base_rtt_ms": 35.0,
+      "jitter_ms": 5.0,
+      "buffer_ms": 50.0,
+      "p_good": 0.015,
+      "p_bad": 0.35,
+      "p_gb": 0.025,
+      "p_bg": 0.45,
+      "tspu_policer": true,
+      "handover_profile": false,
+      "sine_bw_profile": false,
+      "held_out": false
+    },
+    {
+      "name": "heavy_wan_12pct_burst",
+      "bw_mbps": 20.0,
+      "base_rtt_ms": 75.0,
+      "jitter_ms": 14.0,
+      "buffer_ms": 120.0,
+      "p_good": 0.03,
+      "p_bad": 0.7,
+      "p_gb": 0.048,
+      "p_bg": 0.28,
+      "tspu_policer": false,
+      "handover_profile": false,
+      "sine_bw_profile": false,
+      "held_out": false
+    },
+    {
+      "name": "heldout_mobile_handover",
+      "bw_mbps": 35.0,
+      "base_rtt_ms": 58.0,
+      "jitter_ms": 12.0,
+      "buffer_ms": 100.0,
+      "p_good": 0.015,
+      "p_bad": 0.6,
+      "p_gb": 0.04,
+      "p_bg": 0.32,
+      "tspu_policer": false,
+      "handover_profile": true,
+      "sine_bw_profile": false,
+      "held_out": true
+    },
+    {
+      "name": "heldout_cross_traffic",
+      "bw_mbps": 24.0,
+      "base_rtt_ms": 45.0,
+      "jitter_ms": 8.0,
+      "buffer_ms": 110.0,
+      "p_good": 0.01,
+      "p_bad": 0.45,
+      "p_gb": 0.028,
+      "p_bg": 0.4,
+      "tspu_policer": false,
+      "handover_profile": false,
+      "sine_bw_profile": true,
+      "held_out": true
+    }
+  ],
+  "crossover_analysis": {
+    "matched_repair_overhead": 0.1667,
+    "n_source_packets_per_point": 6000,
+    "recommended_crossover_p_star": 0.03,
+    "rationale": "Below p* (and without bursts), Block(K=6) recovers >80% of isolated single drops at O(L) CPU. At/above p* (i.i.d.) or immediately upon >=2 consecutive drops (Gilbert-Elliott bursts), Block(K=6) hits the >=2-erasures-per-block cliff while SW-RLNC(W=12) sustains 0-RTT recovery.",
+    "iid_sweep": [
+      {
+        "target_loss": 0.005,
+        "empirical_loss": 0.00467,
+        "block_k6_residual_loss": 0.0,
+        "block_k6_analytical_iid_res": 0.00015,
+        "swrlnc_w12_residual_loss": 0.0,
+        "block_k6_recovery_ratio": 1.0,
+        "swrlnc_w12_recovery_ratio": 1.0,
+        "swrlnc_advantage_pct": 0.0
+      },
+      {
+        "target_loss": 0.01,
+        "empirical_loss": 0.01333,
+        "block_k6_residual_loss": 0.0015,
+        "block_k6_analytical_iid_res": 0.00059,
+        "swrlnc_w12_residual_loss": 0.0,
+        "block_k6_recovery_ratio": 0.8875,
+        "swrlnc_w12_recovery_ratio": 1.0,
+        "swrlnc_advantage_pct": 0.15
+      },
+      {
+        "target_loss": 0.02,
+        "empirical_loss": 0.021,
+        "block_k6_residual_loss": 0.00183,
+        "block_k6_analytical_iid_res": 0.00228,
+        "swrlnc_w12_residual_loss": 0.0,
+        "block_k6_recovery_ratio": 0.9127,
+        "swrlnc_w12_recovery_ratio": 1.0,
+        "swrlnc_advantage_pct": 0.183
+      },
+      {
+        "target_loss": 0.03,
+        "empirical_loss": 0.02717,
+        "block_k6_residual_loss": 0.00467,
+        "block_k6_analytical_iid_res": 0.00501,
+        "swrlnc_w12_residual_loss": 0.00117,
+        "block_k6_recovery_ratio": 0.8282,
+        "swrlnc_w12_recovery_ratio": 0.9571,
+        "swrlnc_advantage_pct": 0.35
+      },
+      {
+        "target_loss": 0.035,
+        "empirical_loss": 0.039,
+        "block_k6_residual_loss": 0.00983,
+        "block_k6_analytical_iid_res": 0.00674,
+        "swrlnc_w12_residual_loss": 0.00267,
+        "block_k6_recovery_ratio": 0.7479,
+        "swrlnc_w12_recovery_ratio": 0.9316,
+        "swrlnc_advantage_pct": 0.717
+      },
+      {
+        "target_loss": 0.04,
+        "empirical_loss": 0.03667,
+        "block_k6_residual_loss": 0.00783,
+        "block_k6_analytical_iid_res": 0.00869,
+        "swrlnc_w12_residual_loss": 0.00117,
+        "block_k6_recovery_ratio": 0.7864,
+        "swrlnc_w12_recovery_ratio": 0.9682,
+        "swrlnc_advantage_pct": 0.667
+      },
+      {
+        "target_loss": 0.05,
+        "empirical_loss": 0.05133,
+        "block_k6_residual_loss": 0.01667,
+        "block_k6_analytical_iid_res": 0.01325,
+        "swrlnc_w12_residual_loss": 0.005,
+        "block_k6_recovery_ratio": 0.6753,
+        "swrlnc_w12_recovery_ratio": 0.9026,
+        "swrlnc_advantage_pct": 1.167
+      },
+      {
+        "target_loss": 0.07,
+        "empirical_loss": 0.06917,
+        "block_k6_residual_loss": 0.02733,
+        "block_k6_analytical_iid_res": 0.02471,
+        "swrlnc_w12_residual_loss": 0.015,
+        "block_k6_recovery_ratio": 0.6048,
+        "swrlnc_w12_recovery_ratio": 0.7831,
+        "swrlnc_advantage_pct": 1.233
+      },
+      {
+        "target_loss": 0.1,
+        "empirical_loss": 0.0995,
+        "block_k6_residual_loss": 0.049,
+        "block_k6_analytical_iid_res": 0.04686,
+        "swrlnc_w12_residual_loss": 0.04067,
+        "block_k6_recovery_ratio": 0.5075,
+        "swrlnc_w12_recovery_ratio": 0.5913,
+        "swrlnc_advantage_pct": 0.833
+      },
+      {
+        "target_loss": 0.12,
+        "empirical_loss": 0.11567,
+        "block_k6_residual_loss": 0.05783,
+        "block_k6_analytical_iid_res": 0.06427,
+        "swrlnc_w12_residual_loss": 0.05833,
+        "block_k6_recovery_ratio": 0.5,
+        "swrlnc_w12_recovery_ratio": 0.4957,
+        "swrlnc_advantage_pct": -0.05
+      },
+      {
+        "target_loss": 0.15,
+        "empirical_loss": 0.15183,
+        "block_k6_residual_loss": 0.093,
+        "block_k6_analytical_iid_res": 0.09343,
+        "swrlnc_w12_residual_loss": 0.0935,
+        "block_k6_recovery_ratio": 0.3875,
+        "swrlnc_w12_recovery_ratio": 0.3842,
+        "swrlnc_advantage_pct": -0.05
+      }
+    ],
+    "gilbert_elliott_burst_sweep": [
+      {
+        "target_loss": 0.005,
+        "empirical_loss": 0.00367,
+        "block_k6_residual_loss": 0.00117,
+        "block_k6_analytical_iid_res": 0.00015,
+        "swrlnc_w12_residual_loss": 0.00117,
+        "block_k6_recovery_ratio": 0.6818,
+        "swrlnc_w12_recovery_ratio": 0.6818,
+        "swrlnc_advantage_pct": 0.0
+      },
+      {
+        "target_loss": 0.01,
+        "empirical_loss": 0.00933,
+        "block_k6_residual_loss": 0.0045,
+        "block_k6_analytical_iid_res": 0.00059,
+        "swrlnc_w12_residual_loss": 0.00317,
+        "block_k6_recovery_ratio": 0.5179,
+        "swrlnc_w12_recovery_ratio": 0.6607,
+        "swrlnc_advantage_pct": 0.133
+      },
+      {
+        "target_loss": 0.02,
+        "empirical_loss": 0.014,
+        "block_k6_residual_loss": 0.00683,
+        "block_k6_analytical_iid_res": 0.00228,
+        "swrlnc_w12_residual_loss": 0.00317,
+        "block_k6_recovery_ratio": 0.5119,
+        "swrlnc_w12_recovery_ratio": 0.7738,
+        "swrlnc_advantage_pct": 0.367
+      },
+      {
+        "target_loss": 0.03,
+        "empirical_loss": 0.03617,
+        "block_k6_residual_loss": 0.02633,
+        "block_k6_analytical_iid_res": 0.00501,
+        "swrlnc_w12_residual_loss": 0.01883,
+        "block_k6_recovery_ratio": 0.2719,
+        "swrlnc_w12_recovery_ratio": 0.4793,
+        "swrlnc_advantage_pct": 0.75
+      },
+      {
+        "target_loss": 0.035,
+        "empirical_loss": 0.03133,
+        "block_k6_residual_loss": 0.01567,
+        "block_k6_analytical_iid_res": 0.00674,
+        "swrlnc_w12_residual_loss": 0.00933,
+        "block_k6_recovery_ratio": 0.5,
+        "swrlnc_w12_recovery_ratio": 0.7021,
+        "swrlnc_advantage_pct": 0.633
+      },
+      {
+        "target_loss": 0.04,
+        "empirical_loss": 0.03917,
+        "block_k6_residual_loss": 0.02167,
+        "block_k6_analytical_iid_res": 0.00869,
+        "swrlnc_w12_residual_loss": 0.01383,
+        "block_k6_recovery_ratio": 0.4468,
+        "swrlnc_w12_recovery_ratio": 0.6468,
+        "swrlnc_advantage_pct": 0.783
+      },
+      {
+        "target_loss": 0.05,
+        "empirical_loss": 0.04333,
+        "block_k6_residual_loss": 0.02517,
+        "block_k6_analytical_iid_res": 0.01325,
+        "swrlnc_w12_residual_loss": 0.0175,
+        "block_k6_recovery_ratio": 0.4192,
+        "swrlnc_w12_recovery_ratio": 0.5962,
+        "swrlnc_advantage_pct": 0.767
+      },
+      {
+        "target_loss": 0.07,
+        "empirical_loss": 0.072,
+        "block_k6_residual_loss": 0.047,
+        "block_k6_analytical_iid_res": 0.02471,
+        "swrlnc_w12_residual_loss": 0.03717,
+        "block_k6_recovery_ratio": 0.3472,
+        "swrlnc_w12_recovery_ratio": 0.4838,
+        "swrlnc_advantage_pct": 0.983
+      },
+      {
+        "target_loss": 0.1,
+        "empirical_loss": 0.0995,
+        "block_k6_residual_loss": 0.06517,
+        "block_k6_analytical_iid_res": 0.04686,
+        "swrlnc_w12_residual_loss": 0.05367,
+        "block_k6_recovery_ratio": 0.3451,
+        "swrlnc_w12_recovery_ratio": 0.4606,
+        "swrlnc_advantage_pct": 1.15
+      },
+      {
+        "target_loss": 0.12,
+        "empirical_loss": 0.122,
+        "block_k6_residual_loss": 0.08667,
+        "block_k6_analytical_iid_res": 0.06427,
+        "swrlnc_w12_residual_loss": 0.07717,
+        "block_k6_recovery_ratio": 0.2896,
+        "swrlnc_w12_recovery_ratio": 0.3675,
+        "swrlnc_advantage_pct": 0.95
+      },
+      {
+        "target_loss": 0.15,
+        "empirical_loss": 0.15233,
+        "block_k6_residual_loss": 0.11417,
+        "block_k6_analytical_iid_res": 0.09343,
+        "swrlnc_w12_residual_loss": 0.10567,
+        "block_k6_recovery_ratio": 0.2505,
+        "swrlnc_w12_recovery_ratio": 0.3063,
+        "swrlnc_advantage_pct": 0.85
+      }
+    ]
+  },
+  "controller_comparison": {
+    "brutal": {
+      "mean_reward_all": -0.61,
+      "mean_reward_train": -0.5861,
+      "mean_reward_heldout": -0.682,
+      "regimes": {
+        "clean_broadband": {
+          "mean_reward": 0.3163,
+          "goodput_ratio": 0.5971,
+          "p50_rtt_ms": 22.41,
+          "p95_rtt_ms": 23.07,
+          "mean_residual_loss": 0.1739,
+          "mean_fec_overhead": 0.1608,
+          "shield_trips": 0
+        },
+        "wifi_light_loss": {
+          "mean_reward": -0.0973,
+          "goodput_ratio": 0.5878,
+          "p50_rtt_ms": 43.92,
+          "p95_rtt_ms": 45.67,
+          "mean_residual_loss": 0.41827,
+          "mean_fec_overhead": 0.1658,
+          "shield_trips": 0
+        },
+        "cellular_bufferbloat": {
+          "mean_reward": -1.3504,
+          "goodput_ratio": 0.4453,
+          "p50_rtt_ms": 213.66,
+          "p95_rtt_ms": 216.41,
+          "mean_residual_loss": 0.69404,
+          "mean_fec_overhead": 0.165,
+          "shield_trips": 0
+        },
+        "lte_bursty_5pct": {
+          "mean_reward": -0.6244,
+          "goodput_ratio": 0.4616,
+          "p50_rtt_ms": 97.17,
+          "p95_rtt_ms": 101.55,
+          "mean_residual_loss": 0.60817,
+          "mean_fec_overhead": 0.1658,
+          "shield_trips": 0
+        },
+        "tspu_policer_throttle": {
+          "mean_reward": -0.8107,
+          "goodput_ratio": 0.4387,
+          "p50_rtt_ms": 50.22,
+          "p95_rtt_ms": 52.57,
+          "mean_residual_loss": 0.77998,
+          "mean_fec_overhead": 0.1658,
+          "shield_trips": 0
+        },
+        "heavy_wan_12pct_burst": {
+          "mean_reward": -0.9499,
+          "goodput_ratio": 0.3731,
+          "p50_rtt_ms": 148.29,
+          "p95_rtt_ms": 155.37,
+          "mean_residual_loss": 0.71391,
+          "mean_fec_overhead": 0.1658,
+          "shield_trips": 0
+        },
+        "heldout_mobile_handover": {
+          "mean_reward": -0.6771,
+          "goodput_ratio": 0.4444,
+          "p50_rtt_ms": 110.23,
+          "p95_rtt_ms": 115.81,
+          "mean_residual_loss": 0.62644,
+          "mean_fec_overhead": 0.1658,
+          "shield_trips": 0
+        },
+        "heldout_cross_traffic": {
+          "mean_reward": -0.6869,
+          "goodput_ratio": 0.4743,
+          "p50_rtt_ms": 107.1,
+          "p95_rtt_ms": 109.97,
+          "mean_residual_loss": 0.608,
+          "mean_fec_overhead": 0.1658,
+          "shield_trips": 0
+        }
+      }
+    },
+    "bbrv3_block": {
+      "mean_reward_all": 0.521,
+      "mean_reward_train": 0.5932,
+      "mean_reward_heldout": 0.3041,
+      "regimes": {
+        "clean_broadband": {
+          "mean_reward": 0.6857,
+          "goodput_ratio": 0.7001,
+          "p50_rtt_ms": 22.41,
+          "p95_rtt_ms": 23.07,
+          "mean_residual_loss": 0.00619,
+          "mean_fec_overhead": 0.02,
+          "shield_trips": 0
+        },
+        "wifi_light_loss": {
+          "mean_reward": 0.7835,
+          "goodput_ratio": 0.8129,
+          "p50_rtt_ms": 29.24,
+          "p95_rtt_ms": 32.51,
+          "mean_residual_loss": 0.00957,
+          "mean_fec_overhead": 0.0742,
+          "shield_trips": 0
+        },
+        "cellular_bufferbloat": {
+          "mean_reward": 0.6559,
+          "goodput_ratio": 0.7055,
+          "p50_rtt_ms": 43.81,
+          "p95_rtt_ms": 103.86,
+          "mean_residual_loss": 0.0116,
+          "mean_fec_overhead": 0.055,
+          "shield_trips": 0
+        },
+        "lte_bursty_5pct": {
+          "mean_reward": 0.3481,
+          "goodput_ratio": 0.444,
+          "p50_rtt_ms": 52.39,
+          "p95_rtt_ms": 57.33,
+          "mean_residual_loss": 0.05127,
+          "mean_fec_overhead": 0.1433,
+          "shield_trips": 0
+        },
+        "tspu_policer_throttle": {
+          "mean_reward": 0.8125,
+          "goodput_ratio": 0.8943,
+          "p50_rtt_ms": 50.22,
+          "p95_rtt_ms": 52.57,
+          "mean_residual_loss": 0.04204,
+          "mean_fec_overhead": 0.1525,
+          "shield_trips": 0
+        },
+        "heavy_wan_12pct_burst": {
+          "mean_reward": 0.2737,
+          "goodput_ratio": 0.4713,
+          "p50_rtt_ms": 78.5,
+          "p95_rtt_ms": 87.9,
+          "mean_residual_loss": 0.11791,
+          "mean_fec_overhead": 0.1633,
+          "shield_trips": 0
+        },
+        "heldout_mobile_handover": {
+          "mean_reward": 0.1412,
+          "goodput_ratio": 0.4489,
+          "p50_rtt_ms": 62.16,
+          "p95_rtt_ms": 113.23,
+          "mean_residual_loss": 0.16158,
+          "mean_fec_overhead": 0.1592,
+          "shield_trips": 0
+        },
+        "heldout_cross_traffic": {
+          "mean_reward": 0.467,
+          "goodput_ratio": 0.5263,
+          "p50_rtt_ms": 47.28,
+          "p95_rtt_ms": 56.94,
+          "mean_residual_loss": 0.02604,
+          "mean_fec_overhead": 0.1217,
+          "shield_trips": 0
+        }
+      }
+    },
+    "bbrv3_swrlnc": {
+      "mean_reward_all": 0.6287,
+      "mean_reward_train": 0.672,
+      "mean_reward_heldout": 0.499,
+      "regimes": {
+        "clean_broadband": {
+          "mean_reward": 0.6885,
+          "goodput_ratio": 0.7021,
+          "p50_rtt_ms": 22.41,
+          "p95_rtt_ms": 23.07,
+          "mean_residual_loss": 0.00621,
+          "mean_fec_overhead": 0.0168,
+          "shield_trips": 0
+        },
+        "wifi_light_loss": {
+          "mean_reward": 0.805,
+          "goodput_ratio": 0.832,
+          "p50_rtt_ms": 30.66,
+          "p95_rtt_ms": 39.28,
+          "mean_residual_loss": 0.0039,
+          "mean_fec_overhead": 0.1115,
+          "shield_trips": 0
+        },
+        "cellular_bufferbloat": {
+          "mean_reward": 0.6743,
+          "goodput_ratio": 0.7227,
+          "p50_rtt_ms": 43.85,
+          "p95_rtt_ms": 104.34,
+          "mean_residual_loss": 0.00482,
+          "mean_fec_overhead": 0.1088,
+          "shield_trips": 0
+        },
+        "lte_bursty_5pct": {
+          "mean_reward": 0.4703,
+          "goodput_ratio": 0.498,
+          "p50_rtt_ms": 52.43,
+          "p95_rtt_ms": 57.59,
+          "mean_residual_loss": 0.00728,
+          "mean_fec_overhead": 0.1542,
+          "shield_trips": 0
+        },
+        "tspu_policer_throttle": {
+          "mean_reward": 0.9184,
+          "goodput_ratio": 0.9464,
+          "p50_rtt_ms": 50.22,
+          "p95_rtt_ms": 52.57,
+          "mean_residual_loss": 0.00863,
+          "mean_fec_overhead": 0.161,
+          "shield_trips": 0
+        },
+        "heavy_wan_12pct_burst": {
+          "mean_reward": 0.4754,
+          "goodput_ratio": 0.5307,
+          "p50_rtt_ms": 78.54,
+          "p95_rtt_ms": 95.6,
+          "mean_residual_loss": 0.01994,
+          "mean_fec_overhead": 0.2385,
+          "shield_trips": 0
+        },
+        "heldout_mobile_handover": {
+          "mean_reward": 0.4485,
+          "goodput_ratio": 0.5777,
+          "p50_rtt_ms": 62.16,
+          "p95_rtt_ms": 113.23,
+          "mean_residual_loss": 0.04769,
+          "mean_fec_overhead": 0.2531,
+          "shield_trips": 0
+        },
+        "heldout_cross_traffic": {
+          "mean_reward": 0.5496,
+          "goodput_ratio": 0.5747,
+          "p50_rtt_ms": 47.34,
+          "p95_rtt_ms": 60.38,
+          "mean_residual_loss": 0.00458,
+          "mean_fec_overhead": 0.1318,
+          "shield_trips": 0
+        }
+      }
+    },
+    "olympus_r6": {
+      "mean_reward_all": 0.7124,
+      "mean_reward_train": 0.7342,
+      "mean_reward_heldout": 0.6468,
+      "regimes": {
+        "clean_broadband": {
+          "mean_reward": 0.6355,
+          "goodput_ratio": 0.7218,
+          "p50_rtt_ms": 22.41,
+          "p95_rtt_ms": 23.07,
+          "mean_residual_loss": 0.05394,
+          "mean_fec_overhead": 0.0312,
+          "shield_trips": 37
+        },
+        "wifi_light_loss": {
+          "mean_reward": 0.8924,
+          "goodput_ratio": 0.919,
+          "p50_rtt_ms": 43.38,
+          "p95_rtt_ms": 45.51,
+          "mean_residual_loss": 0.00935,
+          "mean_fec_overhead": 0.0393,
+          "shield_trips": 0
+        },
+        "cellular_bufferbloat": {
+          "mean_reward": 0.7967,
+          "goodput_ratio": 0.9068,
+          "p50_rtt_ms": 83.29,
+          "p95_rtt_ms": 103.17,
+          "mean_residual_loss": 0.00137,
+          "mean_fec_overhead": 0.0385,
+          "shield_trips": 3
+        },
+        "lte_bursty_5pct": {
+          "mean_reward": 0.8107,
+          "goodput_ratio": 0.8597,
+          "p50_rtt_ms": 63.94,
+          "p95_rtt_ms": 79.1,
+          "mean_residual_loss": 0.02743,
+          "mean_fec_overhead": 0.0446,
+          "shield_trips": 0
+        },
+        "tspu_policer_throttle": {
+          "mean_reward": 0.8773,
+          "goodput_ratio": 0.9627,
+          "p50_rtt_ms": 50.22,
+          "p95_rtt_ms": 52.57,
+          "mean_residual_loss": 0.05244,
+          "mean_fec_overhead": 0.0358,
+          "shield_trips": 126
+        },
+        "heavy_wan_12pct_burst": {
+          "mean_reward": 0.3926,
+          "goodput_ratio": 0.5581,
+          "p50_rtt_ms": 78.48,
+          "p95_rtt_ms": 87.55,
+          "mean_residual_loss": 0.10062,
+          "mean_fec_overhead": 0.0413,
+          "shield_trips": 130
+        },
+        "heldout_mobile_handover": {
+          "mean_reward": 0.4841,
+          "goodput_ratio": 0.7066,
+          "p50_rtt_ms": 72.39,
+          "p95_rtt_ms": 113.49,
+          "mean_residual_loss": 0.11249,
+          "mean_fec_overhead": 0.0938,
+          "shield_trips": 80
+        },
+        "heldout_cross_traffic": {
+          "mean_reward": 0.8095,
+          "goodput_ratio": 0.8694,
+          "p50_rtt_ms": 70.23,
+          "p95_rtt_ms": 94.53,
+          "mean_residual_loss": 0.01142,
+          "mean_fec_overhead": 0.0435,
+          "shield_trips": 7
+        }
+      }
+    }
+  }
+}

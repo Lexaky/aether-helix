@@ -68,7 +68,8 @@ type BulkStream struct {
 	unacked       map[uint32]*bulkTxSlot
 	lossPermille  atomic.Int32 // 0..350 (0%..35% clamped loss telemetry)
 	srttUs        atomic.Int64 // smoothed RTT in microseconds
-	minRTTUs      atomic.Int64 // running minimum RTT in microseconds
+	minRTTUs      atomic.Int64 // windowed minimum RTT in microseconds (10s BBR-style handover window)
+	minRTTAtUnix  atomic.Int64 // unix seconds when minRTTUs was last refreshed
 	rlPacingMilli atomic.Int64 // Olympus RL-CC pacing multiplier * 1000 (default 1000)
 	rlccActive    atomic.Bool  // true once Olympus RL-CC has stepped on live ACK telemetry
 	paceNextNs    int64
@@ -437,12 +438,16 @@ func (b *BulkStream) onAckPacket(payload []byte) {
 				if rttUs > 0 {
 					cur := b.srttUs.Load()
 					b.srttUs.Store((cur*7 + rttUs) / 8)
+					nowSec := now.Unix()
 					for {
 						m := b.minRTTUs.Load()
-						if m > 0 && rttUs >= m {
+						lastAt := b.minRTTAtUnix.Load()
+						expired := lastAt > 0 && nowSec-lastAt >= 10
+						if m > 0 && rttUs >= m && !expired {
 							break
 						}
 						if b.minRTTUs.CompareAndSwap(m, rttUs) {
+							b.minRTTAtUnix.Store(nowSec)
 							break
 						}
 					}
@@ -498,12 +503,17 @@ func (b *BulkStream) onAckPacket(payload []byte) {
 		} else if len(fastRetx) == 1 {
 			burstScore = 0.5
 		}
+		var fecOH float64
+		if b.hybridFEC != nil {
+			fecOH = b.hybridFEC.CurrentRedundancy()
+		}
 		act := b.rlcc.Step(CCState{
 			SRTTUs:        b.srttUs.Load(),
 			MinRTTUs:      b.minRTTUs.Load(),
 			LossRate:      lossRate,
 			Burstiness:    burstScore,
 			DeliveryRatio: 1.0 - lossRate,
+			FECOverhead:   fecOH,
 		})
 		b.rlPacingMilli.Store(int64(act.PacingMultiplier * 1000.0))
 		b.rlccActive.Store(true)
