@@ -136,6 +136,51 @@ func TestV81SignedManifestAndStorkMigrationEndToEnd(t *testing.T) {
 	if !eng.Status().UDPFastPathActive {
 		t.Fatalf("Stork direct-UDP migration did not activate from Stage 2 XHTTP session!")
 	}
-	t.Logf("PASS v8.1 E2E: SignedManifest(epoch=%d, endpoints=%d, altSNIs=%v) + Stork UDP migrated from Stage 2 CDN XHTTP (rtt=%dms)!",
-		fm.ManifestEpoch(), fm.Count(), fm.ManifestAltSNIs(), eng.Status().UDPFastPathRTTMs)
+	// Verify R4: Signed Server Statement also delivered the active epoch-rotated ML-KEM-768 anonymity EK!
+	pqEp, pqEK := fm.ManifestAnonPQKey()
+	if pqEp != 1 || len(pqEK) != 1184 {
+		t.Fatalf("expected signed manifest R4 AnonPQKey (epoch=1, len=1184), got epoch=%d len=%d", pqEp, len(pqEK))
+	}
+	// End-to-end seal/open using client-received manifest key + server's live AnonPQKeyRing,
+	// then rotate twice (evicting epoch 1) to prove forward secrecy on server rotation.
+	var ephemSS, ephemPub, cliNonce, userSec [32]byte
+	var userID [8]byte
+	_, _ = rand.Read(ephemSS[:])
+	_, _ = rand.Read(ephemPub[:])
+	_, _ = rand.Read(cliNonce[:])
+	_, _ = rand.Read(userSec[:])
+	_, _ = rand.Read(userID[:])
+	sealed1, err := helix_crypto.SealAnonymousAKEMIdentityPQ(
+		userID, userSec[:], ephemSS[:], ephemPub[:], srv.ServerStaticPub(), pqEp, pqEK, cliNonce[:],
+	)
+	if err != nil {
+		t.Fatalf("SealAnonymousAKEMIdentityPQ(epoch 1): %v", err)
+	}
+	gotUID, ok := helix_crypto.OpenAnonymousAKEMIdentityPQ(
+		sealed1, srv.AnonPQKeyRing(), ephemSS[:], ephemPub[:], srv.ServerStaticPub(), cliNonce[:],
+		func(u [8]byte) ([]byte, bool) {
+			if u == userID {
+				return userSec[:], true
+			}
+			return nil, false
+		},
+	)
+	if !ok || gotUID != userID {
+		t.Fatalf("OpenAnonymousAKEMIdentityPQ(epoch 1) failed: uid=%x ok=%v", gotUID, ok)
+	}
+	if ep2, ek2, rerr := srv.RotateAnonPQEpoch(); rerr != nil || ep2 != 2 || len(ek2) != 1184 {
+		t.Fatalf("RotateAnonPQEpoch #1 failed: ep=%d len=%d err=%v", ep2, len(ek2), rerr)
+	}
+	if ep3, ek3, rerr := srv.RotateAnonPQEpoch(); rerr != nil || ep3 != 3 || len(ek3) != 1184 {
+		t.Fatalf("RotateAnonPQEpoch #2 failed: ep=%d len=%d err=%v", ep3, len(ek3), rerr)
+	}
+	if _, ok := helix_crypto.OpenAnonymousAKEMIdentityPQ(
+		sealed1, srv.AnonPQKeyRing(), ephemSS[:], ephemPub[:], srv.ServerStaticPub(), cliNonce[:],
+		func(u [8]byte) ([]byte, bool) { return userSec[:], u == userID },
+	); ok {
+		t.Fatalf("expected evicted epoch-1 PQ masked identity to fail after 2 rotations (forward secrecy)")
+	}
+
+	t.Logf("PASS v8.1 E2E: SignedManifest(epoch=%d, endpoints=%d, altSNIs=%v, anonPQEpoch=%d) + Stork UDP migrated from Stage 2 CDN XHTTP (rtt=%dms)!",
+		fm.ManifestEpoch(), fm.Count(), fm.ManifestAltSNIs(), pqEp, eng.Status().UDPFastPathRTTMs)
 }

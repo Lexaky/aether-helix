@@ -1,16 +1,29 @@
 // =============================================================================
-// Aether-Helix v8.1 — Verifpal 1.6.9 Model 6/6:
-//   Anonymous AKEM-Inspired Masked-UserID Privacy Under Peer Compromise
-//   (Inspired by Auerbach, Riepel, Rösler et al., IACR ePrint 2026/1926)
+// Aether-Helix v8.1.2 (R4) — Verifpal 1.6.9 Model 6/6:
+//   PQ Forward-Secret Anonymous AKEM Masked-UserID Privacy Under Peer,
+//   Server-Static-Key (sk_s), and Phase-1 CRQC Compromise
+//   (Inspired by Auerbach, Riepel, Rösler et al., IACR ePrint 2026/1926
+//    + PQLint hybrid combiner checklist, IACR ePrint 2026/3182)
 //
-// Scope & Modeling Caveats (read docs/spec/THREAT_MODEL.md):
-//   - In Go (pkg/aether/helix_crypto/downgrade_combiner.go), masked_uid is computed via
-//     XOR with BLAKE3-derived mask_c followed by Encrypt-then-MAC (akem_tag); Verifpal
-//     approximates this IND-CPA + EtM primitive as AEAD_ENC(mask_c, ...) + MAC(...).
-//   - Proves Phase-0 confidentiality of Alice's uid_a and injective auth under an active
-//     network attacker + compromise of User B (leaks uid_b, sec_b).
-//   - LIMITATION: Does NOT claim historical uid_a anonymity under server static key sk_s
-//     compromise or a Phase-1 CRQC, because mask_c depends on classical X25519(e_c, spub).
+// Scope & Modeling Notes (see docs/spec/THREAT_MODEL.md & pkg/aether/helix_crypto/akem_pq.go):
+//   - Server maintains an epoch-rotated ML-KEM-768 anonymity key ring (dk_anon, ek_anon),
+//     advertising (ep_anon, ek_anon) inside its Ed25519 Signed Server Statement bound to spub
+//     (modeled via authenticated guard [spub], [ek_anon]). Upon epoch rotation, dk_anon is
+//     evicted and wiped from server memory (AnonPQKeyRing.Rotate).
+//   - Client combines ML-KEM-768 ss_pq_c + classical X25519 ss_c with length-prefixed binding
+//     of (ep_anon, ct_pq, ek_anon, g_ec, spub, cli_nonce). In Go, masked_uid is XOR with
+//     BLAKE3-derived mask_c followed by Encrypt-then-MAC (akem_tag); Verifpal models this
+//     IND-CPA + EtM primitive as AEAD_ENC(mask_c, ...) + MAC(...).
+//   - Proves BOTH:
+//       (1) Phase-0 confidentiality of Alice's uid_a and injective mutual auth under an active
+//           network attacker + full compromise of User B (leaks uid_b, sec_b).
+//       (2) Phase-1 Forward-Secret & Post-Quantum confidentiality of historical uid_a even
+//           after a CRQC breaks all classical X25519 keys (PUBKEY[weak from phase 1]) AND
+//           the server's long-term static key sk_s is compromised (leaks sk_s), once the
+//           ephemeral epoch key dk_anon has rotated out.
+//   - Honest caveat: the legacy 32-byte Reality TLS SessionID transport (which cannot fit a
+//     1088-byte ML-KEM-768 ciphertext) remains classical X25519-only until carried inside the
+//     PQ-protected HLX9/R4 envelope; see docs/spec/THREAT_MODEL.md §4.
 //
 // Run: verifpal verify --fail-on-attack docs/formal/helix_v81_akem_privacy.vp
 // =============================================================================
@@ -19,37 +32,44 @@ attacker[active]
 
 principal ExitServer[
 	knows private sk_s, uid_a, sec_a, uid_b, sec_b
-	knows public dom_uid, dom_akem, dom_fin
-	spub = PUBKEY(sk_s)
+	knows public dom_uid, dom_akem, dom_fin, ep_anon
+	spub = PUBKEY[weak from phase 1](sk_s)
+	generates dk_anon
+	ek_anon = PUBKEY(dk_anon)
 	leaks uid_b, sec_b
 ]
 
 principal Alice[
 	knows private uid_a, sec_a
-	knows public dom_uid, dom_akem, dom_fin
+	knows public dom_uid, dom_akem, dom_fin, ep_anon
 ]
 
-ExitServer -> Alice: [spub]
+// spub is pinned out-of-band; ek_anon is delivered in the Ed25519 Signed Server Statement bound to spub
+ExitServer -> Alice: [spub], [ek_anon]
 
 principal Alice[
-	generates e_c, cli_nonce
-	g_ec = PUBKEY(e_c)
+	generates e_c, r_pq, cli_nonce
+	g_ec = PUBKEY[weak from phase 1](e_c)
 	ss_c = DH_KEX(spub, e_c)
-	mask_c = HKDF(ss_c, HASH(g_ec, spub, cli_nonce), dom_uid)
-	masked_uid = AEAD_ENC(mask_c, cli_nonce, uid_a, HASH(g_ec, spub))
-	tag_key_c = HKDF(sec_a, HASH(ss_c, uid_a, cli_nonce), dom_akem)
-	akem_tag = MAC(tag_key_c, HASH(masked_uid, g_ec, spub, cli_nonce))
+	ss_pq_c, ct_pq = KEM_ENCAP(ek_anon, r_pq)
+	ctx_c = HASH(HASH(ep_anon, ct_pq, ek_anon), HASH(g_ec, spub, cli_nonce))
+	mask_c = HKDF(ss_pq_c, HASH(ss_c, ctx_c), dom_uid)
+	masked_uid = AEAD_ENC(mask_c, cli_nonce, uid_a, ctx_c)
+	tag_key_c = HKDF(sec_a, HASH(ss_pq_c, ss_c, ep_anon, uid_a, cli_nonce), dom_akem)
+	akem_tag = MAC(tag_key_c, HASH(masked_uid, ctx_c))
 ]
 
-Alice -> ExitServer: g_ec, cli_nonce, masked_uid, akem_tag
+Alice -> ExitServer: g_ec, ct_pq, cli_nonce, masked_uid, akem_tag
 
 principal ExitServer[
 	ss_s = DH_KEX(g_ec, sk_s)
-	mask_s = HKDF(ss_s, HASH(g_ec, spub, cli_nonce), dom_uid)
-	dec_uid = AEAD_DEC(mask_s, cli_nonce, masked_uid, HASH(g_ec, spub))?
+	ss_pq_s = KEM_DECAP(dk_anon, ct_pq)
+	ctx_s = HASH(HASH(ep_anon, ct_pq, ek_anon), HASH(g_ec, spub, cli_nonce))
+	mask_s = HKDF(ss_pq_s, HASH(ss_s, ctx_s), dom_uid)
+	dec_uid = AEAD_DEC(mask_s, cli_nonce, masked_uid, ctx_s)?
 	_ = ASSERT(dec_uid, uid_a)?
-	tag_key_s = HKDF(sec_a, HASH(ss_s, dec_uid, cli_nonce), dom_akem)
-	_ = ASSERT(akem_tag, MAC(tag_key_s, HASH(masked_uid, g_ec, spub, cli_nonce)))?
+	tag_key_s = HKDF(sec_a, HASH(ss_pq_s, ss_s, ep_anon, dec_uid, cli_nonce), dom_akem)
+	_ = ASSERT(akem_tag, MAC(tag_key_s, HASH(masked_uid, ctx_s)))?
 	generates srv_nonce
 	srv_chal = MAC(tag_key_s, HASH(dom_fin, srv_nonce, akem_tag))
 ]
@@ -65,6 +85,15 @@ Alice -> ExitServer: cli_fin
 
 principal ExitServer[
 	_ = ASSERT(cli_fin, MAC(tag_key_s, HASH(dom_fin, cli_nonce, srv_nonce, akem_tag)))?
+]
+
+phase[1]
+
+// Post-epoch-rotation Harvest-Now-Decrypt-Later CRQC (all X25519 broken via
+// PUBKEY[weak from phase 1]) PLUS full compromise of server static key sk_s!
+// Historical epoch key dk_anon has already been evicted and wiped (AnonPQKeyRing.Rotate).
+principal ExitServer[
+	leaks sk_s
 ]
 
 queries[

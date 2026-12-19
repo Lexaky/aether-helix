@@ -11,9 +11,9 @@
 
 ## Документация и спецификация
 
-- **[docs/spec/WIRE_FORMAT.md](docs/spec/WIRE_FORMAT.md)** — байтовый формат `HLX9` / `HLC9` / `HLR6`, фрейминг `H14`, Bellare-Hoang `CTX` (`CMT-4`), `SPQR v2`, Conflux `opAttachV2` / `CmdManifest`.
-- **[docs/spec/THREAT_MODEL.md](docs/spec/THREAT_MODEL.md)** — модель угроз, границы доверия и явный список ограничений (включая зависимость исторической анонимности `maskedUID` от `sk_s` / CRQC).
-- **[docs/spec/test_vectors.json](docs/spec/test_vectors.json)** — детерминированные hex-тест-векторы (10 групп, автоматически проверяются `TestSpecGoldenVectors` в CI).
+- **[docs/spec/WIRE_FORMAT.md](docs/spec/WIRE_FORMAT.md)** — байтовый формат `HLX9` / `HLC9` / `HLR6`, фрейминг `H14`, Bellare-Hoang `CTX` (`CMT-4`), `SPQR v2`, R4 PQ-FS `maskedUID`, Conflux `opAttachV2` / `CmdManifest`.
+- **[docs/spec/THREAT_MODEL.md](docs/spec/THREAT_MODEL.md)** — модель угроз, границы доверия и явный список ограничений (включая границу между R4 PQ-FS `maskedUID` и классическим 32B Reality `SessionID`).
+- **[docs/spec/test_vectors.json](docs/spec/test_vectors.json)** — детерминированные hex-тест-векторы (11 групп, автоматически проверяются `TestSpecGoldenVectors` в CI).
 - **[docs/spec/OPERATIONS.md](docs/spec/OPERATIONS.md)** — развёртывание `systemd`, `users.json`, ротация ключей, Caddy/Nginx/Cloudflare CDN для `XHTTP`.
 - **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** — воспроизводимые замеры рукопожатий, пропускной способности и BWO (`tools/bench/run_benchmarks.ps1`).
 - **[docs/formal/README.md](docs/formal/README.md)** — символьные модели Verifpal 1.6.9, ProVerif и Tamarin.
@@ -25,7 +25,7 @@
 | Слой | Пакет | Что реально реализовано |
 | :--- | :--- | :--- |
 | **Внешняя маскировка (`Reality`)** | `pkg/aether/reality` | Chrome 133 `uTLS` (`ALPS 17613`, `X25519MLKEM768`), ECDH-bound `SessionID` (вкл. O(1) masked-`UserID`), Zero-Parse Fallback Splice на живого донора, `SetMultipathTCP(false)`, ротация пула из 28 проверенных SNI, экспорт RFC 5705 `EKM` |
-| **Криптоядро (`HLX9` / `HLC9` / `HLR6`)** | `pkg/aether/helix_crypto` | Только канонические рукопожатия (`HLX5/HLR5/HLX6/HLX7/HLX8/HLC8` отключены fail-closed): X-Wing (`X25519 EE+ES` + Kemeleon FIPS 203 `ML-KEM-768`), `HLC9` (строго при `outerPQ && len(cb) >= 32`), 0-RTT `HLR6` с одноразовыми преключами N1 и 4-слотным `resSecretRing`, 256-бит Bellare-Hoang `CTX` (`CMT-4`), фоновый PQ-PCS рэтчет `SPQR v2`, Ed25519 Signed Server Manifest |
+| **Криптоядро (`HLX9` / `HLC9` / `HLR6`)** | `pkg/aether/helix_crypto` | Только канонические рукопожатия (`HLX5/HLR5/HLX6/HLX7/HLX8/HLC8` отключены fail-closed): X-Wing (`X25519 EE+ES` + Kemeleon FIPS 203 `ML-KEM-768`), `HLC9` (строго при `outerPQ && len(cb) >= 32`), 0-RTT `HLR6` с одноразовыми преключами N1 и 4-слотным `resSecretRing`, 256-бит Bellare-Hoang `CTX` (`CMT-4`), фоновый PQ-PCS рэтчет `SPQR v2`, Ed25519 Signed Server Manifest + R4 эпохальное кольцо `AnonPQKeyRing` (`ML-KEM-768`) для PQ-FS `maskedUID` |
 | **Мультиплексор (`Conflux`)** | `pkg/aether/conflux` | Многопутевой мультиплексор потоков, скоринг очередей интерактивных/bulk-потоков (эвристика по мотивам UniProxy), `BBRv3`-подобный пейсинг, `opAttachV2` + `opAttachExpired (0xA5)`, `CmdManifest (0x0E)`, `CmdUDPMigrate (0x0F)`, `cmdDATAGRAM` |
 | **Эвристический шейпинг (`Morph`)** | `pkg/aether/morph` | Компактные эвристики раннего окна и бюджетного паддинга (`balanced` `+11.4%` BWO, `adaptive` `+12.5%` BWO). **Не является доказанной защитой от ML-DPI** |
 | **Per-User O(1) аккаунты** | `pkg/aether/users` | Lock-free `UserStore` (`users.json`, mode `0600`), независимые 256-бит ключи, `MaxConns`, `fsnotify`/`SIGHUP` hot-reload, мгновенный `KickUser`, CLI `aether-server user <add\|revoke\|enable\|delete\|list\|uri>` |
@@ -63,7 +63,7 @@
 ## CI и формальная верификация
 
 - **[.github/workflows/go-ci.yml](.github/workflows/go-ci.yml)**: `go vet`, сборка всех 3 продакшн-бинарей (Linux server, Windows PC, Android arm64 core), `go test -race`, 4 fuzz smoke-теста (`FuzzHelixFrameDecode`, `FuzzSPQRShardDecode`, `FuzzParseClientHello`, `FuzzVerifySessionID`), `govulncheck`, статическая проверка `JA4T`.
-- **[.github/workflows/formal-verify.yml](.github/workflows/formal-verify.yml)**: запускает все **6 моделей Verifpal 1.6.9** (`30/30` символьных запросов) и **ProVerif** (`helix_v76.pv`). Ограничения символьных моделей (включая идеализацию фрейминга и классическую зависимость `maskedUID` от `sk_s`) явно описаны в [docs/formal/README.md](docs/formal/README.md) и [docs/spec/THREAT_MODEL.md](docs/spec/THREAT_MODEL.md).
+- **[.github/workflows/formal-verify.yml](.github/workflows/formal-verify.yml)**: запускает все **6 моделей Verifpal 1.6.9** (`30/30` символьных запросов, включая `helix_v81_akem_privacy.vp` с `phase[1]` CRQC + `leaks sk_s`) и **ProVerif** (`helix_v76.pv`). Ограничения символьных моделей (идеализация фрейминга и классическая граница 32B Reality `SessionID`) явно описаны в [docs/formal/README.md](docs/formal/README.md) и [docs/spec/THREAT_MODEL.md](docs/spec/THREAT_MODEL.md).
 
 ---
 

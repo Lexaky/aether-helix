@@ -3,6 +3,7 @@ package helix_crypto
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/mlkem"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -56,6 +57,8 @@ type ServerManifest struct {
 	DirectUDPPort   uint16             `json:"udp_port,omitempty"`
 	XHTTPPath       string             `json:"xhttp_path,omitempty"`
 	Capabilities    []string           `json:"caps,omitempty"`
+	AnonPQEpoch     uint64             `json:"anon_pq_epoch,omitempty"` // R4: active epoch ID for PQ masked-UserID key
+	AnonPQEK        []byte             `json:"anon_pq_ek,omitempty"`    // R4: 1184B ML-KEM-768 encapsulation key (ephemeral, rotated)
 }
 
 // SignedServerStatement is the wire container carried inside Conflux CmdManifest (0x0E).
@@ -94,6 +97,14 @@ func SignServerManifest(priv ed25519.PrivateKey, m ServerManifest) (*SignedServe
 	}
 	if len(m.ServerStaticPub) != 32 {
 		return nil, errors.New("helix_crypto: manifest must bind 32B ServerStaticPub")
+	}
+	if m.AnonPQEpoch != 0 || len(m.AnonPQEK) != 0 {
+		if m.AnonPQEpoch == 0 || len(m.AnonPQEK) != mlkem.EncapsulationKeySize768 {
+			return nil, ErrAnonPQInvalidEK
+		}
+		if _, err := mlkem.NewEncapsulationKey768(m.AnonPQEK); err != nil {
+			return nil, ErrAnonPQInvalidEK
+		}
 	}
 	now := time.Now().Unix()
 	if m.IssuedAt == 0 {
@@ -199,6 +210,14 @@ func VerifySignedManifest(
 	}
 	if m.IssuedAt > nowUnix+300 {
 		return ServerManifest{}, errors.New("helix_crypto: manifest IssuedAt too far in future")
+	}
+	if m.AnonPQEpoch != 0 || len(m.AnonPQEK) != 0 {
+		if m.AnonPQEpoch == 0 || len(m.AnonPQEK) != mlkem.EncapsulationKeySize768 {
+			return ServerManifest{}, ErrAnonPQInvalidEK
+		}
+		if _, err := mlkem.NewEncapsulationKey768(m.AnonPQEK); err != nil {
+			return ServerManifest{}, ErrAnonPQInvalidEK
+		}
 	}
 	return m, nil
 }

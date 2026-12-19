@@ -3,7 +3,7 @@
 This directory contains symbolic Dolev-Yao security models for core cryptographic sub-protocols of **Aether-Helix**.
 
 > **Scope & Limitations (Important):**
-> Symbolic models verify idealized cryptographic message flows (key schedule, authentication, forward secrecy, post-compromise security, and cross-user isolation). They do **not** verify Go implementation bugs, wire framing parsers, replay-cache eviction, side-channel resistance, or traffic-analysis resistance. See [../spec/THREAT_MODEL.md](../spec/THREAT_MODEL.md) for explicit trust boundaries and known limitations (including classical `sk_s` dependence of historical `maskedUID` privacy).
+> Symbolic models verify idealized cryptographic message flows (key schedule, authentication, forward secrecy, post-compromise security, and cross-user isolation). They do **not** verify Go implementation bugs, wire framing parsers, replay-cache eviction, side-channel resistance, or traffic-analysis resistance. See [../spec/THREAT_MODEL.md](../spec/THREAT_MODEL.md) for explicit trust boundaries and known limitations (including the distinction between R4 PQ forward-secret `maskedUID` and legacy 32-byte classical Reality `SessionID` masking).
 
 ## Models Verified in CI (`.github/workflows/formal-verify.yml`)
 
@@ -13,7 +13,7 @@ This directory contains symbolic Dolev-Yao security models for core cryptographi
 | [helix_v76_handshake.vp](helix_v76_handshake.vp) | **Verifpal 1.6.9** | Canonical `HLX9` length-prefixed X-Wing combiner, 256-bit CMT-4 confirm, Conflux `attachTag`, phase[1] CRQC + `leaks psk, sk_s` (`7` queries) |
 | [helix_v76_spqr.vp](helix_v76_spqr.vp) | **Verifpal 1.6.9** | `SPQR v2` Post-Compromise Security & chained `epochMAC` after epoch-0 key compromise (`6` queries) |
 | [helix_v80_multiuser.vp](helix_v80_multiuser.vp) | **Verifpal 1.6.9** | Per-user O(1) masked-UserID cross-user isolation (User B compromised in Phase 0) + E2E `HLX9` over ZTB/CDN under phase[1] CRQC (`5` queries) |
-| [helix_v81_akem_privacy.vp](helix_v81_akem_privacy.vp) | **Verifpal 1.6.9** | Phase-0 sender-anonymity of `uid_a` and injective auth under active attacker + User B compromise; idealized `AEAD_ENC` abstraction of Go's XOR+EtM mask (`3` queries; historical `uid_a` anonymity does not survive `sk_s`/CRQC leak) |
+| [helix_v81_akem_privacy.vp](helix_v81_akem_privacy.vp) | **Verifpal 1.6.9** | R4 PQ Forward-Secret sender-anonymity of `uid_a` (epoch-rotated `ML-KEM-768` `ek_anon` + `X25519` hybrid PQLint combiner) and injective auth under active attacker + Phase-0 User B compromise + **Phase-1 CRQC (`PUBKEY[weak from phase 1]`) & `leaks sk_s`** (`3` queries; idealized `AEAD_ENC` abstraction of Go's XOR+EtM mask) |
 | [helix_v81_akem_manifest.vp](helix_v81_akem_manifest.vp) | **Verifpal 1.6.9** | Transcript-bound combiner + E2E Ed25519 Signed Manifest + Stork UDP migration nonce/key binding under Phase 1 CRQC + `leaks sk_s, sec_a` (`6` queries) |
 | [helix_v76.pv](helix_v76.pv) | **ProVerif** | Unbounded-session applied pi-calculus model of canonical `HLX9`/`HLC9`, PQ gating, injective agreement, Forward Secrecy, KCI resistance, and Reality `AuthedCert` |
 

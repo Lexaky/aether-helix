@@ -171,6 +171,26 @@ plain (63 [+ 8 + 1088 if hasPQPrekey] + hsPad bytes):
 
 Server peeks the one-time prekey without consuming it, checks `ticketAuth` against up to 4 recent `resSecretRing` candidates in constant time, and **only after authentication succeeds** atomically consumes/zeros the prekey seed and records `cliNonce[0:16]` in `ReplayCache`.
 
+### 4.5 R4 PQ Forward-Secret Anonymous AKEM Masked-UserID (`akem_pq.go`)
+
+To protect sender `UserID` confidentiality against both server static key (`sk_s`) compromise and a Phase-1 Harvest-Now-Decrypt-Later CRQC (unlike classical DH-only masking), the server maintains a bounded epoch-rotated `ML-KEM-768` anonymity key ring (`AnonPQKeyRing`, default capacity 2: active + 1 grace epoch) and advertises the active `(anon_pq_epoch, anon_pq_ek)` inside its Ed25519-signed `ServerManifest`. Upon epoch rotation (`RotateAnonPQEpoch`), evicted ML-KEM-768 decapsulation seeds are explicitly wiped from memory.
+
+```text
+(ssPQ, ctPQ) = ML-KEM-768.Encapsulate(anonPQEK)
+epBuf        = u64be(anonPQEpoch)
+maskFull     = BLAKE3-LP(ssPQ, "helix-akem-uid-mask-pq-v82",
+                         ephemSS, epBuf, ctPQ, anonPQEK, ephemPub, srvStaticPub, clientNonce)
+maskedUID    = userID[0..7] XOR maskFull[0..7]
+tagKey       = BLAKE3-LP(userSecret, "helix-akem-tag-key-pq-v82",
+                         ssPQ, ephemSS, epBuf, userID, clientNonce)
+authTag      = BLAKE3-LP(tagKey, "helix-akem-tag-pq-v82",
+                         maskedUID, epBuf, ctPQ, anonPQEK, ephemPub, srvStaticPub, clientNonce)[0..15]
+```
+
+- All shared secrets (`ssPQ`, `ephemSS`) are rejected in constant time if all-zero; `anonPQEK` is validated as a canonical 1184-byte FIPS 203 `ML-KEM-768` encapsulation key.
+- Golden test vector: `akem_masked_uid_pq` in `docs/spec/test_vectors.json` (`TestSpecGoldenVectors`).
+- Wire compatibility: `ServerManifest` fields `anon_pq_epoch` and `anon_pq_ek` use JSON `omitempty`, preserving full backward compatibility with v8.1.1 endpoints.
+
 ---
 
 ## 5. Layer 3: H14 Encrypted Data Frames & Key Ratcheting
@@ -209,7 +229,7 @@ Plaintext (plainLen = 3 + len(payload) + padLen):
   attachTag = BLAKE3-LP(sessionMaster, "helix-conflux-attach-v75", sessionID, attachNonce, cb)
   ```
 - **Session Expiry Signal (`opAttachExpired = 0xA5`):** Returned by server when a client attempts to re-attach to an evicted session ID, forcing an immediate clean client session reset.
-- **Signed Server Statement (`CmdManifest = 0x0E`):** Ed25519-signed CBOR/JSON manifest (`Epoch` monotonic anti-rollback, alternate SNI pool, fallback endpoints) verified against server's deterministic manifest public key derived from `ServerStaticSeed`.
+- **Signed Server Statement (`CmdManifest = 0x0E`):** Ed25519-signed JSON manifest (`Epoch` monotonic anti-rollback, alternate SNI pool, fallback endpoints, optional R4 `(anon_pq_epoch, anon_pq_ek)` epoch-rotated ML-KEM-768 anonymity key) verified against server's deterministic manifest public key derived from `ServerStaticSeed`.
 - **Stork Direct-UDP Migration (`CmdUDPMigrate = 0x0F`):** Delivers encrypted one-time migration nonce bound to `sessionMaster` for 1-RTT direct UDP path promotion.
 - **Stateless Packet AEAD (`SealStatelessPacket` / `OpenStatelessPacket`):**
   ```text

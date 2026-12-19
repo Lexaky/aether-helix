@@ -57,9 +57,11 @@ type FailoverManager struct {
 	recoveryInterval  time.Duration
 	lastRecoveryTry   time.Time
 	switchCount       int64
-	manifestSignerPub ed25519.PublicKey
-	manifestEpoch     uint64
-	manifestAltSNIs   []string
+	manifestSignerPub   ed25519.PublicKey
+	manifestEpoch       uint64
+	manifestAltSNIs     []string
+	manifestAnonPQEpoch uint64
+	manifestAnonPQEK    []byte
 }
 
 // NewFailoverManager creates a tiered FailoverManager from cfg.NormalizedEndpoints().
@@ -445,6 +447,10 @@ func (fm *FailoverManager) ApplySignedManifest(
 	if len(m.AltSNIs) > 0 {
 		fm.manifestAltSNIs = append([]string(nil), m.AltSNIs...)
 	}
+	if m.AnonPQEpoch > 0 && len(m.AnonPQEK) > 0 {
+		fm.manifestAnonPQEpoch = m.AnonPQEpoch
+		fm.manifestAnonPQEK = append([]byte(nil), m.AnonPQEK...)
+	}
 
 	// Merge any newly advertised backup/CDN/Bridge endpoints (deduplicated by host:port:tier).
 	seen := make(map[string]bool, len(fm.nodes))
@@ -510,4 +516,17 @@ func (fm *FailoverManager) ManifestAltSNIs() []string {
 	out := append([]string(nil), fm.manifestAltSNIs...)
 	fm.mu.Unlock()
 	return out
+}
+
+// ManifestAnonPQKey returns the latest verified epoch-rotated ML-KEM-768 anonymity encapsulation key
+// advertised by the server via Signed Server Statement (R4).
+func (fm *FailoverManager) ManifestAnonPQKey() (uint64, []byte) {
+	if fm == nil {
+		return 0, nil
+	}
+	fm.mu.Lock()
+	ep := fm.manifestAnonPQEpoch
+	ek := append([]byte(nil), fm.manifestAnonPQEK...)
+	fm.mu.Unlock()
+	return ep, ek
 }

@@ -100,9 +100,11 @@ type Server struct {
 	anytlsSrv       *anytls_tcp.Server
 	Diag            *diag.Recorder
 	serverStaticPub []byte
+	anonPQRing      *helix_crypto.AnonPQKeyRing
 	manifestPub     ed25519.PublicKey
 	manifestPriv    ed25519.PrivateKey
 	manifestMu      sync.RWMutex
+	manifestLast    helix_crypto.ServerManifest
 	manifestWire    []byte
 	manifestEpoch   uint64
 	certPinHex      string
@@ -154,7 +156,7 @@ func (s *Server) SignedManifestEpoch() uint64 {
 }
 
 // UpdateSignedManifest signs a fresh ServerManifest with monotonic Epoch+1 (Swell ePrint 2026/2924)
-// so new sessions automatically receive updated backup endpoints, AltSNIs, and XHTTP/UDP metadata.
+// so new sessions automatically receive updated backup endpoints, AltSNIs, PQ anonymity EK, and XHTTP/UDP metadata.
 func (s *Server) UpdateSignedManifest(m helix_crypto.ServerManifest) ([]byte, error) {
 	if s == nil || len(s.manifestPriv) != ed25519.PrivateKeySize {
 		return nil, fmt.Errorf("server manifest signing key unavailable")
@@ -165,6 +167,12 @@ func (s *Server) UpdateSignedManifest(m helix_crypto.ServerManifest) ([]byte, er
 		m.Epoch = s.manifestEpoch + 1
 	}
 	m.ServerStaticPub = append([]byte(nil), s.serverStaticPub...)
+	if m.AnonPQEpoch == 0 && len(m.AnonPQEK) == 0 && s.anonPQRing != nil {
+		if ep, ek, ok := s.anonPQRing.Active(); ok {
+			m.AnonPQEpoch = ep
+			m.AnonPQEK = ek
+		}
+	}
 	stmt, err := helix_crypto.SignServerManifest(s.manifestPriv, m)
 	if err != nil {
 		return nil, err
@@ -174,8 +182,42 @@ func (s *Server) UpdateSignedManifest(m helix_crypto.ServerManifest) ([]byte, er
 		return nil, err
 	}
 	s.manifestEpoch = m.Epoch
+	s.manifestLast = m
 	s.manifestWire = raw
 	return append([]byte(nil), raw...), nil
+}
+
+// AnonPQKeyRing returns the server's epoch-rotated ML-KEM-768 anonymity key ring (R4).
+func (s *Server) AnonPQKeyRing() *helix_crypto.AnonPQKeyRing {
+	if s == nil {
+		return nil
+	}
+	return s.anonPQRing
+}
+
+// RotateAnonPQEpoch advances the server's ML-KEM-768 anonymity key ring (evicting and wiping
+// expired decapsulation keys for forward secrecy) and re-signs the server manifest so newly
+// attached sessions learn the fresh (AnonPQEpoch, AnonPQEK).
+func (s *Server) RotateAnonPQEpoch() (uint64, []byte, error) {
+	if s == nil || s.anonPQRing == nil {
+		return 0, nil, fmt.Errorf("server PQ anonymity ring unavailable")
+	}
+	ep, ek, err := s.anonPQRing.Rotate()
+	if err != nil {
+		return 0, nil, err
+	}
+	s.manifestMu.RLock()
+	next := s.manifestLast
+	s.manifestMu.RUnlock()
+	next.Epoch = 0 // auto-increment monotonic manifest epoch
+	next.IssuedAt = 0
+	next.ExpiresAt = 0
+	next.AnonPQEpoch = ep
+	next.AnonPQEK = append([]byte(nil), ek...)
+	if _, err := s.UpdateSignedManifest(next); err != nil {
+		return ep, ek, err
+	}
+	return ep, ek, nil
 }
 
 // CertPinSHA256 returns the SHA-256 fingerprint of the server's outer Reality TLS SPKI pin.
@@ -481,6 +523,14 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 		srvCancel()
 		rec.Close()
 		return nil, fmt.Errorf("manifest key: %w", merr)
+	}
+	// R4 (ePrint 2026/1926 + PQLint ePrint 2026/3182): Initialize epoch-rotated ML-KEM-768
+	// anonymity key ring (cap=2: current + 1 grace epoch) for PQ forward-secret masked-UserID.
+	anonPQRing, aerr := helix_crypto.NewAnonPQKeyRing(2)
+	if aerr != nil {
+		srvCancel()
+		rec.Close()
+		return nil, fmt.Errorf("anon pq ring: %w", aerr)
 	}
 	var srvRef atomic.Pointer[Server]
 
@@ -825,6 +875,7 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 		anytlsSrv:       anytlsSrv,
 		Diag:            rec,
 		serverStaticPub: srvPub,
+		anonPQRing:      anonPQRing,
 		manifestPub:     manifestPub,
 		manifestPriv:    manifestPriv,
 		certPinHex:      pinHex,
@@ -839,7 +890,7 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 		DirectUDPHost: strings.TrimSpace(cfg.PublicIP),
 		DirectUDPPort: udpSidecarActualPort,
 		XHTTPPath:     xhttpSrv.BasePath(),
-		Capabilities:  []string{"swrlnc", "olympus-rlcc", "uniproxy", "stork", "h2wf", "netguise", "hlx91"},
+		Capabilities:  []string{"swrlnc", "olympus-rlcc", "uniproxy", "stork", "h2wf", "netguise", "hlx91", "akem-pq-fs"},
 	})
 	srvRef.Store(srv)
 	rec.Record(diag.Event{
@@ -901,6 +952,9 @@ func (s *Server) Close() error {
 	}
 	if s.humaSrv != nil {
 		_ = s.humaSrv.Close()
+	}
+	if s.anonPQRing != nil {
+		s.anonPQRing.Close()
 	}
 	if s.Diag != nil {
 		s.Diag.Close()

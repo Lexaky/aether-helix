@@ -95,6 +95,21 @@ type SpecTestVectors struct {
 		AuthTagHex      string `json:"auth_tag_hex"`
 	} `json:"akem_masked_uid"`
 
+	AKEMMaskedUIDPQ struct {
+		AnonPQEpoch     uint64 `json:"anon_pq_epoch"`
+		UserIDHex       string `json:"user_id_hex"`
+		UserSecretHex   string `json:"user_secret_hex"`
+		SSPQHex         string `json:"ss_pq_hex"`
+		CTPQHex         string `json:"ct_pq_hex"`
+		AnonPQEKHex     string `json:"anon_pq_ek_hex"`
+		EphemSSHex      string `json:"ephem_ss_hex"`
+		EphemPubHex     string `json:"ephem_pub_hex"`
+		SrvStaticPubHex string `json:"srv_static_pub_hex"`
+		ClientNonceHex  string `json:"client_nonce_hex"`
+		MaskedUIDHex    string `json:"masked_uid_hex"`
+		AuthTagHex      string `json:"auth_tag_hex"`
+	} `json:"akem_masked_uid_pq"`
+
 	SignedManifest struct {
 		ServerSeedHex string `json:"server_seed_hex"`
 		PubKeyHex     string `json:"ed25519_pub_hex"`
@@ -129,7 +144,7 @@ type SpecTestVectors struct {
 func computeSpecTestVectors(t *testing.T) SpecTestVectors {
 	t.Helper()
 	var v SpecTestVectors
-	v.SpecVersion = "Aether-Helix-v8.1.1"
+	v.SpecVersion = "Aether-Helix-v8.1.2"
 
 	// 1. PSK derivation
 	const pskStr = "aether-helix-spec-vector-psk-2026"
@@ -251,6 +266,34 @@ func computeSpecTestVectors(t *testing.T) SpecTestVectors {
 	v.AKEMMaskedUID.ClientNonceHex = hex.EncodeToString(cliNonce)
 	v.AKEMMaskedUID.MaskedUIDHex = hex.EncodeToString(maskedUID[:])
 	v.AKEMMaskedUID.AuthTagHex = hex.EncodeToString(akemTag[:])
+
+	// 7b. R4 PQ Forward-Secret Anonymous AKEM Masked-UserID (PQLint hybrid combiner)
+	const pqAnonEp uint64 = 1
+	pqMasked, err := sealAnonymousAKEMIdentityPQWithKEM(
+		uid, userSec, ssPQ, ctPQ, ssES, cliPubX, srvStaticPub, pqAnonEp, ekBytes, cliNonce,
+	)
+	if err != nil {
+		t.Fatalf("sealAnonymousAKEMIdentityPQWithKEM: %v", err)
+	}
+	gotPQUID, pqOK := openAnonymousAKEMIdentityPQWithSS(
+		pqMasked, ssPQ, ekBytes, ssES, cliPubX, srvStaticPub, cliNonce,
+		func(u [8]byte) ([]byte, bool) { return userSec, u == uid },
+	)
+	if !pqOK || gotPQUID != uid {
+		t.Fatalf("openAnonymousAKEMIdentityPQWithSS round-trip failed: uid=%x ok=%v", gotPQUID, pqOK)
+	}
+	v.AKEMMaskedUIDPQ.AnonPQEpoch = pqAnonEp
+	v.AKEMMaskedUIDPQ.UserIDHex = hex.EncodeToString(uid[:])
+	v.AKEMMaskedUIDPQ.UserSecretHex = hex.EncodeToString(userSec)
+	v.AKEMMaskedUIDPQ.SSPQHex = hex.EncodeToString(ssPQ)
+	v.AKEMMaskedUIDPQ.CTPQHex = hex.EncodeToString(ctPQ)
+	v.AKEMMaskedUIDPQ.AnonPQEKHex = hex.EncodeToString(ekBytes)
+	v.AKEMMaskedUIDPQ.EphemSSHex = hex.EncodeToString(ssES)
+	v.AKEMMaskedUIDPQ.EphemPubHex = hex.EncodeToString(cliPubX)
+	v.AKEMMaskedUIDPQ.SrvStaticPubHex = hex.EncodeToString(srvStaticPub)
+	v.AKEMMaskedUIDPQ.ClientNonceHex = hex.EncodeToString(cliNonce)
+	v.AKEMMaskedUIDPQ.MaskedUIDHex = hex.EncodeToString(pqMasked.MaskedUID[:])
+	v.AKEMMaskedUIDPQ.AuthTagHex = hex.EncodeToString(pqMasked.AuthTag[:])
 
 	// 8. Ed25519 Signed Server Statement Manifest
 	srvSeed := bytes.Repeat([]byte{0x29}, 32)

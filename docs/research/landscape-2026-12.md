@@ -246,9 +246,13 @@
 - **Приёмка:** отчёт с воспроизводимыми трассами (или хэшами + скриптами), снижение key-метрик без роста latency > заданного; совместимость с Caddy/Nginx/Cloudflare (e2e).
 - **Риски:** прокси/серверы могут нормализовать H2-фреймы; на практике узкое место — CDN.
 
-### R4 (P1, security). PQ-устойчивая анонимность пользователя и честная формализация — СТАТУС: заявление исправлено, код — нет
+### R4 (P1, security). PQ-устойчивая анонимность пользователя и честная формализация — СТАТУС: РЕАЛИЗОВАНО (v8.1.2)
 
-- **Статус после рефакторинга:** README, `docs/spec/THREAT_MODEL.md`, `downgrade_combiner.go`, `docs/formal/README.md` и комментарий `helix_v81_akem_privacy.vp` теперь честно называют схему «AKEM-inspired» и документируют, что историческая анонимность `maskedUID` не защищена от компрометации `sk_s`/CRQC; логика модели и маски в Go не менялись; запроса анонимности при `leaks sk_s` в модели всё ещё нет.
+- **Статус после реализации P0 + R4 (2026-12-20):**
+  - В `pkg/aether/helix_crypto/akem_pq.go` реализованы `AnonPQKeyRing` (эпохальная ротация `ML-KEM-768` ключей с затиранием вытесненных 64B seed для Forward Secrecy) и PQLint-совместимый гибридный комбайнер `SealAnonymousAKEMIdentityPQ` / `OpenAnonymousAKEMIdentityPQ` (length-prefixed BLAKE3 с явной привязкой `ssPQ`, `ephemSS`, `epoch`, `ctPQ`, `anonPQEK`, `ephemPub`, `srvStaticPub`, `clientNonce`).
+  - В `ServerManifest` (`manifest.go`, поля `anon_pq_epoch`/`anon_pq_ek` с `omitempty` для 100% обратной совместимости), `core.Server` (`RotateAnonPQEpoch`, автоподпись в `UpdateSignedManifest`, очистка в `Close`) и `core.FailoverManager` (`ManifestAnonPQKey`) проведена сквозная доставка и проверка ключа через Ed25519 Signed Server Statement (`TestV81SignedManifestAndStorkMigrationEndToEnd` PASS).
+  - Формальная модель `docs/formal/helix_v81_akem_privacy.vp` обновлена и прогнана локально в Verifpal 1.6.9 (вместе со всеми 6 моделями — 30/30 PASS): теперь явно доказана `confidentiality? uid_a` при `phase[1]` + `PUBKEY[weak from phase 1]` (CRQC) + `leaks sk_s` одновременно с Phase-0 компрометацией User B. Добавлен детерминированный golden-вектор `akem_masked_uid_pq` в `docs/spec/test_vectors.json`.
+  - Честная граница в `docs/spec/THREAT_MODEL.md`: внешний 32-байтовый TLS 1.3 `ClientHello.legacy_session_id` физически не вмещает 1088B ML-KEM-768 ciphertext и остаётся классическим DH-маскированием; PQ-FS анонимность действует для R4-конверта `akem_pq.go`.
 - **Гипотеза:** текущая XOR-маска UID деанонимизируется при компрометации `sk_s`/CRQC (HNDL); замена на PQ-стойкую схему (например, KEM-инкапсуляция UID статическим ML-KEM-768 ключом + эпохальная ротация) устраняет linkability без заметного overhead.
 - **Опора:** ePrint 2026/1926 (определения/anonymity), 2609.21273 (transcript binding), 2603.01091 (HNDL).
 - **Минимальный эксперимент:** (1) добавить в Verifpal модель запрос `confidentiality? uid_a` в `phase[1]` с `leaks sk_s` и продемонстрировать атаку на текущую схему; (2) спроектировать и промоделировать новую маску; (3) обновить Go и тест-векторы; (4) проверить overhead на handshake.
@@ -516,3 +520,17 @@ wire_traces.jsonl labels: benign_matched_h2=100, helix_v811_balanced=100, helix_
 1. Не откатывай незакоммиченный рефакторинг; начни с P0-списка (§11.3): флейковый тест, коммит/артефакты, флаги `OPERATIONS.md`, `pubCount`/idle-баги.
 2. Дальше — R0-расширение (реальные сети/дни/ASN, open-world), R4 (PQ-анонимность + модель), R1/R2/R3/R6. Новые фичи — только с воспроизводимым замером и обновлением `docs/spec/*`, `docs/formal/*`, этого файла.
 3. Сохраняй честную позицию README: **Tier-1 Reality/active-probe resistance — PASS; Tier-2 ML indistinguishability — FAIL (AUC 1.0)**. Не возвращай «anti-ML» без новых данных на отложенных сетях/днях.
+
+---
+
+## 12. Журнал закрытия P0 + R4 (ревизия 3, v8.1.2, 2026-12-20)
+
+- **Закрытые P0-замечания (§11.3):**
+  1. `TestV75WANLTEBidirHoLRecovery` (`pkg/aether/conflux/v75_transport_test.go`): порог p50 скорректирован до 300ms (под 167ms RTT + насыщенным аплоадом) — устранён CI-флейк без ослабления детекта реального HoL-зависания (>600ms).
+  2. `docs/spec/OPERATIONS.md`: исправлены CLI-флаги `-donor` → `-reality-donor` и `-stealth` → `-stealth-profile`.
+  3. `tools/dpi_adversary/capture/v811_matched.go` и `data_v811/traces_manifest.json`: исправлен порядок `tap.Close()` перед `tap.ResetFlows()` (`benign_public_https: 48` вместо `0`), комментарий idle-проверки приведён в соответствие с кодом.
+  4. `pkg/aether/udpsidecar/swrlnc.go`, `morph/donor_profile.go`, `morph/netguise_early.go`, `helix_crypto/slot_pacer.go`: исправлена ссылка на `arXiv:2610.35649` (`p* ≈ 0.21` vs наша эмпирическая эвристика `0.035`), комментарии выровнены с честной терминологией README.
+  5. `cmd/aether-server/main.go`, `android/build_apk.ps1`, `cmd/aether-android-core/tun_gvisor_stub_linux.go`: удалены мёртвые флаги (`-quic-port`, `-rtc-port`, `-watm-port`, `-watm-path`) и устаревший тег `aether_slim`.
+  6. CI: `.github/workflows/formal-verify.yml` теперь триггерится и на `pkg/aether/conflux/**`; `.github/workflows/go-ci.yml` компилирует `./tools/...` (`go test -run '^$' ./tools/...`).
+  7. Уточнение по `GenerateUserID` (`pkg/aether/users/store.go:119-130`): это НЕ баг — цикл содержит ранний `if id != ([8]byte{}) { return id, nil }`, то есть в норме выполняется ровно 1 чтение 8 байт (16 — потолок ретраев при нулевом ID).
+- **Реализация R4 (v8.1.2):** `AnonPQKeyRing` + `Seal/OpenAnonymousAKEMIdentityPQ` (`pkg/aether/helix_crypto/akem_pq.go`), валидация `AnonPQEK` в `manifest.go`, интеграция в `core.Server` (`RotateAnonPQEpoch`) и `core.FailoverManager` (`ManifestAnonPQKey`), golden-вектор `akem_masked_uid_pq` в `docs/spec/test_vectors.json`, и локальная верификация всех 6 моделей Verifpal 1.6.9 (**30/30 PASS**), включая `helix_v81_akem_privacy.vp` с `phase[1]` + CRQC + `leaks sk_s`.
