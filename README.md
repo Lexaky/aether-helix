@@ -33,6 +33,7 @@
 | **Failover & ZTB v2** | `pkg/aether/core`, `pkg/aether/ztb` | Каскад `Direct → CDN XHTTP → RU-Bridge`, обновление пула/SNI и `AnonPQEK` через подписанный манифест (`"akem-pq-wire"`), Zero-Trust мост |
 | **CDN-транспорт (`Helix-XHTTP`)** | `pkg/aether/xhttp_carrier` | Split-HTTP (`packet-up` POST + `stream-down` GET + `xmux` + `DialIP`) поверх HTTP/2 + R4-wire `Authorization: Bearer r4.<b64>` (CDN не видит `UserID`) + `H2WF`, сквозной E2E `HLX9`/`HLXA` |
 | **UDP-Sidecar (R6)** | `pkg/aether/udpsidecar` | Stateless UDP-транспорт, гибридный FEC (`Block K=6` ↔ `SW-RLNC W=12` с выведенным порогом `p* = 0.030`), переобученный 6→16→3 RL-CC с Safety Shield + 10s оконным `minRTT` под хэндоверы ([r6_eval_report.json](tools/rlcc_train/r6_eval_report.json)), 1-RTT Stork-миграция |
+| **Полевая телеметрия (R0)** | `pkg/aether/telemetry`, `tools/dpi_adversary/analyze_field_r0.py` | Zero-payload TLS wire-tap на VPS/ПК/Android с суточной ротацией и лимитом диска, солёный `peer_hash` на VPS, анонимизированный `benign_direct` (`KeepSNI=false`), фоновый open-world `BenignSampler` (Chrome 133 + H2), тегирование `wifi`/`cellular`/`ethernet` для cross-day/cross-network сплитов |
 | **Клиенты** | `cmd/aether-pc`, `cmd/aether-android-core`, `android/` | Windows TUI (`WinTun` + Split Tunneling), Android APK (`sing-tun` gVisor, Quick Tile, Split Tunneling) |
 
 ---
@@ -63,7 +64,7 @@
 
 ## CI и формальная верификация
 
-- **[.github/workflows/go-ci.yml](.github/workflows/go-ci.yml)**: `go vet`, сборка всех 3 продакшн-бинарей (Linux server, Windows PC, Android arm64 core), `go test -race`, 6 fuzz smoke-тестов (`FuzzHelixFrameDecode`, `FuzzSPQRShardDecode`, `FuzzPQMaskedIdentityUnmarshal`, `FuzzUnmarshalSignedStatement`, `FuzzParseClientHello`, `FuzzVerifySessionID`), 5-стековая матрица R8 `TestR8TLSidentParityMatrix`, `govulncheck`, статическая проверка `JA4T` + `--check-tlsident`.
+- **[.github/workflows/go-ci.yml](.github/workflows/go-ci.yml)**: `go vet`, сборка всех 3 продакшн-бинарей (Linux server, Windows PC, Android arm64 core), `go test -race`, 7 fuzz smoke-тестов (`FuzzHelixFrameDecode`, `FuzzSPQRShardDecode`, `FuzzPQMaskedIdentityUnmarshal`, `FuzzUnmarshalSignedStatement`, `FuzzParseClientHello`, `FuzzVerifySessionID`, `FuzzTelemetryTLSParser`), 5-стековая матрица R8 `TestR8TLSidentParityMatrix`, `govulncheck`, статическая проверка `JA4T` + `--check-tlsident`.
 - **[.github/workflows/tlsident-nightly.yml](.github/workflows/tlsident-nightly.yml)**: ночная live-проверка паритета `DefaultDonors` и Tier-1 `Reality` против живых доноров.
 - **[.github/workflows/formal-verify.yml](.github/workflows/formal-verify.yml)**: запускает все **6 моделей Verifpal 1.6.9** (`30/30` символьных запросов, включая `helix_v81_akem_privacy.vp` с `phase[1]` CRQC + `leaks sk_s`) и **ProVerif** (`helix_v76.pv`). Ограничения символьных моделей (идеализация фрейминга и классическая граница 32B Reality `SessionID`) явно описаны в [docs/formal/README.md](docs/formal/README.md) и [docs/spec/THREAT_MODEL.md](docs/spec/THREAT_MODEL.md).
 

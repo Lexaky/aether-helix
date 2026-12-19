@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -845,5 +846,47 @@ func TestDNSMuxConnBatchesConcurrentQueries(t *testing.T) {
 	}
 	if w := wc.writes.Load(); w >= total {
 		t.Fatalf("M-11: expected batched writes < %d for %d queued queries, got %d writes", total, total, w)
+	}
+}
+
+func TestControlAPITelemetryAndNetType(t *testing.T) {
+	dir := t.TempDir()
+	engine := core.NewClientEngine()
+	engine.SetLowMemoryMode(true)
+	if err := engine.SetTelemetryDir(dir, "android", true, true); err != nil {
+		t.Fatalf("SetTelemetryDir: %v", err)
+	}
+	defer engine.CloseTelemetry()
+
+	tunMgr := newTunManager(engine)
+	mux := newControlMux(engine, tunMgr, nil)
+
+	// 1. POST /api/network-change with net_type="cellular" updates collector net_type.
+	req := httptest.NewRequest(http.MethodPost, "/api/network-change", strings.NewReader(`{"net_type":"cellular","reason":"wifi_to_lte"}`))
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("network-change status=%d body=%s", rr.Code, rr.Body.String())
+	}
+
+	// 2. GET /api/telemetry/stats reflects enabled=true, host_role="android", net_type="cellular".
+	req2 := httptest.NewRequest(http.MethodGet, "/api/telemetry/stats", nil)
+	rr2 := httptest.NewRecorder()
+	mux.ServeHTTP(rr2, req2)
+	if rr2.Code != http.StatusOK {
+		t.Fatalf("telemetry/stats status=%d body=%s", rr2.Code, rr2.Body.String())
+	}
+	var st map[string]any
+	if err := json.Unmarshal(rr2.Body.Bytes(), &st); err != nil {
+		t.Fatalf("unmarshal stats: %v", err)
+	}
+	if enabled, _ := st["enabled"].(bool); !enabled {
+		t.Fatalf("expected enabled=true, got %+v", st)
+	}
+	if nt, _ := st["net_type"].(string); nt != "cellular" {
+		t.Fatalf("expected net_type=cellular, got %+v", st)
+	}
+	if hr, _ := st["host_role"].(string); hr != "android" {
+		t.Fatalf("expected host_role=android, got %+v", st)
 	}
 }

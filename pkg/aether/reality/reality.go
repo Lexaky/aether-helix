@@ -67,6 +67,23 @@ var (
 	ErrEKMUnsupported         = errors.New("reality: connection does not support RFC 5705 ExportKeyingMaterial")
 )
 
+// WireDialInfo describes an outbound client Reality TCP connection for raw wire telemetry tapping.
+type WireDialInfo struct {
+	Addr       string
+	SNI        string
+	Direct     bool
+	DesyncMode string
+	OuterPQ    bool
+}
+
+// WireConnVerdict tags an accepted server TCP connection after ClientHello classification.
+type WireConnVerdict struct {
+	AuthMode        string // "direct" | "http" | "fallback_non_ch" | "fallback_no_state" | "fallback_sni" | "fallback_invalid_ch" | "fallback_unauth"
+	SNI             string // Matched allowed SNI (empty for unmatched probe SNIs)
+	Donor           string
+	EmulatedDelayMs float64
+}
+
 // DialOptions configures client-side Reality TLS verification, OS fingerprint, and userspace desync.
 type DialOptions struct {
 	ServerCertPin    string                                                            // Optional SHA-256 hex/base64url pin of server leaf cert DER or SPKI
@@ -75,6 +92,7 @@ type DialOptions struct {
 	MultiUserAuth    bool                                                              // Use v8.0 O(1) masked-UserID ECDH-bound SessionID (requires non-zero ShortID & ServerStaticPub)
 	BridgeRelay      bool                                                              // v8.0 Phase B: ZTB v2 Hop-2 bridge relay flag (disables outer EKM binding on Exit while keeping full E2E HLX9)
 	DialContext      func(ctx context.Context, network, addr string) (net.Conn, error) // Optional custom TCP dialer (e.g., physical NIC binding on TUN)
+	WrapWireConn     func(raw net.Conn, info WireDialInfo) net.Conn                    // Optional zero-payload TLS wire-tap wrapper placed directly over the raw TCP socket
 	DesyncMode       string                                                            // "", "tlsrec_soft", "tlsrec", "tcp_split", "tcp_oob", "tlsrec+split" (--auto=torst fallback / preset)
 	DesyncSplitBytes int                                                               // Optional split offset for tcp_split (1..3 bytes, default 2)
 	DesyncSplitDelay time.Duration                                                     // Optional inter-segment delay for desync (default 1-2ms)
@@ -85,21 +103,23 @@ type DialOptions struct {
 
 // ListenerOptions configures server-side Reality parity, static key binding, donor scanning, and DoS limits.
 type ListenerOptions struct {
-	ServerStaticSeed       []byte                              // Optional 32+ byte server static seed (matches helix_crypto ServerStaticSeed)
-	AllowedShortIDs        [][8]byte                           // Optional per-user allowed 8-byte ShortIDs (empty allows default [8]byte{})
-	UserLookup             func(userID [8]byte) (string, bool) // Optional v8.0 O(1) lock-free per-user secret lookup (returns userSecret, active)
-	DonorList              []string                            // Optional ordered fallback donor candidates
-	DonorPool              *DonorPool                          // Optional rotating pool of 0x1301 ParityCompatible donors (supersedes DonorList when set)
-	AutoScanDonor          bool                                // If true and primary donor fails, probe DonorPool / DonorList / DefaultDonors for clean TLS1.3+H2 donor
-	ParityRefreshInterval  time.Duration                       // Parity recalibration & rotation interval (default randomized 6-12h)
-	MaxConcurrentFallbacks int                                 // Semaphore limit for concurrent Zero-Parse fallback splices (default 64)
-	MaxConcurrentSniffs    int                                 // Semaphore limit for concurrent pre-auth ClientHello sniffs (default 256)
-	MaxSniffsPerIP         int                                 // Per-source-IP concurrent pre-auth sniff cap (default 32)
-	FallbackIdleTimeout    time.Duration                       // Per-splice idle read/write timeout (default 30s)
-	FallbackMaxLifetime    time.Duration                       // Hard max lifetime of a fallback splice (default 120s)
-	SkipInitialProbe       bool                                // Skip synchronous initial donor probe (useful for fast startup / isolated unit tests)
-	SigningKeyRSA          crypto.Signer                       // Optional persistent RSA-2048 signing key so certpin stays stable for RSA donors across restarts
-	AllowedSNIs            []string                            // Optional additional SNIs permitted for authenticated Reality handshakes
-	DisableTrafficProbe    bool                                // Disable background CenShaper per-donor HTTP/2 traffic profiling
-	OnDonorTrafficProfile  func(*morph.DonorTrafficProfile)    // Optional callback when a new per-donor H2 traffic profile is captured
+	ServerStaticSeed       []byte                                                                // Optional 32+ byte server static seed (matches helix_crypto ServerStaticSeed)
+	AllowedShortIDs        [][8]byte                                                             // Optional per-user allowed 8-byte ShortIDs (empty allows default [8]byte{})
+	UserLookup             func(userID [8]byte) (string, bool)                                   // Optional v8.0 O(1) lock-free per-user secret lookup (returns userSecret, active)
+	DonorList              []string                                                              // Optional ordered fallback donor candidates
+	DonorPool              *DonorPool                                                            // Optional rotating pool of 0x1301 ParityCompatible donors (supersedes DonorList when set)
+	AutoScanDonor          bool                                                                  // If true and primary donor fails, probe DonorPool / DonorList / DefaultDonors for clean TLS1.3+H2 donor
+	ParityRefreshInterval  time.Duration                                                         // Parity recalibration & rotation interval (default randomized 6-12h)
+	MaxConcurrentFallbacks int                                                                   // Semaphore limit for concurrent Zero-Parse fallback splices (default 64)
+	MaxConcurrentSniffs    int                                                                   // Semaphore limit for concurrent pre-auth ClientHello sniffs (default 256)
+	MaxSniffsPerIP         int                                                                   // Per-source-IP concurrent pre-auth sniff cap (default 32)
+	FallbackIdleTimeout    time.Duration                                                         // Per-splice idle read/write timeout (default 30s)
+	FallbackMaxLifetime    time.Duration                                                         // Hard max lifetime of a fallback splice (default 120s)
+	SkipInitialProbe       bool                                                                  // Skip synchronous initial donor probe (useful for fast startup / isolated unit tests)
+	SigningKeyRSA          crypto.Signer                                                         // Optional persistent RSA-2048 signing key so certpin stays stable for RSA donors across restarts
+	AllowedSNIs            []string                                                              // Optional additional SNIs permitted for authenticated Reality handshakes
+	DisableTrafficProbe    bool                                                                  // Disable background CenShaper per-donor HTTP/2 traffic profiling
+	OnDonorTrafficProfile  func(*morph.DonorTrafficProfile)                                      // Optional callback when a new per-donor H2 traffic profile is captured
+	WrapWireConn           func(raw net.Conn, remoteIP string) (net.Conn, func(WireConnVerdict)) // Optional zero-payload TLS wire-tap for both authed & fallback/probe flows
+	OnDonorEvent           func(kind, donor, detail string)                                      // Optional callback for donor rotation/failure telemetry events
 }

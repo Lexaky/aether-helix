@@ -34,10 +34,12 @@ aether-users.json
 
 # Packet captures, diagnostic bundles, logs & temporary experiment outputs
 bundles/
+/telemetry/
 *.pcap
 *.pcapng
 *.log
 *.jsonl
+*.rot
 results.json
 audit_report.json
 deep_audit_report.json

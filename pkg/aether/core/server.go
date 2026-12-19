@@ -12,6 +12,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,6 +28,7 @@ import (
 	"proto-lab/pkg/aether/netguise_huma"
 	"proto-lab/pkg/aether/netutil"
 	"proto-lab/pkg/aether/reality"
+	"proto-lab/pkg/aether/telemetry"
 	"proto-lab/pkg/aether/udpsidecar"
 	"proto-lab/pkg/aether/users"
 	"proto-lab/pkg/aether/xhttp_carrier"
@@ -83,6 +85,7 @@ type ServerConfig struct {
 	AllowPrivateForTest      bool     // ONLY for local loopback unit tests; MUST stay false in production (AUD-02)
 	VideoFPSPkt              int      // Optional Obscura-FEC packets per 33ms frame (default 5)
 	DiagLogPath              string   // Rotating JSONL diagnostic log file path (optional)
+	TelemetryDir             string   // Optional R0 multi-day wire-trace & DPI telemetry directory (empty disables)
 }
 
 type Server struct {
@@ -101,6 +104,7 @@ type Server struct {
 	humaSrv         *netguise_huma.Server
 	anytlsSrv       *anytls_tcp.Server
 	Diag            *diag.Recorder
+	Telemetry       *telemetry.Collector
 	serverStaticPub []byte
 	anonPQRing      *helix_crypto.AnonPQKeyRing
 	manifestPub      ed25519.PublicKey
@@ -676,6 +680,19 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 		return VerifyDiagEKMRequest(r, cfg.PSK, diagRC)
 	}
 
+	var telCol *telemetry.Collector
+	if strings.TrimSpace(cfg.TelemetryDir) != "" {
+		if tc, terr := telemetry.NewCollector(telemetry.Config{
+			Dir:      cfg.TelemetryDir,
+			HostRole: "vps",
+			NetType:  "vps",
+		}); terr != nil {
+			log.Printf("[Aether-Telemetry] disabled (%s): %v", cfg.TelemetryDir, terr)
+		} else {
+			telCol = tc
+		}
+	}
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/stream", func(w http.ResponseWriter, r *http.Request) {
 		anytlsSrv.HandleHTTP(w, r, humaSrv)
@@ -691,6 +708,14 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(rec.Snapshot())
+	})
+	mux.HandleFunc("/api/v1/telemetry/stats", func(w http.ResponseWriter, r *http.Request) {
+		if !verifyDiag(r) {
+			humaSrv.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(telCol.Stats())
 	})
 	// AUD-20: ReplayCache checked strictly AFTER probeAEAD.Open succeeds (AUD-04).
 	mux.HandleFunc("/api/v1/probe", func(w http.ResponseWriter, r *http.Request) {
@@ -788,6 +813,9 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 		}
 		_ = helixReg.Close()
 		_ = humaSrv.Close()
+		if telCol != nil {
+			telCol.Close()
+		}
 		rec.Close()
 	}
 
@@ -877,6 +905,67 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 	if userStore != nil {
 		userLookupFn = userStore.LookupSecret
 	}
+	var wrapWireFn func(net.Conn, string) (net.Conn, func(reality.WireConnVerdict))
+	var onDonorEvFn func(kind, donor, detail string)
+	if telCol != nil {
+		stealthProf := cfg.StealthProfile
+		wrapWireFn = func(raw net.Conn, remoteIP string) (net.Conn, func(reality.WireConnVerdict)) {
+			peerHash := telCol.HashPeer(remoteIP)
+			tap := telCol.WrapConn(raw, telemetry.TapOptions{
+				Meta: telemetry.FlowMeta{
+					Label:    "vps_incoming",
+					Carrier:  "reality",
+					Profile:  stealthProf,
+					Workload: "live_vpn",
+					PeerHash: peerHash,
+				},
+				ServerSide: true,
+				KeepSNI:    true,
+			})
+			return tap, func(v reality.WireConnVerdict) {
+				tap.UpdateMeta(func(m *telemetry.FlowMeta) {
+					m.AuthMode = v.AuthMode
+					if v.SNI != "" {
+						m.SNI = v.SNI
+					}
+					switch v.AuthMode {
+					case "direct":
+						m.Label = "helix_vps_direct"
+						m.Carrier = "direct"
+					case "http":
+						m.Label = "helix_vps_http"
+						m.Carrier = "h2"
+					default:
+						m.Label = "vps_probe_fallback"
+						m.Carrier = "fallback"
+						m.Workload = "probe"
+					}
+				})
+				if strings.HasPrefix(v.AuthMode, "fallback") {
+					telCol.RecordEvent(telemetry.DPIEvent{
+						Kind:    "vps_probe_fallback",
+						Carrier: "fallback",
+						SNI:     v.SNI,
+						FlowID:  tap.FlowID(),
+						Detail: map[string]any{
+							"auth_mode": v.AuthMode,
+							"donor":     v.Donor,
+							"peer_hash": peerHash,
+						},
+					})
+				}
+			}
+		}
+		onDonorEvFn = func(kind, donor, detail string) {
+			telCol.RecordEvent(telemetry.DPIEvent{
+				Kind:    kind,
+				Carrier: "reality",
+				SNI:     donor,
+				Detail:  map[string]any{"detail": detail},
+			})
+		}
+	}
+
 	ln = reality.NewListenerWithOptions(rawLn, cert, legacyPSK, cfg.RealityDonor, rec, reality.ListenerOptions{
 		ServerStaticSeed:      seed,
 		AllowedShortIDs:       cfg.AllowedShortIDs,
@@ -887,6 +976,8 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 		ParityRefreshInterval: cfg.DonorRotationInterval,
 		SkipInitialProbe:      skipInitialProbe,
 		SigningKeyRSA:         rsaSigner,
+		WrapWireConn:          wrapWireFn,
+		OnDonorEvent:          onDonorEvFn,
 	})
 	ln.SetDirectHandler(func(c net.Conn) {
 		defer c.Close()
@@ -933,6 +1024,7 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 		humaSrv:         humaSrv,
 		anytlsSrv:       anytlsSrv,
 		Diag:            rec,
+		Telemetry:       telCol,
 		serverStaticPub: srvPub,
 		anonPQRing:      anonPQRing,
 		manifestPub:     manifestPub,
@@ -975,11 +1067,58 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 			}
 		}(srvCtx, srv, rotInterval)
 	}
+	if telCol != nil {
+		// Periodic 15-minute VPS health & DPI pressure heartbeat (bound strictly to srvCtx).
+		go func(ctx context.Context, s *Server, col *telemetry.Collector) {
+			emit := func(kind string) {
+				var ms runtime.MemStats
+				runtime.ReadMemStats(&ms)
+				var anonEp uint64
+				if s.anonPQRing != nil {
+					if ep, _, ok := s.anonPQRing.Active(); ok {
+						anonEp = ep
+					}
+				}
+				det := map[string]any{
+					"active_donor":   s.RealityDonor(),
+					"manifest_epoch": s.SignedManifestEpoch(),
+					"anon_pq_epoch":  anonEp,
+					"goroutines":     runtime.NumGoroutine(),
+					"heap_mb":        float64(ms.HeapAlloc) / (1024.0 * 1024.0),
+				}
+				if s.realityLn != nil {
+					det["reality_authed"] = s.realityLn.AuthedCount.Load()
+					det["reality_direct"] = s.realityLn.DirectCount.Load()
+					det["reality_fallbacks"] = s.realityLn.FallbackCount.Load()
+					det["sniff_dropped"] = s.realityLn.SniffDroppedCount.Load()
+					det["fallback_dropped"] = s.realityLn.FallbackDroppedCount.Load()
+					det["donor_rotations"] = s.realityLn.DonorRotationCount.Load()
+				}
+				col.RecordEvent(telemetry.DPIEvent{
+					Kind:    kind,
+					Carrier: "system",
+					SNI:     s.EffectiveSNI(),
+					Detail:  det,
+				})
+			}
+			emit("vps_started")
+			t := time.NewTicker(15 * time.Minute)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-t.C:
+					emit("health_heartbeat")
+				}
+			}
+		}(srvCtx, srv, telCol)
+	}
 	rec.Record(diag.Event{
 		Carrier: "system",
 		Kind:    "server_started",
 		Detail: map[string]any{
-			"version":         "Aether-Helix v8.2.0",
+			"version":         "Aether-Helix v8.2.2",
 			"public_ip":       cfg.PublicIP,
 			"tcp_port":        cfg.TCPPort,
 			"sni":             cfg.SNI,
@@ -987,14 +1126,15 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 			"donor_pool_size": poolSize,
 			"stealth_profile": cfg.StealthProfile,
 			"spub_prefix":     srv.ServerStaticPubB64()[:min(8, len(srv.ServerStaticPubB64()))],
-			"pq_algo":         "Helix-v8.2(HLXA/R4-PQAnonFS+SWRLNC-R6+OlympusRLCC-R6+UniProxy+Stork+SignedManifest+H2WF)",
+			"pq_algo":         "Helix-v8.2(HLXA/R4-PQAnonFS+R5-ManifestChain+R8-TLSident+R0-Telemetry+SWRLNC-R6+OlympusRLCC-R6)",
 			"carriers":        optSrv.Banner(),
 			"diag_log":        cfg.DiagLogPath,
+			"telemetry_dir":   cfg.TelemetryDir,
 		},
 	})
 
-	log.Printf("[Aether-Helix v8.2.0 Server] READY -> Reality+O1Users+R4Wire(HLXA+XHTTP-PQ)+NoMPTCP+(:%d/tcp -> %s, pool=%d) | XHTTP=%s(H2WF) | UDP-Sidecar=%v(SW-RLNC-R6+Olympus+Stork) | Stealth=%s | %s",
-		cfg.TCPPort, activeDonor, poolSize, xhttpSrv.BasePath(), udpSidecarSrv != nil, cfg.StealthProfile, optSrv.Banner())
+	log.Printf("[Aether-Helix v8.2.2 Server] READY -> Reality+O1Users+R4Wire+R5Chain+R8Parity+R0Tel(%v)+NoMPTCP+(:%d/tcp -> %s, pool=%d) | XHTTP=%s(H2WF) | UDP-Sidecar=%v | Stealth=%s | %s",
+		telCol != nil, cfg.TCPPort, activeDonor, poolSize, xhttpSrv.BasePath(), udpSidecarSrv != nil, cfg.StealthProfile, optSrv.Banner())
 	return srv, nil
 }
 
@@ -1037,6 +1177,9 @@ func (s *Server) Close() error {
 	}
 	if s.anonPQRing != nil {
 		s.anonPQRing.Close()
+	}
+	if s.Telemetry != nil {
+		s.Telemetry.Close()
 	}
 	if s.Diag != nil {
 		s.Diag.Close()

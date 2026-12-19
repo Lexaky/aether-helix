@@ -364,6 +364,20 @@ func (l *Listener) authenticateClientHello(hs, sid []byte) (mode int, matchedX25
 	return m, cliPub, [8]byte{}, l.psk, false, 0
 }
 
+func unwrapTCPConn(c net.Conn) *net.TCPConn {
+	for depth := 0; depth < 8 && c != nil; depth++ {
+		if tc, ok := c.(*net.TCPConn); ok {
+			return tc
+		}
+		u, ok := c.(interface{ Unwrap() net.Conn })
+		if !ok {
+			return nil
+		}
+		c = u.Unwrap()
+	}
+	return nil
+}
+
 func (l *Listener) classifyAndRoute(c net.Conn, remoteIP string) {
 	sniffReleased := false
 	releaseSniff := func() {
@@ -374,6 +388,19 @@ func (l *Listener) classifyAndRoute(c net.Conn, remoteIP string) {
 		}
 	}
 	defer releaseSniff()
+
+	var reportVerdict func(WireConnVerdict)
+	if l.opts.WrapWireConn != nil {
+		if wrapped, fn := l.opts.WrapWireConn(c, remoteIP); wrapped != nil {
+			c = wrapped
+			reportVerdict = fn
+		}
+	}
+	emitVerdict := func(v WireConnVerdict) {
+		if reportVerdict != nil {
+			reportVerdict(v)
+		}
+	}
 
 	if !l.trackConn(c) {
 		return
@@ -400,6 +427,7 @@ func (l *Listener) classifyAndRoute(c net.Conn, remoteIP string) {
 		return
 	}
 	if !isCH {
+		emitVerdict(WireConnVerdict{AuthMode: "fallback_non_ch", Donor: l.ActiveDonor()})
 		// USENIX'25 Zero-Parse Fallback Splice: non-TLS, truncated, or malformed bytes ->
 		// forward transparently to real donor WITHOUT generating any local TLS alert!
 		l.zeroParseFallbackSplice(c, rawWire)
@@ -408,6 +436,7 @@ func (l *Listener) classifyAndRoute(c net.Conn, remoteIP string) {
 
 	st := l.state.Load()
 	if st == nil {
+		emitVerdict(WireConnVerdict{AuthMode: "fallback_no_state", Donor: l.ActiveDonor()})
 		l.zeroParseFallbackSplice(c, rawWire)
 		return
 	}
@@ -416,6 +445,7 @@ func (l *Listener) classifyAndRoute(c net.Conn, remoteIP string) {
 	// Mismatched SNI (e.g. active probe with wrong-probe-host.invalid + valid SID) falls back to donor.
 	cliSNI, hasSNI := extractClientHelloSNI(hs)
 	if !hasSNI || !l.isAllowedSNI(st, cliSNI) {
+		emitVerdict(WireConnVerdict{AuthMode: "fallback_sni", Donor: st.donorAddr})
 		l.zeroParseFallbackSplice(c, rawWire)
 		return
 	}
@@ -423,6 +453,7 @@ func (l *Listener) classifyAndRoute(c net.Conn, remoteIP string) {
 	// P05a/P05b fix: Strictly validate ClientHello structure & X25519/ML-KEM-768 key_share
 	// BEFORE authenticating or entering Go crypto/tls so corrupted probes never trigger fast local alerts!
 	if !validateClientHelloStructureAndKeyShares(hs) {
+		emitVerdict(WireConnVerdict{AuthMode: "fallback_invalid_ch", SNI: cliSNI, Donor: st.donorAddr})
 		l.zeroParseFallbackSplice(c, rawWire)
 		return
 	}
@@ -440,13 +471,14 @@ func (l *Listener) classifyAndRoute(c net.Conn, remoteIP string) {
 		mode, cliX25519Pub, authUID, authSecret, hasAuthUser, sidFlags = l.authenticateClientHello(hs, sid)
 	}
 	if mode == AuthNone {
+		emitVerdict(WireConnVerdict{AuthMode: "fallback_unauth", SNI: cliSNI, Donor: st.donorAddr})
 		l.zeroParseFallbackSplice(c, rawWire)
 		return
 	}
 
 	// Authenticated Aether-Reality client: tune NoDelay + Linux TCP_NOTSENT_LOWAT (128 KiB) ONLY
 	// (NEVER modify SO_RCVBUF/SO_SNDBUF — preserves JA4T and Linux autotuning!).
-	if tc, ok := c.(*net.TCPConn); ok {
+	if tc := unwrapTCPConn(c); tc != nil {
 		_ = tc.SetNoDelay(true)
 		applyServerTCPNotsentLowat(tc)
 	}
@@ -468,8 +500,19 @@ func (l *Listener) classifyAndRoute(c net.Conn, remoteIP string) {
 
 	// DPI-P0-2 fix: Always emulate real donor handshake RTT (NO <=60ms skip bug!) with natural jitter,
 	// interruptible on Listener.Close() so shutdown is instant.
-	if delay := l.computeEmulatedHandshakeDelay(st, time.Since(hsStart)); delay > 0 {
-		timer := time.NewTimer(delay)
+	emulatedDelay := l.computeEmulatedHandshakeDelay(st, time.Since(hsStart))
+	authLabel := "http"
+	if mode == AuthDirect {
+		authLabel = "direct"
+	}
+	emitVerdict(WireConnVerdict{
+		AuthMode:        authLabel,
+		SNI:             cliSNI,
+		Donor:           st.donorAddr,
+		EmulatedDelayMs: float64(emulatedDelay.Microseconds()) / 1000.0,
+	})
+	if emulatedDelay > 0 {
+		timer := time.NewTimer(emulatedDelay)
 		select {
 		case <-timer.C:
 		case <-l.closed:
@@ -712,7 +755,7 @@ func (l *Listener) zeroParseFallbackSplice(cli net.Conn, peeked []byte) {
 			}
 			if werr != nil {
 				if isTCPResetErr(werr) {
-					if tc, ok := cli.(*net.TCPConn); ok {
+					if tc := unwrapTCPConn(cli); tc != nil {
 						_ = tc.SetLinger(0)
 					}
 				}
@@ -732,13 +775,13 @@ func (l *Listener) zeroParseFallbackSplice(cli net.Conn, peeked []byte) {
 		_, err := io.Copy(wDonor, wCli)
 		if isTCPResetErr(err) {
 			donorReset.Store(true)
-			if tc, ok := cli.(*net.TCPConn); ok {
+			if tc := unwrapTCPConn(cli); tc != nil {
 				_ = tc.SetLinger(0)
 			}
 			_ = cli.Close()
 			return
 		}
-		if tc, ok := donor.(*net.TCPConn); ok {
+		if tc := unwrapTCPConn(donor); tc != nil {
 			_ = tc.CloseWrite()
 		}
 	}()
@@ -767,7 +810,7 @@ func (l *Listener) zeroParseFallbackSplice(cli net.Conn, peeked []byte) {
 				if !spliceClosing.Load() && isTCPResetErr(rerr) {
 					// P01/P07 fix: propagate donor TCP RST to client instead of converting RST -> FIN!
 					donorReset.Store(true)
-					if tc, ok := cli.(*net.TCPConn); ok {
+					if tc := unwrapTCPConn(cli); tc != nil {
 						_ = tc.SetLinger(0)
 					}
 					_ = cli.Close()
@@ -777,7 +820,7 @@ func (l *Listener) zeroParseFallbackSplice(cli net.Conn, peeked []byte) {
 			}
 		}
 		if !donorReset.Load() {
-			if tc, ok := cli.(*net.TCPConn); ok {
+			if tc := unwrapTCPConn(cli); tc != nil {
 				_ = tc.CloseWrite()
 			}
 		}

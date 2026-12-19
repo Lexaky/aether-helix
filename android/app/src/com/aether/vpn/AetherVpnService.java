@@ -94,7 +94,7 @@ public class AetherVpnService extends VpnService {
             final long myGen = sessionGen.incrementAndGet();
             isConnecting = true;
             lastError = "";
-            if (!startForegroundCompat("Подключение к Aether-Helix v7.6...")) {
+            if (!startForegroundCompat("Подключение к Aether-Helix v8.2.2...")) {
                 isConnecting = false;
                 lastError = "Android запретил запуск foreground-сервиса";
                 AetherConfigStore.saveState(getApplicationContext(), false, false, "", "", lastError);
@@ -123,7 +123,7 @@ public class AetherVpnService extends VpnService {
         // for ForegroundServiceStartNotAllowedException (Android 14/15 crash fix).
         final boolean alwaysOn = VpnService.SERVICE_INTERFACE.equals(action);
         final long myGen = sessionGen.incrementAndGet();
-        if (!startForegroundCompat("Восстановление Aether-Helix v7.6...")) {
+        if (!startForegroundCompat("Восстановление Aether-Helix v8.2.2...")) {
             Log.w(TAG, "Background FGS start disallowed by system (alwaysOn=" + alwaysOn + "); stopping cleanly");
             stopSelf(startId);
             return START_NOT_STICKY;
@@ -243,7 +243,7 @@ public class AetherVpnService extends VpnService {
         PendingIntent stopPi = PendingIntent.getService(this, 1, stopIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
         Notification.Builder nb = new Notification.Builder(this, CHANNEL_ID)
-                .setContentTitle("Aether-Helix v7.6")
+                .setContentTitle("Aether-Helix v8.2.2")
                 .setContentText(text)
                 .setSmallIcon(R.drawable.ic_qs_aether)
                 .setCategory(Notification.CATEGORY_SERVICE)
@@ -333,8 +333,9 @@ public class AetherVpnService extends VpnService {
                     ? cfg.optBoolean("udp_relay", AetherConfigStore.DEFAULT_UDP_RELAY)
                     : AetherConfigStore.isUdpRelayEnabled(this);
             cfg.put("udp_relay", udpRelay);
+            cfg.put("net_type", detectCurrentUnderlyingNetType());
 
-            // Step 1: Close any stale TUN and start the Aether-Helix v7.6 engine FIRST over the real
+            // Step 1: Close any stale TUN and start the Aether-Helix v8.2.2 engine FIRST over the real
             // underlying Wi-Fi/LTE network so the initial handshake completes BEFORE tun0 captures routes
             // (eliminating the pre-attach blackhole window that breaks Android NetworkMonitor/Private DNS on Wi-Fi).
             closeInterfaceOnly();
@@ -352,7 +353,7 @@ public class AetherVpnService extends VpnService {
             // Do NOT set setHttpProxy(127.0.0.1:10809): all HTTP/HTTPS/raw TCP flows uniformly through
             // gVisor L3 TUN + DNS/SNI Split Tunneling (avoids ColorOS/Android NetworkMonitor proxy conflicts).
             Builder b = new Builder();
-            b.setSession("Aether-Helix v7.6");
+            b.setSession("Aether-Helix v8.2.2");
             b.setMtu(9000);
             b.addAddress("10.88.0.1", 30);
             b.addRoute("0.0.0.0", 0);
@@ -468,6 +469,26 @@ public class AetherVpnService extends VpnService {
         }
     }
 
+    private String classifyNetworkCaps(NetworkCapabilities caps) {
+        if (caps == null) return "unknown";
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return "wifi";
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) return "cellular";
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) return "ethernet";
+        return "unknown";
+    }
+
+    private String detectCurrentUnderlyingNetType() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            if (cm == null) return "unknown";
+            Network active = cm.getActiveNetwork();
+            if (active == null) return "unknown";
+            return classifyNetworkCaps(cm.getNetworkCapabilities(active));
+        } catch (Exception ignored) {
+            return "unknown";
+        }
+    }
+
     /**
      * M-16: Use registerNetworkCallback with NET_CAPABILITY_INTERNET + NET_CAPABILITY_NOT_VPN
      * so we strictly observe physical underlying Wi-Fi / cellular networks (never the VPN itself),
@@ -494,17 +515,21 @@ public class AetherVpnService extends VpnService {
                     long handle = network.getNetworkHandle();
                     long prev = activeNetworkHandle;
                     activeNetworkHandle = handle;
+                    String netType = "unknown";
+                    try {
+                        netType = classifyNetworkCaps(cm.getNetworkCapabilities(network));
+                    } catch (Exception ignored) {}
                     if (prev == 0L) {
                         if (!initialNetworkSeen) {
                             // Initial active underlying network after VPN start: record only, no spurious handover.
                             initialNetworkSeen = true;
                             return;
                         }
-                        notifyCoreNetworkChange("underlying-network-restored");
+                        notifyCoreNetworkChange("underlying-network-restored", netType);
                         return;
                     }
                     if (handle != prev) {
-                        notifyCoreNetworkChange("underlying-network-switched");
+                        notifyCoreNetworkChange("underlying-network-switched", netType);
                     }
                 }
 
@@ -534,15 +559,20 @@ public class AetherVpnService extends VpnService {
         }
     }
 
-    private void notifyCoreNetworkChange(String reason) {
+    private void notifyCoreNetworkChange(String reason, String netType) {
         if (!isVpnRunning) return;
         long now = System.currentTimeMillis();
         if (now - lastNetworkNotifyMs < 750L) return;
         lastNetworkNotifyMs = now;
-        Log.i(TAG, "Default network transition (" + reason + ") -> triggering fast Helix handover");
+        Log.i(TAG, "Default network transition (" + reason + ", net=" + netType + ") -> triggering fast Helix handover");
+        final String finalReason = reason != null ? reason : "";
+        final String finalNet = netType != null ? netType : "unknown";
         new Thread(() -> {
             try {
-                AetherCoreBridge.httpJson(getApplicationContext(), "POST", "/api/network-change", new JSONObject(), 2500);
+                JSONObject body = new JSONObject();
+                body.put("reason", finalReason);
+                body.put("net_type", finalNet);
+                AetherCoreBridge.httpJson(getApplicationContext(), "POST", "/api/network-change", body, 2500);
             } catch (Exception ignored) {}
         }, "aether-net-handover").start();
     }

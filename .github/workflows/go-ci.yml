@@ -42,6 +42,7 @@ jobs:
           go test -run=^$ -fuzz=FuzzUnmarshalSignedStatement -fuzztime=5s ./pkg/aether/helix_crypto
           go test -run=^$ -fuzz=FuzzParseClientHello -fuzztime=5s ./pkg/aether/reality
           go test -run=^$ -fuzz=FuzzVerifySessionID -fuzztime=5s ./pkg/aether/reality
+          go test -run=^$ -fuzz=FuzzTelemetryTLSParser -fuzztime=5s ./pkg/aether/telemetry
 
       - name: R8 TLSident multi-stack parity matrix & static Windows JA4T gate
         run: |

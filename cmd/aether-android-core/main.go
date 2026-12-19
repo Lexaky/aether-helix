@@ -22,6 +22,7 @@ func main() {
 	apiSock := flag.String("api-sock", "", "Required private Unix domain socket path for JSON control API (chmod 0600, SO_PEERCRED)")
 	tunSock := flag.String("tun-sock", "", "Optional private Unix domain socket path to receive Android VpnService TUN fd via SCM_RIGHTS")
 	cronetSock := flag.String("cronet-sock", "", "Optional private Unix domain socket path for :vpn CronetCarrier bidirectional stream bridge")
+	telemetryDir := flag.String("telemetry-dir", "", "Optional Stage-3 R0 rotating JSONL field telemetry directory")
 	flag.Parse()
 
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
@@ -37,6 +38,13 @@ func main() {
 
 	engine := core.NewClientEngine()
 	engine.SetLowMemoryMode(true)
+	if td := strings.TrimSpace(*telemetryDir); td != "" {
+		if terr := engine.SetTelemetryDir(td, "android", true, true); terr != nil {
+			log.Printf("[WARN] R0 telemetry init failed (%s): %v", td, terr)
+		} else {
+			engine.Logf("R0 полевой сборщик активен -> %s", td)
+		}
+	}
 	tunMgr := newTunManager(engine)
 	if strings.TrimSpace(*tunSock) != "" {
 		if err := tunMgr.StartListener(*tunSock); err != nil {
@@ -64,7 +72,7 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("[Aether Android Core v7.6] Control API listening on unix://%s (0600, SO_PEERCRED uid=%d + AETHER_API_TOKEN)", *apiSock, os.Getuid())
+		log.Printf("[Aether Android Core v8.2.2] Control API listening on unix://%s (0600, SO_PEERCRED uid=%d + AETHER_API_TOKEN)", *apiSock, os.Getuid())
 		if err := srv.Serve(ctrlLn); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("control api serve: %v", err)
 		}
@@ -75,6 +83,7 @@ func main() {
 	<-sig
 	tunMgr.Close()
 	engine.Stop()
+	engine.CloseTelemetry()
 	_ = srv.Close()
 	_ = ctrlLn.Close()
 }

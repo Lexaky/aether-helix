@@ -28,6 +28,7 @@ import (
 	"proto-lab/pkg/aether/netguise_huma"
 	"proto-lab/pkg/aether/netutil"
 	"proto-lab/pkg/aether/reality"
+	"proto-lab/pkg/aether/telemetry"
 	"proto-lab/pkg/aether/udpsidecar"
 	"proto-lab/pkg/aether/xhttp_carrier"
 )
@@ -86,10 +87,11 @@ type EngineStatus struct {
 	HelixSTORMP0     int64        `json:"helix_storm_p0_mirrored,omitempty"`
 	FECSent          int64        `json:"fec_sent,omitempty"`
 	FECRecovered     int64        `json:"fec_recovered,omitempty"`
-	Version          string       `json:"version,omitempty"`
-	LastConnectErr   string       `json:"last_connect_err,omitempty"`
-	LastProbe        *ProbeReport `json:"last_probe,omitempty"`
-	Logs             []string     `json:"logs"`
+	Version          string                    `json:"version,omitempty"`
+	LastConnectErr   string                    `json:"last_connect_err,omitempty"`
+	LastProbe        *ProbeReport              `json:"last_probe,omitempty"`
+	Telemetry        *telemetry.CollectorStats `json:"telemetry,omitempty"`
+	Logs             []string                  `json:"logs"`
 }
 
 type helixDialFlight struct {
@@ -153,9 +155,13 @@ type ClientEngine struct {
 	probeCancelMu sync.Mutex
 	probeSeq      int
 	probeCancels  map[int]context.CancelFunc
-	logMu         sync.Mutex
-	logs          []string
-	Diag          *diag.Recorder
+	logMu                sync.Mutex
+	logs                 []string
+	Diag                 *diag.Recorder
+	telemetryMu          sync.Mutex
+	Telemetry            *telemetry.Collector
+	benignSampler        *telemetry.BenignSampler
+	disableBenignSampler atomic.Bool
 }
 
 func NewClientEngine() *ClientEngine {
@@ -168,6 +174,88 @@ func NewClientEngineWithDiag(diagLogPath string) *ClientEngine {
 	}
 	eng.udpRelayEnabled.Store(true)
 	return eng
+}
+
+// SetTelemetry attaches (or replaces) an R0 field telemetry collector on the client engine.
+func (e *ClientEngine) SetTelemetry(col *telemetry.Collector) {
+	e.telemetryMu.Lock()
+	prev := e.Telemetry
+	e.Telemetry = col
+	e.telemetryMu.Unlock()
+	if prev != nil && prev != col {
+		prev.Close()
+	}
+}
+
+// SetTelemetryDir initializes a bounded daily-rotated R0 field telemetry collector in dir.
+func (e *ClientEngine) SetTelemetryDir(dir, hostRole string, lowMem, groupReadable bool) error {
+	col, err := telemetry.NewCollector(telemetry.Config{
+		Dir:           dir,
+		HostRole:      hostRole,
+		LowMemory:     lowMem,
+		GroupReadable: groupReadable,
+	})
+	if err != nil {
+		return err
+	}
+	e.SetTelemetry(col)
+	return nil
+}
+
+// DisableBenignSampler disables periodic public open-world HTTPS sampling (useful in isolated tests).
+func (e *ClientEngine) DisableBenignSampler(disable bool) {
+	e.disableBenignSampler.Store(disable)
+}
+
+func (e *ClientEngine) getTelemetry() *telemetry.Collector {
+	e.telemetryMu.Lock()
+	col := e.Telemetry
+	e.telemetryMu.Unlock()
+	return col
+}
+
+// CloseTelemetry flushes and closes the attached R0 field telemetry collector.
+func (e *ClientEngine) CloseTelemetry() {
+	e.telemetryMu.Lock()
+	sampler := e.benignSampler
+	e.benignSampler = nil
+	col := e.Telemetry
+	e.Telemetry = nil
+	e.telemetryMu.Unlock()
+	if sampler != nil {
+		sampler.Stop()
+	}
+	if col != nil {
+		col.Close()
+	}
+}
+
+// SetNetworkType updates the client's active physical network tag ("wifi"|"cellular"|"ethernet"|"unknown")
+// for Stage-3 cross-network splits and notifies the open-world benign sampler.
+func (e *ClientEngine) SetNetworkType(netType, reason string) {
+	e.telemetryMu.Lock()
+	col := e.Telemetry
+	sampler := e.benignSampler
+	e.telemetryMu.Unlock()
+	if col == nil {
+		return
+	}
+	prev := col.NetType()
+	next := col.SetNetType(netType)
+	if next != prev || reason != "" {
+		col.RecordEvent(telemetry.DPIEvent{
+			Kind:    "net_change",
+			Carrier: "system",
+			Detail: map[string]any{
+				"prev_net_type": prev,
+				"net_type":      next,
+				"reason":        reason,
+			},
+		})
+	}
+	if sampler != nil && next != prev && next != "unknown" {
+		sampler.NotifyNetworkChange()
+	}
 }
 
 // SetExternalLegDialer registers (or removes when fn==nil) a platform-provided Helix leg dialer
@@ -279,12 +367,36 @@ func (e *ClientEngine) buildRealityDialOptions(cfg Config) (reality.DialOptions,
 	if err != nil {
 		return reality.DialOptions{}, err
 	}
+	var wrapWire func(net.Conn, reality.WireDialInfo) net.Conn
+	if col := e.getTelemetry(); col != nil {
+		stealthProf := NormalizeStealthProfile(cfg.StealthProfile)
+		wrapWire = func(raw net.Conn, info reality.WireDialInfo) net.Conn {
+			carrier := "h2"
+			if info.Direct {
+				carrier = "direct"
+			}
+			return col.WrapConn(raw, telemetry.TapOptions{
+				Meta: telemetry.FlowMeta{
+					Label:      "helix_client",
+					Carrier:    carrier,
+					Profile:    stealthProf,
+					Workload:   "live_vpn",
+					SNI:        info.SNI,
+					DesyncMode: info.DesyncMode,
+					OuterPQ:    info.OuterPQ,
+				},
+				ServerSide: false,
+				KeepSNI:    true,
+			})
+		}
+	}
 	return reality.DialOptions{
 		ServerCertPin:   certPin,
 		ServerStaticPub: spub,
 		ShortID:         shortID,
 		MultiUserAuth:   cfg.MultiUserAuth && shortID != ([8]byte{}),
 		DialContext:     e.getOuterDialer(),
+		WrapWireConn:    wrapWire,
 		DesyncMode:      e.CurrentDesyncMode(),
 		OSProfile:       reality.OSProfileAuto,
 		DisableOuterPQ:  !cfg.OuterPQ || e.forceClassicOuterPQ.Load(),
@@ -472,6 +584,26 @@ func (e *ClientEngine) handleSNITimeoutRotation(failedSNI string, dialErr error)
 
 	e.Logf("ClientHello timed out on sni=%s (possible TSPU SNI blackhole: %v) -> rotating next dial to sni=%s",
 		failedSNI, dialErr, nextSNI)
+	if col := e.getTelemetry(); col != nil {
+		errStr := ""
+		if dialErr != nil {
+			errStr = dialErr.Error()
+		}
+		pq := cfg.OuterPQ && !e.forceClassicOuterPQ.Load()
+		col.RecordEvent(telemetry.DPIEvent{
+			Kind:       "sni_timeout_rotate",
+			Carrier:    "helix",
+			SNI:        failedSNI,
+			DesyncMode: e.CurrentDesyncMode(),
+			OuterPQ:    &pq,
+			ErrClass:   diag.ClassifyError(dialErr),
+			Error:      errStr,
+			Detail: map[string]any{
+				"failed_sni": failedSNI,
+				"next_sni":   nextSNI,
+			},
+		})
+	}
 	if e.Diag != nil {
 		errStr := ""
 		if dialErr != nil {
@@ -522,6 +654,26 @@ func (e *ClientEngine) handleFastTorstEscalation(dialErr error) {
 	nextSNI := e.currentDialSNI(cfg)
 	e.Logf("Fast torst: ClientHello RST/EOF -> escalating next dial to desync=%s (level=%d, sni=%s, err=%v)",
 		mode, next, nextSNI, dialErr)
+	if col := e.getTelemetry(); col != nil {
+		errStr := ""
+		if dialErr != nil {
+			errStr = dialErr.Error()
+		}
+		pq := cfg.OuterPQ && !e.forceClassicOuterPQ.Load()
+		col.RecordEvent(telemetry.DPIEvent{
+			Kind:       "torst_escalate",
+			Carrier:    "helix",
+			SNI:        prevSNI,
+			DesyncMode: mode,
+			OuterPQ:    &pq,
+			ErrClass:   diag.ClassifyError(dialErr),
+			Error:      errStr,
+			Detail: map[string]any{
+				"desync_level": next,
+				"next_sni":     nextSNI,
+			},
+		})
+	}
 	if e.Diag != nil {
 		errStr := ""
 		if dialErr != nil {
@@ -568,6 +720,24 @@ func (e *ClientEngine) handleStallEscalation(legID uint64, carrier string, txByt
 	nextSNI := e.currentDialSNI(cfg)
 	e.Logf("StallBreaker triggered (leg=%d carrier=%s tx=%dB curtain=%v) -> escalating next dial to desync=%s (level=%d, sni=%s)",
 		legID, carrier, txBytes, curtain, mode, next, nextSNI)
+	if col := e.getTelemetry(); col != nil {
+		pq := cfg.OuterPQ && !e.forceClassicOuterPQ.Load()
+		col.RecordEvent(telemetry.DPIEvent{
+			Kind:       "stall_escalate",
+			Carrier:    carrier,
+			SNI:        prevSNI,
+			DesyncMode: mode,
+			OuterPQ:    &pq,
+			TxBytes:    txBytes,
+			ErrClass:   "stall_16kb",
+			Detail: map[string]any{
+				"leg_id":       legID,
+				"curtain":      curtain,
+				"desync_level": next,
+				"next_sni":     nextSNI,
+			},
+		})
+	}
 	if e.Diag != nil {
 		e.Diag.Record(diag.Event{
 			Level:   "warn",
@@ -588,6 +758,12 @@ func (e *ClientEngine) handleStallEscalation(legID uint64, carrier string, txByt
 
 // TriggerNetworkHandover proactively refreshes active Helix legs on mobile Wi-Fi <-> LTE roaming.
 func (e *ClientEngine) TriggerNetworkHandover() {
+	if col := e.getTelemetry(); col != nil {
+		col.RecordEvent(telemetry.DPIEvent{
+			Kind:    "handover",
+			Carrier: "helix",
+		})
+	}
 	e.sessMu.Lock()
 	hs := e.helixSess
 	e.sessMu.Unlock()
@@ -654,8 +830,14 @@ func (e *ClientEngine) Status() EngineStatus {
 		}
 	}
 
+	var telStats *telemetry.CollectorStats
+	if col := e.getTelemetry(); col != nil {
+		stCopy := col.Stats()
+		telStats = &stCopy
+	}
+
 	return EngineStatus{
-		Version:           "8.0.0",
+		Version:           "8.2.2",
 		LastConnectErr:    lastConnErr,
 		Running:           running,
 		ActiveCarrier:     ac,
@@ -694,6 +876,7 @@ func (e *ClientEngine) Status() EngineStatus {
 		FECSent:          fecS,
 		FECRecovered:     fecR,
 		LastProbe:        pr,
+		Telemetry:        telStats,
 		Logs:             logsCopy,
 	}
 }
@@ -939,6 +1122,83 @@ func (e *ClientEngine) Start(cfg Config) error {
 	}
 	go ServeSOCKS5WithUDPContext(runCtx, socksLn, e.DialTarget, socksUDPFn, &e.txBytes, &e.rxBytes, &e.activeConns, e.Logf, obs)
 	go ServeHTTPProxyObservedContext(runCtx, httpLn, e.DialTarget, &e.txBytes, &e.rxBytes, &e.activeConns, e.Logf, obs)
+
+	if col := e.getTelemetry(); col != nil {
+		if col.HostRole() == "pc" {
+			col.SetNetType(telemetry.DetectLocalNetType())
+		}
+		if col.Dir() != "" && !isLoopbackTestHost(cfg.ServerHost) && !e.disableBenignSampler.Load() {
+			osProf := reality.OSProfileAuto
+			if col.HostRole() == "android" {
+				osProf = reality.OSProfileAndroid
+			} else if col.HostRole() == "pc" {
+				osProf = reality.OSProfileDesktop
+			}
+			sampler := telemetry.StartBenignSampler(runCtx, telemetry.BenignSamplerConfig{
+				Collector: col,
+				DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+					if fn := e.getOuterDialer(); fn != nil {
+						return fn(dctx, network, addr)
+					}
+					return netutil.NewNoMPTCPDialer(10 * time.Second).DialContext(dctx, network, addr)
+				},
+				OSProfile: osProf,
+			})
+			e.telemetryMu.Lock()
+			prev := e.benignSampler
+			e.benignSampler = sampler
+			e.telemetryMu.Unlock()
+			if prev != nil {
+				prev.Stop()
+			}
+		}
+		// Periodic 15-minute client health & DPI pressure heartbeat (bound strictly to runCtx).
+		go func(ctx context.Context, col *telemetry.Collector) {
+			emit := func(kind string) {
+				if col.HostRole() == "pc" {
+					col.SetNetType(telemetry.DetectLocalNetType())
+				}
+				var ms runtime.MemStats
+				runtime.ReadMemStats(&ms)
+				st := e.Status()
+				pq := cfg.OuterPQ && !e.forceClassicOuterPQ.Load()
+				col.RecordEvent(telemetry.DPIEvent{
+					Kind:       kind,
+					Carrier:    string(st.ActiveCarrier),
+					SNI:        e.currentDialSNI(cfg),
+					DesyncMode: st.DesyncMode,
+					OuterPQ:    &pq,
+					TxBytes:    st.TxBytes,
+					RxBytes:    st.RxBytes,
+					Detail: map[string]any{
+						"helix_carrier":       st.HelixCarrier,
+						"helix_legs":          st.HelixLegs,
+						"helix_handovers":     st.HelixHandovers,
+						"helix_rotations":     st.HelixRotations,
+						"stall_escalations":   st.StallEscalations,
+						"failovers":           st.Failovers,
+						"udp_fast_path":       st.UDPFastPathActive,
+						"udp_fast_path_rttms": st.UDPFastPathRTTMs,
+						"direct_conns":        st.DirectConns,
+						"total_conns":         st.TotalConns,
+						"goroutines":          runtime.NumGoroutine(),
+						"heap_mb":             float64(ms.HeapAlloc) / (1024.0 * 1024.0),
+					},
+				})
+			}
+			emit("client_started")
+			t := time.NewTicker(15 * time.Minute)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-t.C:
+					emit("health_heartbeat")
+				}
+			}
+		}(runCtx, col)
+	}
 	return nil
 }
 
@@ -964,6 +1224,13 @@ func (e *ClientEngine) stopLocked() {
 
 	if rc != nil {
 		rc()
+	}
+	e.telemetryMu.Lock()
+	sampler := e.benignSampler
+	e.benignSampler = nil
+	e.telemetryMu.Unlock()
+	if sampler != nil {
+		sampler.Stop()
 	}
 	// MEM-P2-1: Cancel any in-flight RunSelfProbe calls immediately on Stop() even if Start() was not called.
 	e.probeCancelMu.Lock()
@@ -1019,6 +1286,18 @@ func (e *ClientEngine) dialRealityConn(ctx context.Context, cfg Config, addr, sn
 			if !rOpts.DisableOuterPQ {
 				if e.forceClassicOuterPQ.CompareAndSwap(false, true) {
 					e.Logf("Outer PQ ClientHello timed out (%v); switching to 1-segment Chrome X25519 + inner HLX9 ML-KEM-768", err)
+					if col := e.getTelemetry(); col != nil {
+						pq := false
+						col.RecordEvent(telemetry.DPIEvent{
+							Kind:       "pq_fallback_classical",
+							Carrier:    "helix",
+							SNI:        sni,
+							DesyncMode: rOpts.DesyncMode,
+							OuterPQ:    &pq,
+							ErrClass:   diag.ClassifyError(err),
+							Error:      err.Error(),
+						})
+					}
 				}
 			} else {
 				e.handleSNITimeoutRotation(sni, err)
@@ -1819,6 +2098,24 @@ func (e *ClientEngine) DialDirectContext(ctx context.Context, target string) (io
 	e.directConns.Add(1)
 	if e.Diag != nil {
 		e.Diag.Record(diag.Event{Carrier: "direct", Kind: "stream_ok", Target: target, DurationMs: durMs})
+	}
+	// Stage 3 R0: Passively capture anonymized TLS record shapes on direct Split-Tunnel HTTPS flows
+	// (KeepSNI=false -> ZERO user browsing domains/URLs ever written; non-TLS silently dropped).
+	if col := e.getTelemetry(); col != nil {
+		if _, port, perr := net.SplitHostPort(target); perr == nil && (port == "443" || port == "8443") {
+			return col.WrapConn(conn, telemetry.TapOptions{
+				Meta: telemetry.FlowMeta{
+					Label:         "benign_direct",
+					Carrier:       "direct_tls",
+					Profile:       "benign",
+					Workload:      "real_direct",
+					ControlSource: "split_direct",
+				},
+				ServerSide: false,
+				KeepSNI:    false,
+				DropNonTLS: true,
+			}), nil
+		}
 	}
 	return conn, nil
 }

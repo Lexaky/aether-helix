@@ -80,6 +80,18 @@ func dialRealitySpec(ctx context.Context, addr, sni, psk string, direct bool, sp
 		// Overriding SO_RCVBUF/SO_SNDBUF distorts Windows TCP initial window (JA4T) and disables Linux autotuning.
 	}
 
+	if opts.WrapWireConn != nil {
+		if wrapped := opts.WrapWireConn(raw, WireDialInfo{
+			Addr:       addr,
+			SNI:        sni,
+			Direct:     direct,
+			DesyncMode: opts.DesyncMode,
+			OuterPQ:    !opts.DisableOuterPQ,
+		}); wrapped != nil {
+			raw = wrapped
+		}
+	}
+
 	// Optional userspace no-root desync (strictly for --auto=torst / StallBreaker fallback).
 	wireConn := NewDesyncConn(raw, opts.DesyncMode, opts.DesyncSplitBytes, opts.DesyncSplitDelay)
 

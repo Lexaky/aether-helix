@@ -1240,7 +1240,7 @@ func (m tuiModel) renderHeader(w int) string {
 			stateBadge = lipgloss.NewStyle().Foreground(colOK).Background(colOKBg).Bold(true).Padding(0, 1).Render(lbl)
 		}
 	}
-	title := lipgloss.NewStyle().Foreground(colText).Bold(true).Render("AETHER-HELIX v8.0")
+	title := lipgloss.NewStyle().Foreground(colText).Bold(true).Render("AETHER-HELIX v8.2.2")
 	leftTop := fmt.Sprintf("%s %s  %s", dot, title, stateBadge)
 
 	rightTop := ""
@@ -1354,6 +1354,12 @@ func (m tuiModel) renderOverview(w, h int) string {
 		fmt.Sprintf("%s %s", kStyle.Render("Потоки:  "),
 			vStyle.Render(fmt.Sprintf("Акт:%d  Всего:%d  Direct:%d  UDP:%d  FO:%d",
 				m.status.ActiveConns, m.status.TotalConns, m.status.DirectConns, m.status.UDPActiveSessions, m.status.Failovers))),
+	}
+	if ts := m.status.Telemetry; ts != nil && ts.Enabled {
+		leftLines = append(leftLines, fmt.Sprintf("%s %s",
+			kStyle.Render("R0 Сбор: "),
+			lipgloss.NewStyle().Foreground(colOK).Render(fmt.Sprintf("ON (%s)  Helix:%d  Фон:%d  Соб:%d  %s",
+				ts.NetType, ts.HelixFlows, ts.BenignProbeFlows+ts.BenignDirectFlows, ts.EventsWritten, fmtBytes(ts.DiskBytes)))))
 	}
 
 	tunTxt := boolPill(m.tunActive, "ON (WinTun MTU 9000)", "OFF [t]")
@@ -1583,6 +1589,16 @@ func (m tuiModel) renderDiag(w, h int) string {
 	}
 
 	// Per-carrier table
+	if ts := m.status.Telemetry; ts != nil && ts.Enabled {
+		lines = append(lines,
+			"",
+			lipgloss.NewStyle().Foreground(colOK).Bold(true).Render("R0 ПОЛЕВОЙ СБОРЩИК ДАННЫХ (ЭТАП 3)"),
+			fmt.Sprintf("Папка: %s  |  Сеть: %s  |  День UTC: %s  |  Диск: %s (%d ф.)",
+				ts.Dir, ts.NetType, ts.DayUTC, fmtBytes(ts.DiskBytes), ts.FileCount),
+			fmt.Sprintf("Трассы: всего=%d (Helix=%d, OpenWorld=%d, DirectTLS=%d)  |  DPI-события=%d  |  Сбросы=%d",
+				ts.TracesWritten, ts.HelixFlows, ts.BenignProbeFlows, ts.BenignDirectFlows, ts.EventsWritten, ts.Dropped),
+		)
+	}
 	lines = append(lines, "", lipgloss.NewStyle().Foreground(colAccent).Bold(true).Render("ТЕЛЕМЕТРИЯ ПО НОСИТЕЛЯМ"))
 	lines = append(lines, lipgloss.NewStyle().Foreground(colMuted).Render(
 		fmt.Sprintf("%-8s %-10s %-11s %-7s %-11s %-8s %-17s %s",

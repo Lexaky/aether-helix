@@ -53,7 +53,7 @@ public class MainActivity extends Activity {
 
     private static final String[] CARRIER_KEYS = {"auto", "helix", "anytls", "obscura", "huma", "masque"};
     private static final String[] CARRIER_LABELS = {
-            "AUTO — Aether-Helix v8.0 (HLX9 + Multi-Node Failover + UDP Fast-Path + gVisor)",
+            "AUTO — Aether-Helix v8.2.2 (HLXA PQ-FS + R5 Chain + R8 Parity + R0 Telemetry)",
             "HELIX — v7.5 Direct + H2Connect + Cronet + MultiPath + cmdDATAGRAM",
             "ANYTLS — AnyTLS v2 (Reality Chrome 133+ + PaddingScheme)",
             "OBSCURA — Obscura-FEC UDP (опциональный режим)",
@@ -247,7 +247,7 @@ public class MainActivity extends Activity {
 
         // Title header
         TextView title = new TextView(this);
-        title.setText("Aether-Helix v8.0");
+        title.setText("Aether-Helix v8.2.2");
         title.setTextColor(Color.parseColor("#F8FAFC"));
         title.setTextSize(22);
         title.setTypeface(Typeface.DEFAULT_BOLD);
@@ -1071,15 +1071,27 @@ public class MainActivity extends Activity {
         long directConns = st.optLong("direct_conns", 0);
         boolean udpOn = st.optBoolean("udp_relay", true);
         String activeDesync = st.optString("desync_mode", "");
+        String telLine = "";
+        JSONObject tel = st.optJSONObject("telemetry");
+        if (tel != null && tel.optBoolean("enabled", false)) {
+            long tHelix = tel.optLong("helix_flows", 0);
+            long tBenign = tel.optLong("benign_probe_flows", 0) + tel.optLong("benign_direct_flows", 0);
+            long tEvents = tel.optLong("events_written", 0);
+            long tDisk = tel.optLong("disk_bytes", 0);
+            String tNet = tel.optString("net_type", "unknown");
+            telLine = String.format("\nR0 Сбор: ON (%s) | Helix: %d | Фон: %d | Соб: %d | %s",
+                    tNet, tHelix, tBenign, tEvents, fmtBytes(tDisk));
+        }
         tvStats.setText(String.format(
-                "TX: %s | RX: %s | Conns: %d%s | Legs: %d | 0-RTT: %d | Rot: %d | HO: %d | Up: %ds | TUN: %s%s%s%s",
+                "TX: %s | RX: %s | Conns: %d%s | Legs: %d | 0-RTT: %d | Rot: %d | HO: %d | Up: %ds | TUN: %s%s%s%s%s",
                 fmtBytes(tx), fmtBytes(rx), ac,
                 splitOn ? (" | Split Direct: " + directConns) : "",
                 legs, z0, rot, ho, up,
                 tun ? (tunStack + " ON") : "OFF",
                 udpOn ? " | UDP" : "",
                 activeDesync.isEmpty() ? "" : (" | Desync:" + activeDesync),
-                cronetReady ? " | Cronet" : ""
+                cronetReady ? " | Cronet" : "",
+                telLine
         ));
 
         JSONArray logs = st.optJSONArray("logs");

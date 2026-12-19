@@ -760,6 +760,13 @@ func (l *Listener) reportDonorFailure(donorAddr string, err error) {
 	if l.donors == nil || l.isClosing() {
 		return
 	}
+	if l.opts.OnDonorEvent != nil {
+		errMsg := ""
+		if err != nil {
+			errMsg = err.Error()
+		}
+		l.opts.OnDonorEvent("vps_donor_failure", donorAddr, errMsg)
+	}
 	if l.donors.RecordFailure(donorAddr, err) {
 		select {
 		case l.rotateCh <- struct{}{}:
@@ -814,6 +821,9 @@ func (l *Listener) applyDonorUpdateLocked(cur *listenerState, nextAddr, nextSNI 
 		select {
 		case l.refillCh <- struct{}{}:
 		default:
+		}
+		if l.opts.OnDonorEvent != nil {
+			l.opts.OnDonorEvent("vps_donor_rotate", nextAddr, reason+" from="+cur.donorAddr)
 		}
 		if l.diagRec != nil {
 			l.diagRec.Record(diag.Event{

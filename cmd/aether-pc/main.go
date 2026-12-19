@@ -415,21 +415,25 @@ func (a *AppState) Shutdown() {
 	a.lifecycleMu.Lock()
 	defer a.lifecycleMu.Unlock()
 	a.disconnectLocked()
-	if a.engine != nil && a.engine.Diag != nil {
-		a.engine.Diag.Close()
+	if a.engine != nil {
+		a.engine.CloseTelemetry()
+		if a.engine.Diag != nil {
+			a.engine.Diag.Close()
+		}
 	}
 }
 
 func main() {
 	uriFlag := flag.String("uri", "", "Импортировать aether:// URI и сразу подключиться")
 	cfgFile := flag.String("config", "", "Путь к aether-config.json (по умолчанию рядом с exe)")
+	telemetryDirFlag := flag.String("telemetry-dir", "auto", "Папка R0-сборщика полевых трасс ('auto' = <dir>/telemetry, 'off' = выкл)")
 	autoConnect := flag.Bool("connect", false, "Автоматически подключиться при старте")
 	enableTun := flag.Bool("tun", false, "Включить Windows L3 TUN при старте (требуются права Администратора)")
 	enableSysProxy := flag.Bool("sysproxy", false, "Включить Windows System Proxy при старте")
 	headless := flag.Bool("headless", false, "Запуск без TUI (фоновый консольный режим)")
 	flag.Parse()
 
-	initWindowsConsole("Aether-Helix v7.6 — Stealth Client")
+	initWindowsConsole("Aether-Helix v8.2.2 — Stealth Client")
 
 	exePath, _ := os.Executable()
 	cfgPath := *cfgFile
@@ -439,6 +443,19 @@ func main() {
 
 	diagPath := filepath.Join(filepath.Dir(cfgPath), "aether-pc-diag.jsonl")
 	eng := core.NewClientEngineWithDiag(diagPath)
+	telDir := strings.TrimSpace(*telemetryDirFlag)
+	if strings.EqualFold(telDir, "auto") {
+		telDir = filepath.Join(filepath.Dir(cfgPath), "telemetry")
+	} else if strings.EqualFold(telDir, "off") || strings.EqualFold(telDir, "none") {
+		telDir = ""
+	}
+	if telDir != "" {
+		if terr := eng.SetTelemetryDir(telDir, "pc", false, false); terr != nil {
+			eng.Logf("WARN: R0 telemetry init failed (%s): %v", telDir, terr)
+		} else {
+			eng.Logf("R0 полевой сборщик активен -> %s", telDir)
+		}
+	}
 	app := newAppState(cfgPath, eng)
 	defer app.Shutdown()
 	app.loadConfig()
@@ -491,7 +508,7 @@ func main() {
 			log.Println(startupNotice)
 		}
 		c := app.Config()
-		log.Printf("Aether-Helix v7.6 headless | server=%s:%d | SOCKS5=%s | HTTP=%s | TUN=%v | Split=%v | UDP=%v",
+		log.Printf("Aether-Helix v8.2.2 headless | server=%s:%d | SOCKS5=%s | HTTP=%s | TUN=%v | Split=%v | UDP=%v",
 			c.ServerHost, c.TCPPort, c.SocksAddr, c.HTTPAddr, app.tun().Active(), c.SplitTunnel, c.UDPRelay)
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)

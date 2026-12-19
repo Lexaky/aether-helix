@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"sync/atomic"
 
 	"proto-lab/pkg/aether/core"
+	"proto-lab/pkg/aether/telemetry"
 )
 
 const (
@@ -172,10 +174,21 @@ func newControlMux(engine *core.ClientEngine, tunMgr tunController, cronet *cron
 			writeJSONError(w, http.StatusMethodNotAllowed, "POST only")
 			return
 		}
-		cfg := core.Config{UDPRelay: true}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&cfg); err != nil {
+		rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
+		}
+		cfg := core.Config{UDPRelay: true}
+		if err := json.Unmarshal(rawBody, &cfg); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		var netMeta struct {
+			NetType string `json:"net_type"`
+		}
+		if json.Unmarshal(rawBody, &netMeta) == nil && strings.TrimSpace(netMeta.NetType) != "" {
+			engine.SetNetworkType(netMeta.NetType, "vpn_start")
 		}
 		applyAndroidConfigDefaults(&cfg)
 		if err := engine.Start(cfg); err != nil {
@@ -197,18 +210,43 @@ func newControlMux(engine *core.ClientEngine, tunMgr tunController, cronet *cron
 		_ = json.NewEncoder(w).Encode(engine.Status())
 	})
 
-	// Android Wi-Fi <-> LTE roaming hook: resets non-blocking DNS pool, purges sing-tun NAT,
-	// and proactively spins up a fresh Helix leg without waiting for TCP timeout.
+	// Android Wi-Fi <-> LTE roaming hook: updates R0 net_type, resets non-blocking DNS pool,
+	// purges sing-tun NAT, and proactively spins up a fresh Helix leg without waiting for TCP timeout.
 	mux.HandleFunc("/api/network-change", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			writeJSONError(w, http.StatusMethodNotAllowed, "POST only")
 			return
+		}
+		var req struct {
+			NetType string `json:"net_type"`
+			Reason  string `json:"reason"`
+		}
+		if r.Body != nil {
+			_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req)
+		}
+		if strings.TrimSpace(req.NetType) != "" {
+			engine.SetNetworkType(req.NetType, req.Reason)
 		}
 		tunMgr.ResetDNSConn()
 		tunMgr.ResetNetwork()
 		engine.TriggerNetworkHandover()
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+
+	mux.HandleFunc("/api/telemetry/stats", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeJSONError(w, http.StatusMethodNotAllowed, "GET only")
+			return
+		}
+		var st telemetry.CollectorStats
+		if engine.Telemetry != nil {
+			st = engine.Telemetry.Stats()
+		} else {
+			st = telemetry.CollectorStats{Enabled: false, Version: telemetry.Version}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(st)
 	})
 
 	mux.HandleFunc("/api/probe", func(w http.ResponseWriter, r *http.Request) {

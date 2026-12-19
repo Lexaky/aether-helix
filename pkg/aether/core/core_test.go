@@ -879,7 +879,7 @@ func TestEndToEndServerAndClientEngineHelixV7(t *testing.T) {
 			time.Sleep(80 * time.Millisecond)
 
 			status := eng.Status()
-			if !status.Running || status.Version != "8.0.0" || status.StealthProfile != profile {
+			if !status.Running || status.Version != "8.2.2" || status.StealthProfile != profile {
 				t.Fatalf("unexpected status: %+v", status)
 			}
 		})

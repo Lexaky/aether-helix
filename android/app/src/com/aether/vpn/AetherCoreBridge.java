@@ -57,6 +57,32 @@ public final class AetherCoreBridge {
         return new File(ctx.getNoBackupFilesDir(), CRONET_SOCK_NAME).getAbsolutePath();
     }
 
+    /**
+     * Stage-3 R0 field telemetry directory: prefers app-specific external files dir
+     * (/sdcard/Android/data/com.aether.vpn/files/telemetry — zero runtime permissions needed,
+     * directly pullable via `adb pull`), falling back to internal no-backup dir if unmounted.
+     */
+    public static String getTelemetryDirPath(Context ctx) {
+        try {
+            File ext = ctx.getExternalFilesDir("telemetry");
+            if (ext != null) {
+                if (!ext.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    ext.mkdirs();
+                }
+                if (ext.exists() && ext.isDirectory()) {
+                    return ext.getAbsolutePath();
+                }
+            }
+        } catch (Throwable ignored) {}
+        File fallback = new File(ctx.getNoBackupFilesDir(), "telemetry");
+        if (!fallback.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            fallback.mkdirs();
+        }
+        return fallback.getAbsolutePath();
+    }
+
     private static File getTokenFile(Context ctx) {
         return new File(ctx.getNoBackupFilesDir(), TOKEN_FILE_NAME);
     }
@@ -151,6 +177,7 @@ public final class AetherCoreBridge {
             String apiSock = getApiSockPath(ctx);
             String tunSock = getTunSockPath(ctx);
             String cronetSock = getCronetSockPath(ctx);
+            String telemetryDir = getTelemetryDirPath(ctx);
 
             // Start native Android 14+ Cronet bridge inside :vpn before core connects.
             if (CronetCarrier.isNativeCronetAvailable()) {
@@ -162,7 +189,8 @@ public final class AetherCoreBridge {
                     bin,
                     "-api-sock", apiSock,
                     "-tun-sock", tunSock,
-                    "-cronet-sock", cronetSock
+                    "-cronet-sock", cronetSock,
+                    "-telemetry-dir", telemetryDir
             );
             pb.environment().put("AETHER_API_TOKEN", token);
             pb.environment().put("GOMEMLIMIT", "48MiB");
