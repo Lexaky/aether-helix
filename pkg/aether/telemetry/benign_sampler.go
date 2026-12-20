@@ -3,11 +3,14 @@ package telemetry
 import (
 	"context"
 	"crypto/rand"
+	"crypto/x509"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -313,6 +316,7 @@ func (s *BenignSampler) probeTarget(tgt BenignTarget) {
 	}
 	uconn := utls.UClient(tapped, &utls.Config{
 		ServerName:         tgt.Host,
+		RootCAs:            platformRootCAs(),
 		InsecureSkipVerify: s.cfg.InsecureSkipVerify,
 		NextProtos:         []string{"h2", "http/1.1"},
 	}, utls.HelloCustom)
@@ -440,6 +444,50 @@ func (s *BenignSampler) resolveDialAddr(ctx context.Context, addr string) (strin
 		lastErr = fmt.Errorf("no IPv4 address for %s", host)
 	}
 	return "", lastErr
+}
+
+var (
+	platformRootsOnce sync.Once
+	platformRootsPool *x509.CertPool
+)
+
+// platformRootCAs loads the OS system cert pool plus Android's official Conscrypt/system CA directories
+// (/apex/com.android.conscrypt/cacerts on Android 14+, /system/etc/security/cacerts on Android 8-13),
+// which Go's GOOS=linux crypto/x509 does not scan automatically under CGO_ENABLED=0.
+func platformRootCAs() *x509.CertPool {
+	platformRootsOnce.Do(func() {
+		pool, err := x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		if runtime.GOOS == "linux" {
+			loadCACertDir(pool, "/apex/com.android.conscrypt/cacerts")
+			loadCACertDir(pool, "/system/etc/security/cacerts")
+		}
+		platformRootsPool = pool
+	})
+	return platformRootsPool
+}
+
+func loadCACertDir(pool *x509.CertPool, dir string) int {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	loaded := 0
+	for _, de := range entries {
+		if de.IsDir() {
+			continue
+		}
+		data, rerr := os.ReadFile(filepath.Join(dir, de.Name()))
+		if rerr != nil || len(data) == 0 {
+			continue
+		}
+		if pool.AppendCertsFromPEM(data) {
+			loaded++
+		}
+	}
+	return loaded
 }
 
 func (s *BenignSampler) recordProbeErr(tgt BenignTarget, t0 time.Time, stage string, err error) {
