@@ -400,6 +400,73 @@ func TestBenignSamplerLocalH2AndZeroGoroutineLeak(t *testing.T) {
 	}
 }
 
+func TestBenignSamplerPureGoDNSFallback(t *testing.T) {
+	// Start a tiny local UDP DNS responder that replies 127.0.0.1 to any A query (simulates Android pure-Go DNS).
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("udp dns listen: %v", err)
+	}
+	defer pc.Close()
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			n, addr, rerr := pc.ReadFrom(buf)
+			if rerr != nil {
+				return
+			}
+			if n < 12 {
+				continue
+			}
+			// Build minimal valid DNS A response echoing question + 127.0.0.1 answer pointer (0xc00c)
+			qEnd := 12
+			for qEnd < n && buf[qEnd] != 0 {
+				qEnd += int(buf[qEnd]) + 1
+			}
+			if qEnd+5 > n {
+				continue
+			}
+			qEnd += 5
+			resp := make([]byte, 0, qEnd+16)
+			resp = append(resp, buf[:qEnd]...)
+			resp[2] = 0x81 // QR=1, RD=1
+			resp[3] = 0x80 // RA=1, RCODE=0
+			resp[6], resp[7] = 0x00, 0x01 // ANCOUNT=1
+			resp[8], resp[9], resp[10], resp[11] = 0, 0, 0, 0
+			// Answer: NAME=0xc00c, TYPE=A(1), CLASS=IN(1), TTL=60, RDLENGTH=4, RDATA=127.0.0.1
+			resp = append(resp, 0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04, 127, 0, 0, 1)
+			_, _ = pc.WriteTo(resp, addr)
+		}
+	}()
+
+	dir := t.TempDir()
+	col, err := NewCollector(Config{Dir: dir, HostRole: "android", NetType: "cellular", LowMemory: true})
+	if err != nil {
+		t.Fatalf("collector: %v", err)
+	}
+	defer col.Close()
+
+	s := &BenignSampler{
+		cfg: BenignSamplerConfig{
+			Collector:  col,
+			DNSServers: []string{pc.LocalAddr().String()},
+		},
+		dnsCache: make(map[string]dnsCacheEntry),
+	}
+	got, err := s.resolveDialAddr(context.Background(), "android-dns-test.invalid:443")
+	if err != nil {
+		t.Fatalf("resolveDialAddr failed: %v", err)
+	}
+	if got != "127.0.0.1:443" {
+		t.Fatalf("expected 127.0.0.1:443, got %q", got)
+	}
+	// Second call must hit 10-minute cache even after closing DNS server!
+	_ = pc.Close()
+	got2, err := s.resolveDialAddr(context.Background(), "android-dns-test.invalid:443")
+	if err != nil || got2 != "127.0.0.1:443" {
+		t.Fatalf("expected cached 127.0.0.1:443, got %q err=%v", got2, err)
+	}
+}
+
 func FuzzTelemetryTLSParser(f *testing.F) {
 	f.Add([]byte{0x16, 0x03, 0x01, 0x00, 0x05, 0x01, 0x00, 0x00, 0x01, 0x00})
 	f.Add([]byte{0x17, 0x03, 0x03, 0x00, 0x04, 0xaa, 0xbb, 0xcc, 0xdd})

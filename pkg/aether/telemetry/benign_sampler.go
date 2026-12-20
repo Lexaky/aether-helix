@@ -8,6 +8,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -29,34 +31,48 @@ type BenignTarget struct {
 }
 
 // DefaultBenignTargets spans diverse real TLS 1.3 CDNs/stacks (Fastly, GitHub, Wikimedia,
-// Cloudflare, Go/Google, Mozilla, Kernel, ArchLinux, Netlify, Figma, Kubernetes, arXiv)
-// while keeping total daily transfer under ~8 MB/day.
+// Cloudflare, Go/Google, Mozilla, Kernel, ArchLinux, Netlify, JetBrains, Habr, Python)
+// while keeping total daily transfer under ~10 MB/day.
 var DefaultBenignTargets = []BenignTarget{
 	{Host: "github.com", Path: "/robots.txt", Workload: "small_get", MaxBytes: 16 << 10},
-	{Host: "en.wikipedia.org", Path: "/robots.txt", Workload: "small_get", MaxBytes: 32 << 10},
 	{Host: "www.mozilla.org", Path: "/robots.txt", Workload: "small_get", MaxBytes: 16 << 10},
 	{Host: "www.kernel.org", Path: "/robots.txt", Workload: "small_get", MaxBytes: 16 << 10},
 	{Host: "go.dev", Path: "/robots.txt", Workload: "small_get", MaxBytes: 16 << 10},
 	{Host: "www.archlinux.org", Path: "/robots.txt", Workload: "small_get", MaxBytes: 16 << 10},
 	{Host: "www.netlify.com", Path: "/robots.txt", Workload: "small_get", MaxBytes: 16 << 10},
-	{Host: "www.figma.com", Path: "/robots.txt", Workload: "small_get", MaxBytes: 16 << 10},
+	{Host: "www.jetbrains.com", Path: "/robots.txt", Workload: "small_get", MaxBytes: 16 << 10},
 	{Host: "www.kubernetes.io", Path: "/robots.txt", Workload: "small_get", MaxBytes: 16 << 10},
-	{Host: "arxiv.org", Path: "/robots.txt", Workload: "small_get", MaxBytes: 16 << 10},
+	{Host: "habr.com", Path: "/robots.txt", Workload: "small_get", MaxBytes: 16 << 10},
+	{Host: "www.rbc.ru", Path: "/robots.txt", Workload: "small_get", MaxBytes: 16 << 10},
 	{Host: "www.python.org", Path: "/", Workload: "web_html", MaxBytes: 64 << 10},
 	{Host: "www.fastly.com", Path: "/", Workload: "medium_get", MaxBytes: 64 << 10},
+}
+
+// defaultPublicDNSServers provides fallback resolvers for CGO_ENABLED=0 Android builds
+// where /etc/resolv.conf does not exist and Go's default stub hits [::1]:53.
+var defaultPublicDNSServers = []string{
+	"77.88.8.8:53",
+	"8.8.8.8:53",
+	"1.1.1.1:53",
 }
 
 // BenignSamplerConfig configures periodic background open-world benign HTTPS sampling.
 type BenignSamplerConfig struct {
 	Collector          *Collector
 	Targets            []BenignTarget
+	DNSServers         []string                                                          // Optional fallback DNS servers (default: 77.88.8.8:53, 8.8.8.8:53, 1.1.1.1:53)
 	DialContext        func(ctx context.Context, network, addr string) (net.Conn, error) // Physical NIC / non-TUN dialer
 	OSProfile          string                                                            // "auto" | "desktop" | "android"
-	InitialDelay       time.Duration                                                     // Default 30s after VPN connect
-	Interval           time.Duration                                                     // Default 25m
+	InitialDelay       time.Duration                                                     // Default 15s after VPN connect
+	Interval           time.Duration                                                     // Default 15m
 	TargetsPerBurst    int                                                               // Default 3
 	PerTargetTimeout   time.Duration                                                     // Default 10s
 	InsecureSkipVerify bool                                                              // ONLY for local loopback unit tests
+}
+
+type dnsCacheEntry struct {
+	ip      string
+	expires time.Time
 }
 
 // BenignSampler periodically fetches tiny public HTTPS resources using the exact same
@@ -69,6 +85,9 @@ type BenignSampler struct {
 	wg     sync.WaitGroup
 
 	netCh chan struct{}
+
+	dnsMu    sync.Mutex
+	dnsCache map[string]dnsCacheEntry
 }
 
 // StartBenignSampler starts the background sampler (no-op if Collector is nil or disabled).
@@ -79,11 +98,14 @@ func StartBenignSampler(parent context.Context, cfg BenignSamplerConfig) *Benign
 	if len(cfg.Targets) == 0 {
 		cfg.Targets = append([]BenignTarget(nil), DefaultBenignTargets...)
 	}
+	if len(cfg.DNSServers) == 0 {
+		cfg.DNSServers = append([]string(nil), defaultPublicDNSServers...)
+	}
 	if cfg.InitialDelay <= 0 {
-		cfg.InitialDelay = 30 * time.Second
+		cfg.InitialDelay = 15 * time.Second
 	}
 	if cfg.Interval <= 0 {
-		cfg.Interval = 25 * time.Minute
+		cfg.Interval = 15 * time.Minute
 	}
 	if cfg.TargetsPerBurst <= 0 {
 		cfg.TargetsPerBurst = 3
@@ -96,10 +118,11 @@ func StartBenignSampler(parent context.Context, cfg BenignSamplerConfig) *Benign
 	}
 	ctx, cancel := context.WithCancel(parent)
 	s := &BenignSampler{
-		cfg:    cfg,
-		ctx:    ctx,
-		cancel: cancel,
-		netCh:  make(chan struct{}, 1),
+		cfg:      cfg,
+		ctx:      ctx,
+		cancel:   cancel,
+		netCh:    make(chan struct{}, 1),
+		dnsCache: make(map[string]dnsCacheEntry, 16),
 	}
 	s.wg.Add(1)
 	go s.loop()
@@ -233,9 +256,15 @@ func (s *BenignSampler) probeTarget(tgt BenignTarget) {
 	ctx, cancel := context.WithTimeout(s.ctx, s.cfg.PerTargetTimeout)
 	defer cancel()
 
+	t0 := time.Now()
 	addr := tgt.Addr
 	if addr == "" {
 		addr = net.JoinHostPort(tgt.Host, "443")
+	}
+	dialAddr, rerr := s.resolveDialAddr(ctx, addr)
+	if rerr != nil {
+		s.recordProbeErr(tgt, t0, "dns_resolve", rerr)
+		return
 	}
 	path := tgt.Path
 	if path == "" {
@@ -246,14 +275,13 @@ func (s *BenignSampler) probeTarget(tgt BenignTarget) {
 		maxBytes = 32 << 10
 	}
 
-	t0 := time.Now()
 	var raw net.Conn
 	var err error
 	if s.cfg.DialContext != nil {
-		raw, err = s.cfg.DialContext(ctx, "tcp", addr)
+		raw, err = s.cfg.DialContext(ctx, "tcp", dialAddr)
 	} else {
 		d := netutil.NewNoMPTCPDialer(s.cfg.PerTargetTimeout)
-		raw, err = d.DialContext(ctx, "tcp", addr)
+		raw, err = d.DialContext(ctx, "tcp", dialAddr)
 	}
 	if err != nil {
 		s.recordProbeErr(tgt, t0, "tcp_dial", err)
@@ -340,6 +368,78 @@ func (s *BenignSampler) probeTarget(tgt BenignTarget) {
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxBytes))
+}
+
+func (s *BenignSampler) resolveDialAddr(ctx context.Context, addr string) (string, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr, nil
+	}
+	if ip := net.ParseIP(host); ip != nil || strings.EqualFold(host, "localhost") {
+		return addr, nil
+	}
+
+	s.dnsMu.Lock()
+	if ent, ok := s.dnsCache[host]; ok && time.Now().Before(ent.expires) {
+		s.dnsMu.Unlock()
+		return net.JoinHostPort(ent.ip, port), nil
+	}
+	s.dnsMu.Unlock()
+
+	cacheAndReturn := func(ip string) (string, error) {
+		s.dnsMu.Lock()
+		if len(s.dnsCache) > 64 {
+			clear(s.dnsCache)
+		}
+		s.dnsCache[host] = dnsCacheEntry{ip: ip, expires: time.Now().Add(10 * time.Minute)}
+		s.dnsMu.Unlock()
+		return net.JoinHostPort(ip, port), nil
+	}
+
+	// On desktop/non-Android platforms, try the OS resolver first (respects local DNS/ISP).
+	// On Android (CGO_ENABLED=0 Linux without /etc/resolv.conf), net.DefaultResolver hits [::1]:53,
+	// so go straight to pure-Go UDP/TCP public resolvers (77.88.8.8 -> 8.8.8.8 -> 1.1.1.1).
+	useSystemFirst := runtime.GOOS != "linux" || (s.cfg.Collector != nil && s.cfg.Collector.HostRole() != "android")
+	if useSystemFirst {
+		rctx, rcancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		ips, lerr := net.DefaultResolver.LookupIP(rctx, "ip4", host)
+		rcancel()
+		if lerr == nil && len(ips) > 0 {
+			return cacheAndReturn(ips[0].String())
+		}
+	}
+
+	var lastErr error
+	for _, dnsSrv := range s.cfg.DNSServers {
+		for _, proto := range []string{"udp", "tcp"} {
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			srv := dnsSrv
+			netProto := proto
+			res := &net.Resolver{
+				PreferGo: true,
+				Dial: func(dctx context.Context, _, _ string) (net.Conn, error) {
+					if netProto == "tcp" && s.cfg.DialContext != nil {
+						return s.cfg.DialContext(dctx, "tcp", srv)
+					}
+					d := netutil.NewNoMPTCPDialer(2 * time.Second)
+					return d.DialContext(dctx, netProto, srv)
+				},
+			}
+			qctx, qcancel := context.WithTimeout(ctx, 2*time.Second)
+			ips, lerr := res.LookupIP(qctx, "ip4", host)
+			qcancel()
+			if lerr == nil && len(ips) > 0 {
+				return cacheAndReturn(ips[0].String())
+			}
+			lastErr = lerr
+		}
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no IPv4 address for %s", host)
+	}
+	return "", lastErr
 }
 
 func (s *BenignSampler) recordProbeErr(tgt BenignTarget, t0 time.Time, stage string, err error) {
