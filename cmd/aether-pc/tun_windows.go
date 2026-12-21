@@ -112,6 +112,26 @@ type winPhysicalIfState struct {
 	ifMon    tun.DefaultInterfaceMonitor
 	ifFinder *control.DefaultInterfaceFinder
 	stackCtx context.Context
+
+	mu       sync.Mutex
+	lastName string
+	lastIdx  int
+}
+
+func (s *winPhysicalIfState) remember(name string, idx int) {
+	if idx <= 0 || name == "" || strings.EqualFold(name, winTunName) {
+		return
+	}
+	s.mu.Lock()
+	s.lastName = name
+	s.lastIdx = idx
+	s.mu.Unlock()
+}
+
+func (s *winPhysicalIfState) last() (string, int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastName, s.lastIdx
 }
 
 type winTunFactory struct {
@@ -353,7 +373,11 @@ func (m *tunManager) Start(cfg core.Config) error {
 	// BEFORE applying WinTun routes so multi-IP / DNS round-robin Helix legs NEVER loop into TUN (M-12).
 	stackCtx, cancel := context.WithCancel(context.Background())
 	m.exclusions.Store(excl)
-	m.physIf.Store(&winPhysicalIfState{ifMon: ifMon, ifFinder: ifFinder, stackCtx: stackCtx})
+	physState := &winPhysicalIfState{ifMon: ifMon, ifFinder: ifFinder, stackCtx: stackCtx}
+	if di := ifMon.DefaultInterface(); di != nil && di.Index > 0 && !strings.EqualFold(di.Name, winTunName) {
+		physState.remember(di.Name, di.Index)
+	}
+	m.physIf.Store(physState)
 	if m.engine != nil {
 		m.engine.SetOuterDialer(m.dialOuterBypassTUN)
 	}
@@ -385,6 +409,11 @@ func (m *tunManager) Start(cfg core.Config) error {
 	cbElem := ifMon.RegisterCallback(func(di *control.Interface, _ int) {
 		if di != nil && strings.EqualFold(di.Name, winTunName) {
 			return
+		}
+		if di != nil && di.Index > 0 {
+			if st := m.physIf.Load(); st != nil {
+				st.remember(di.Name, di.Index)
+			}
 		}
 		m.ResetNetwork()
 		if m.engine != nil {
@@ -476,16 +505,59 @@ func (m *tunManager) stopLocked() {
 	}
 }
 
+func isUsablePhysicalInterface(iif control.Interface) bool {
+	if iif.Index <= 0 || iif.Name == "" || strings.EqualFold(iif.Name, winTunName) {
+		return false
+	}
+	if (iif.Flags&net.FlagUp) == 0 || (iif.Flags&net.FlagLoopback) != 0 {
+		return false
+	}
+	for _, pfx := range iif.Addresses {
+		addr := pfx.Addr().Unmap()
+		if !addr.Is4() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsMulticast() {
+			continue
+		}
+		if tunIPv4Prefix.Contains(addr) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 func (m *tunManager) defaultPhysicalInterface() (name string, index int, finder control.InterfaceFinder, ok bool) {
 	st := m.physIf.Load()
 	if st == nil || st.ifMon == nil || st.ifFinder == nil {
 		return "", -1, nil, false
 	}
-	di := st.ifMon.DefaultInterface()
-	if di == nil || di.Index <= 0 || strings.EqualFold(di.Name, winTunName) {
-		return "", -1, nil, false
+	if di := st.ifMon.DefaultInterface(); di != nil && di.Index > 0 && !strings.EqualFold(di.Name, winTunName) {
+		st.remember(di.Name, di.Index)
+		return di.Name, di.Index, st.ifFinder, true
 	}
-	return di.Name, di.Index, st.ifFinder, true
+	// v8.2.5: During Windows handover/route flaps ifMon.DefaultInterface() can briefly return nil
+	// or AetherTUN. Refresh the interface table, fall back to the cached physical NIC if still UP,
+	// or pick an active non-TUN IPv4 physical interface so outer DoH/DoT & BenignSampler never fail!
+	_ = st.ifFinder.Update()
+	if di := st.ifMon.DefaultInterface(); di != nil && di.Index > 0 && !strings.EqualFold(di.Name, winTunName) {
+		st.remember(di.Name, di.Index)
+		return di.Name, di.Index, st.ifFinder, true
+	}
+	if lastName, lastIdx := st.last(); lastIdx > 0 {
+		if iif, err := st.ifFinder.ByIndex(lastIdx); err == nil && iif != nil && !strings.EqualFold(iif.Name, winTunName) && (iif.Flags&net.FlagUp) != 0 {
+			return iif.Name, iif.Index, st.ifFinder, true
+		}
+		if iif, err := st.ifFinder.ByName(lastName); err == nil && iif != nil && iif.Index > 0 && !strings.EqualFold(iif.Name, winTunName) && (iif.Flags&net.FlagUp) != 0 {
+			st.remember(iif.Name, iif.Index)
+			return iif.Name, iif.Index, st.ifFinder, true
+		}
+	}
+	for _, iif := range st.ifFinder.Interfaces() {
+		if isUsablePhysicalInterface(iif) {
+			st.remember(iif.Name, iif.Index)
+			return iif.Name, iif.Index, st.ifFinder, true
+		}
+	}
+	return "", -1, nil, false
 }
 
 // dialDirectBypassTUN dials a direct TCP or UDP socket explicitly bound to the physical
@@ -515,8 +587,14 @@ func (m *tunManager) dialOuterBypassTUN(ctx context.Context, network, addr strin
 
 	name, idx, finder, ok := m.defaultPhysicalInterface()
 	if !ok {
-		// During a transient default-interface flap, only permit literal IPs already in
-		// WinTun's OS route exclusion table so we never create a routing loop.
+		// v8.2.5: If Windows TUN is not active (e.g. during startup/teardown), fall back cleanly to
+		// standard NoMPTCP dialer rather than failing outer probes/DoH.
+		if !m.active.Load() && m.physIf.Load() == nil {
+			d := netutil.DisableMultipathTCPDialer(&net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second})
+			return d.DialContext(ctx, network, addr)
+		}
+		// During a transient default-interface flap while TUN is active, only permit literal IPs
+		// already in WinTun's OS route exclusion table so we never create a routing loop.
 		if isLiteral {
 			if excl := m.exclusions.Load(); excl != nil && excl.Contains(ipLiteral.Unmap()) {
 				d := netutil.DisableMultipathTCPDialer(&net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second})

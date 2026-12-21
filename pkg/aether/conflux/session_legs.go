@@ -520,6 +520,12 @@ func (s *Session) TriggerNetworkHandover() {
 	if s.isServer || s.dialLeg == nil || s.IsClosed() {
 		return
 	}
+	// v8.2.5: Switching network (e.g. LTE whitelist -> Wi-Fi) immediately clears IP-curtain backoff.
+	s.xmux.ResetCurtainBackoff()
+	select {
+	case s.curtainWake <- struct{}{}:
+	default:
+	}
 	if !s.handoverRunning.CompareAndSwap(false, true) {
 		s.handoverPending.Store(true)
 		return
@@ -616,6 +622,14 @@ func (s *Session) removeLeg(legID uint64, broken bool) {
 	s.legMu.Unlock()
 
 	if removed != nil {
+		// v8.2.5: Rapid early TCP RST deaths (<12s, low wire-confirmed ACK/RX) also count toward
+		// IP-curtain backoff so mobile whitelist RST storms don't hammer 65 reconnects in 5 minutes.
+		if !s.isServer && broken && !removed.stalled.Load() &&
+			time.Since(removed.createdAt) < 12*time.Second &&
+			removed.ackedBytes.Load() <= s.cfg.StallMaxBytes &&
+			removed.rxBytes.Load() <= s.cfg.StallMaxBytes*2 {
+			s.xmux.OnCurtainStall(time.Now())
+		}
 		s.bandit.Remove(removed.id)
 		removed.closeDone()
 		_ = removed.hs.Close()
@@ -730,6 +744,20 @@ func (s *Session) ensureTargetLegs() {
 					return
 				}
 			}
+		}
+		// v8.2.5: Honor exponential IP-curtain backoff during mobile whitelist / IP-level RST storms,
+		// while remaining immediately interruptible by session close or LTE <-> Wi-Fi handover.
+		if cw := s.xmux.CurtainWait(time.Now()); cw > 0 {
+			timer := time.NewTimer(cw)
+			select {
+			case <-s.closed:
+				timer.Stop()
+				return
+			case <-s.curtainWake:
+				timer.Stop()
+			case <-timer.C:
+			}
+			continue
 		}
 		if err := s.dialAndAddLeg(false, true); err == nil {
 			continue
@@ -1123,18 +1151,23 @@ func (s *Session) rtoWatchdogLoop() {
 				totalStalls := s.StallEvents.Add(1)
 				ackedB := al.ackedBytes.Load()
 				rxB := al.rxBytes.Load()
-				// Genuine TSPU early curtains stall in the initial ~8..256 KiB window before substantial
-				// bidirectional traffic is acknowledged; megabyte mid-stream stalls are Wi-Fi/ISP congestion,
-				// NOT ClientHello/SNI curtains (fixes 146 PC false-positive SNI rotations in v8.2.4).
-				curtainMaxTx := max(s.cfg.StallMaxBytes*4, int64(256*1024))
+				// Genuine TSPU early curtains stall before substantial bidirectional traffic is
+				// wire-confirmed (ackedB <= StallMaxBytes && rxB <= 2*StallMaxBytes).
+				// v8.2.5: Do NOT cap txB because Android's local SO_SNDBUF can absorb 300-500 KiB
+				// while packets are blackholed in flight; wire-confirmed ackedB/rxB cleanly separate
+				// genuine early curtains from megabyte mid-stream congestion stalls!
 				curtain := txB >= s.cfg.StallMinBytes &&
-					txB <= curtainMaxTx &&
 					ackedB <= s.cfg.StallMaxBytes &&
 					rxB <= s.cfg.StallMaxBytes*2
+				if curtain && !s.isServer {
+					s.xmux.OnCurtainStall(time.Now())
+				}
 				ev := StallEvent{
 					LegID:           al.id,
 					Carrier:         al.carrier,
 					TxBytes:         txB,
+					AckedBytes:      ackedB,
+					RxBytes:         rxB,
 					InflightFrames:  int(inflight),
 					StallDuration:   stallDur,
 					CurtainDetected: curtain,

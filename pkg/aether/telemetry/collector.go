@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	Version = "8.2.4"
+	Version = "8.2.5"
 
 	DefaultMaxFileBytes     int64 = 16 << 20  // 16 MiB per rotated file (PC/VPS)
 	DefaultMaxTotalBytes    int64 = 128 << 20 // 128 MiB hard directory cap (PC/VPS)

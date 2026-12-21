@@ -22,9 +22,11 @@ type StallEvent struct {
 	LegID           uint64
 	Carrier         string
 	TxBytes         int64
+	AckedBytes      int64
+	RxBytes         int64
 	InflightFrames  int
 	StallDuration   time.Duration
-	CurtainDetected bool // true when stall occurred in the 8-32 KB TSPU curtain zone
+	CurtainDetected bool // true when stall occurred in the early TSPU curtain zone (low wire-confirmed ACK/RX)
 	TotalStalls     int64
 }
 
@@ -104,10 +106,13 @@ func randDurationRange(minD, maxD time.Duration) time.Duration {
 }
 
 type xmuxPacer struct {
-	mu         sync.Mutex
-	cfg        XMUXConfig
-	handshakes []time.Time // sliding 60s window of handshake timestamps
-	failStreak int
+	mu            sync.Mutex
+	cfg           XMUXConfig
+	handshakes    []time.Time // sliding 60s window of handshake timestamps
+	failStreak    int
+	curtainWindow []time.Time // v8.2.5: sliding 45s window of early curtain/RST deaths
+	curtainStreak int
+	curtainUntil  time.Time
 }
 
 func newXMUXPacer(cfg XMUXConfig) *xmuxPacer {
@@ -208,4 +213,83 @@ func (p *xmuxPacer) OnDialFailure() time.Duration {
 		lo = hi
 	}
 	return randDurationRange(lo, hi)
+}
+
+const (
+	curtainBurstWindow   = 45 * time.Second
+	curtainBackoffMinHit = 3
+	curtainBackoffBase   = 5 * time.Second
+	curtainBackoffMax    = 30 * time.Second
+)
+
+// OnCurtainStall records an early post-handshake curtain/RST leg death (low wire-confirmed ACK/RX).
+// The first 2 events within 45s return 0 delay so normal SNI/tlsrec evasion recovers in <3s.
+// From the 3rd consecutive event within 45s (IP-level curtain / mobile whitelist storm), it applies
+// jittered exponential backoff (5s -> 10s -> 20s -> 30s) to prevent reconnect/goroutine storms (v8.2.5).
+func (p *xmuxPacer) OnCurtainStall(now time.Time) (int, time.Duration) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	cutoff := now.Add(-curtainBurstWindow)
+	keep := 0
+	for _, ts := range p.curtainWindow {
+		if ts.After(cutoff) {
+			p.curtainWindow[keep] = ts
+			keep++
+		}
+	}
+	p.curtainWindow = append(p.curtainWindow[:keep], now)
+	if len(p.curtainWindow) < curtainBackoffMinHit {
+		p.curtainStreak = len(p.curtainWindow)
+		return p.curtainStreak, 0
+	}
+	p.curtainStreak++
+	if p.curtainStreak < curtainBackoffMinHit {
+		p.curtainStreak = curtainBackoffMinHit
+	}
+	shift := p.curtainStreak - curtainBackoffMinHit
+	if shift > 4 {
+		shift = 4
+	}
+	d := curtainBackoffBase << shift
+	if d > curtainBackoffMax {
+		d = curtainBackoffMax
+	}
+	lo := d * 8 / 10
+	hi := d * 12 / 10
+	if hi > curtainBackoffMax {
+		hi = curtainBackoffMax
+	}
+	if lo > hi {
+		lo = hi
+	}
+	wait := randDurationRange(lo, hi)
+	until := now.Add(wait)
+	if until.After(p.curtainUntil) {
+		p.curtainUntil = until
+	}
+	return p.curtainStreak, wait
+}
+
+// CurtainWait returns the remaining IP-curtain backoff duration at now (0 if none active).
+func (p *xmuxPacer) CurtainWait(now time.Time) time.Duration {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.curtainUntil.IsZero() || !now.Before(p.curtainUntil) {
+		return 0
+	}
+	return p.curtainUntil.Sub(now)
+}
+
+// OnTrafficHealthy clears IP-curtain backoff once a leg confirms genuine bidirectional traffic.
+func (p *xmuxPacer) OnTrafficHealthy() {
+	p.mu.Lock()
+	p.curtainStreak = 0
+	p.curtainWindow = p.curtainWindow[:0]
+	p.curtainUntil = time.Time{}
+	p.mu.Unlock()
+}
+
+// ResetCurtainBackoff immediately cancels any IP-curtain sleep (e.g. on LTE <-> Wi-Fi handover).
+func (p *xmuxPacer) ResetCurtainBackoff() {
+	p.OnTrafficHealthy()
 }

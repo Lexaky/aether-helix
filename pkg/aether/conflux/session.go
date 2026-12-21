@@ -76,7 +76,8 @@ type Session struct {
 	handoverPending atomic.Bool
 
 	// Anti-Siberian XMUX pacer
-	xmux *xmuxPacer
+	xmux        *xmuxPacer
+	curtainWake chan struct{} // v8.2.5: interrupts IP-curtain backoff sleep on network handover
 
 	// AUD-05 + M-04 + M-07: Session-level flow control, dynamic window auto-tuning & hard slab cap
 	peerStreamInitWin     atomic.Uint32
@@ -264,6 +265,7 @@ func newSession(id [16]byte, isServer bool, psk string, opts helix_crypto.Option
 		dialLeg:               dialLeg,
 		lwmtsBaseSeed:         baseSeed,
 		xmux:                  newXMUXPacer(cfg.XMUX),
+		curtainWake:           make(chan struct{}, 1),
 		txSessionMaxOffset:    uint64(cfg.SessionReceiveWindow),
 		maxSessionRxBytes:     maxRxCap,
 		maxAutoTuneStreamWin:  maxStWin,

@@ -130,12 +130,15 @@ type ClientEngine struct {
 
 	// Stage 1 StallBreaker + fast torst ClientHello-RST escalation state
 	// (level 0=none, 1=tlsrec_soft, 2=tlsrec, 3+=tlsrec + AltSNIs rotation)
-	desyncMu               sync.Mutex
-	desyncLevel            atomic.Int32
-	activeSNIIdx           atomic.Int32
-	stallEscalations       atomic.Int64
-	lastDesyncEscalateUnix atomic.Int64
-	sniCooldown            map[string]time.Time
+	desyncMu                sync.Mutex
+	desyncLevel             atomic.Int32
+	activeSNIIdx            atomic.Int32
+	stallEscalations        atomic.Int64
+	lastDesyncEscalateUnix  atomic.Int64
+	curtainBurstCount       int
+	curtainBurstStartUnix   int64
+	lastIPCurtainRotateUnix int64
+	sniCooldown             map[string]time.Time
 	udpAttachActive        atomic.Bool
 	forceClassicOuterPQ    atomic.Bool
 	lastConnectErr         string
@@ -694,18 +697,23 @@ func (e *ClientEngine) handleFastTorstEscalation(dialErr error) {
 }
 
 // handleStallEscalation escalates next Reality dials ONLY on genuine early TSPU curtains
-// (curtain==true && txBytes <= 256 KiB). Mid-stream congestion stalls after megabytes of clean
-// traffic replace the hung leg without forcing tlsrec or burning healthy SNIs (v8.2.4).
-func (e *ClientEngine) handleStallEscalation(legID uint64, carrier string, txBytes int64, curtain bool) {
+// (wire-confirmed ackedBytes <= 64 KiB && rxBytes <= 128 KiB). Mid-stream congestion stalls
+// after substantial traffic replace the hung leg without forcing tlsrec or burning healthy SNIs.
+// When 3+ curtains hit within 45s (IP-level curtain / mobile whitelist), SNI rotation is throttled
+// to once per 30s so the entire SNI pool is not burned during an IP-level block (v8.2.5).
+func (e *ClientEngine) handleStallEscalation(legID uint64, carrier string, txBytes, ackedBytes, rxBytes int64, curtain bool) {
 	e.mu.Lock()
 	cfg := e.cfg
 	e.mu.Unlock()
 	prevSNI := e.currentDialSNI(cfg)
 
-	const maxCurtainTxBytes int64 = 256 * 1024
-	if !curtain || txBytes > maxCurtainTxBytes {
-		e.Logf("Leg congestion stall (leg=%d carrier=%s tx=%dB curtain=%v) -> replacing leg on same SNI=%s without desync escalation",
-			legID, carrier, txBytes, curtain, prevSNI)
+	const (
+		maxCurtainAckedBytes int64 = 64 * 1024
+		maxCurtainRxBytes    int64 = 128 * 1024
+	)
+	if !curtain || ackedBytes > maxCurtainAckedBytes || rxBytes > maxCurtainRxBytes {
+		e.Logf("Leg congestion stall (leg=%d carrier=%s tx=%dB acked=%dB rx=%dB curtain=%v) -> replacing leg on same SNI=%s without desync escalation",
+			legID, carrier, txBytes, ackedBytes, rxBytes, curtain, prevSNI)
 		if col := e.getTelemetry(); col != nil {
 			pq := cfg.OuterPQ && !e.forceClassicOuterPQ.Load()
 			col.RecordEvent(telemetry.DPIEvent{
@@ -715,10 +723,13 @@ func (e *ClientEngine) handleStallEscalation(legID uint64, carrier string, txByt
 				DesyncMode: e.CurrentDesyncMode(),
 				OuterPQ:    &pq,
 				TxBytes:    txBytes,
+				RxBytes:    rxBytes,
 				ErrClass:   "congestion_stall",
 				Detail: map[string]any{
-					"leg_id":  legID,
-					"curtain": curtain,
+					"leg_id":      legID,
+					"curtain":     curtain,
+					"acked_bytes": ackedBytes,
+					"rx_bytes":    rxBytes,
 				},
 			})
 		}
@@ -731,6 +742,8 @@ func (e *ClientEngine) handleStallEscalation(legID uint64, carrier string, txByt
 					"leg_id":      legID,
 					"leg_carrier": carrier,
 					"tx_bytes":    txBytes,
+					"acked_bytes": ackedBytes,
+					"rx_bytes":    rxBytes,
 					"curtain":     curtain,
 					"sni":         prevSNI,
 				},
@@ -747,6 +760,44 @@ func (e *ClientEngine) handleStallEscalation(legID uint64, carrier string, txByt
 		e.desyncMu.Unlock()
 		return
 	}
+	if e.curtainBurstStartUnix == 0 || nowSec-e.curtainBurstStartUnix > 45 {
+		e.curtainBurstStartUnix = nowSec
+		e.curtainBurstCount = 1
+	} else {
+		e.curtainBurstCount++
+	}
+	burstCount := e.curtainBurstCount
+
+	// IP-level curtain / mobile whitelist guard (v8.2.5): if >=3 curtains occurred within 45s
+	// and we already escalated to tlsrec + rotated SNI, throttle further SNI burns to once per 30s
+	// while conflux xmuxPacer applies exponential reconnect backoff (5s..30s).
+	if prev >= 3 && burstCount >= 3 && nowSec-e.lastIPCurtainRotateUnix < 30 {
+		mode := e.CurrentDesyncMode()
+		e.desyncMu.Unlock()
+		e.Logf("IP-curtain/whitelist backoff active (leg=%d burst=%d tx=%dB acked=%dB rx=%dB) -> holding SNI=%s without burning pool",
+			legID, burstCount, txBytes, ackedBytes, rxBytes, prevSNI)
+		if col := e.getTelemetry(); col != nil {
+			pq := cfg.OuterPQ && !e.forceClassicOuterPQ.Load()
+			col.RecordEvent(telemetry.DPIEvent{
+				Kind:       "ip_curtain_backoff",
+				Carrier:    carrier,
+				SNI:        prevSNI,
+				DesyncMode: mode,
+				OuterPQ:    &pq,
+				TxBytes:    txBytes,
+				RxBytes:    rxBytes,
+				ErrClass:   "ip_curtain_backoff",
+				Detail: map[string]any{
+					"leg_id":      legID,
+					"burst_count": burstCount,
+					"acked_bytes": ackedBytes,
+					"rx_bytes":    rxBytes,
+				},
+			})
+		}
+		return
+	}
+
 	e.stallEscalations.Add(1)
 	e.lastDesyncEscalateUnix.Store(nowSec)
 	var next int32
@@ -758,6 +809,9 @@ func (e *ClientEngine) handleStallEscalation(legID uint64, carrier string, txByt
 		e.desyncLevel.Store(3)
 		e.markSNICooldownLocked(prevSNI, 2*time.Minute)
 		e.activeSNIIdx.Add(1)
+		if burstCount >= 3 {
+			e.lastIPCurtainRotateUnix = nowSec
+		}
 	}
 	mode := e.CurrentDesyncMode()
 	e.desyncMu.Unlock()
@@ -803,6 +857,11 @@ func (e *ClientEngine) handleStallEscalation(legID uint64, carrier string, txByt
 
 // TriggerNetworkHandover proactively refreshes active Helix legs on mobile Wi-Fi <-> LTE roaming.
 func (e *ClientEngine) TriggerNetworkHandover() {
+	e.desyncMu.Lock()
+	e.curtainBurstCount = 0
+	e.curtainBurstStartUnix = 0
+	e.lastIPCurtainRotateUnix = 0
+	e.desyncMu.Unlock()
 	if col := e.getTelemetry(); col != nil {
 		col.RecordEvent(telemetry.DPIEvent{
 			Kind:    "handover",
@@ -882,7 +941,7 @@ func (e *ClientEngine) Status() EngineStatus {
 	}
 
 	return EngineStatus{
-		Version:           "8.2.4",
+		Version:           "8.2.5",
 		LastConnectErr:    lastConnErr,
 		Running:           running,
 		ActiveCarrier:     ac,
@@ -1654,6 +1713,9 @@ func (e *ClientEngine) NotifyNetworkChange() {
 	e.desyncMu.Lock()
 	e.desyncLevel.Store(initialDesyncLevel(cfg.DesyncMode))
 	e.activeSNIIdx.Store(0)
+	e.curtainBurstCount = 0
+	e.curtainBurstStartUnix = 0
+	e.lastIPCurtainRotateUnix = 0
 	e.sniCooldown = nil
 	e.desyncMu.Unlock()
 }
@@ -1698,7 +1760,7 @@ func (e *ClientEngine) dialSessionForEndpoint(baseCfg Config, fm *FailoverManage
 	mpCfg.StealthProfile = NormalizeStealthProfile(epCfg.StealthProfile)
 	mpCfg.XMUX = conflux.DefaultXMUXConfig()
 	mpCfg.OnStall = func(ev conflux.StallEvent) {
-		e.handleStallEscalation(ev.LegID, ev.Carrier, ev.TxBytes, ev.CurtainDetected)
+		e.handleStallEscalation(ev.LegID, ev.Carrier, ev.TxBytes, ev.AckedBytes, ev.RxBytes, ev.CurtainDetected)
 		if fm != nil {
 			curIdx, _ := fm.Active()
 			_ = fm.RecordOutcome(curIdx, false, 0)

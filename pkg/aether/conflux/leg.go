@@ -167,6 +167,7 @@ type activeLeg struct {
 	streamsUsed         atomic.Int32 // XMUX cMaxReuseTimes counter
 	stalled             atomic.Bool
 	retiring            atomic.Bool
+	healthyReported     atomic.Bool // v8.2.5: true once wire-confirmed RX/ACK progress resets IP-curtain backoff
 
 	// Server-side AUD-15 lazy prekey trickle schedule (>2.5-5s after connect, 1 at a time!)
 	prekeyReadyAtNs atomic.Int64

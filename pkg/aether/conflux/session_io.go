@@ -1247,8 +1247,13 @@ func (s *Session) rxLegLoop(al *activeLeg) {
 			}
 		}
 		nowNs := time.Now().UnixNano()
-		al.rxBytes.Add(int64(muxHdrSize + len(f.payload)))
+		rxTot := al.rxBytes.Add(int64(muxHdrSize + len(f.payload)))
 		al.lastRxNs.Store(nowNs)
+		if !s.isServer && !al.healthyReported.Load() && (rxTot > s.cfg.StallMaxBytes*2 || al.ackedBytes.Load() > s.cfg.StallMaxBytes) {
+			if al.healthyReported.CompareAndSwap(false, true) {
+				s.xmux.OnTrafficHealthy()
+			}
+		}
 		al.probeSentNs.Store(0)
 		if (framesRead & 15) == 1 {
 			s.lastActiveUnix.Store(nowNs / 1_000_000_000)

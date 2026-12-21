@@ -1118,7 +1118,7 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 		Carrier: "system",
 		Kind:    "server_started",
 		Detail: map[string]any{
-			"version":         "Aether-Helix v8.2.4",
+			"version":         "Aether-Helix v8.2.5",
 			"public_ip":       cfg.PublicIP,
 			"tcp_port":        cfg.TCPPort,
 			"sni":             cfg.SNI,
@@ -1133,7 +1133,7 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 		},
 	})
 
-	log.Printf("[Aether-Helix v8.2.4 Server] READY -> Reality+O1Users+R4Wire+R5Chain+R8Parity+R0Tel(%v)+NoMPTCP+(:%d/tcp -> %s, pool=%d) | XHTTP=%s(H2WF) | UDP-Sidecar=%v | Stealth=%s | %s",
+	log.Printf("[Aether-Helix v8.2.5 Server] READY -> Reality+O1Users+R4Wire+R5Chain+R8Parity+R0Tel(%v)+NoMPTCP+(:%d/tcp -> %s, pool=%d) | XHTTP=%s(H2WF) | UDP-Sidecar=%v | Stealth=%s | %s",
 		telCol != nil, cfg.TCPPort, activeDonor, poolSize, xhttpSrv.BasePath(), udpSidecarSrv != nil, cfg.StealthProfile, optSrv.Banner())
 	return srv, nil
 }

@@ -386,7 +386,7 @@ func main() {
 	cliCfg.VideoFPSPkt = *videoPPF
 
 	fmt.Println("==================================================================")
-	fmt.Println("AETHER-HELIX v8.2.4 CLIENT CONFIG URI (paste into Windows PC or Android App):")
+	fmt.Println("AETHER-HELIX v8.2.5 CLIENT CONFIG URI (paste into Windows PC or Android App):")
 	fmt.Println(cliCfg.ToURI())
 	fmt.Println("==================================================================")
 

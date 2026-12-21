@@ -1044,3 +1044,54 @@ func TestMEMP23SetIdleTimeoutsWakesGcLoop(t *testing.T) {
 		t.Fatalf("MEM-P2-3 FAILURE: SetIdleTimeouts(1s,1s) did not wake gcLoop (remaining SessionCount=%d)", n)
 	}
 }
+
+// TestXMUXCurtainBackoffAndReset verifies v8.2.5 IP-curtain / mobile whitelist exponential backoff:
+// first 2 early curtains within 45s keep 0 delay for instant SNI/tlsrec evasion, 3rd+ apply
+// jittered exponential backoff (5s -> 10s -> 20s -> 30s cap), and real healthy traffic or handover
+// clears the backoff immediately.
+func TestXMUXCurtainBackoffAndReset(t *testing.T) {
+	p := newXMUXPacer(DefaultXMUXConfig())
+	t0 := time.Date(2026, 12, 21, 4, 35, 31, 0, time.UTC)
+
+	if streak, d := p.OnCurtainStall(t0); streak != 1 || d != 0 {
+		t.Fatalf("1st curtain: expected streak=1 d=0, got streak=%d d=%v", streak, d)
+	}
+	if streak, d := p.OnCurtainStall(t0.Add(3 * time.Second)); streak != 2 || d != 0 {
+		t.Fatalf("2nd curtain: expected streak=2 d=0, got streak=%d d=%v", streak, d)
+	}
+	if w := p.CurtainWait(t0.Add(4 * time.Second)); w != 0 {
+		t.Fatalf("expected 0 CurtainWait after 2 curtains, got %v", w)
+	}
+
+	// 3rd curtain within 45s engages ~5s backoff (4s..6s).
+	streak, d3 := p.OnCurtainStall(t0.Add(6 * time.Second))
+	if streak != 3 || d3 < 4*time.Second || d3 > 6*time.Second {
+		t.Fatalf("3rd curtain: expected streak=3 d in [4s,6s], got streak=%d d=%v", streak, d3)
+	}
+	if w := p.CurtainWait(t0.Add(7 * time.Second)); w <= 0 {
+		t.Fatalf("expected positive CurtainWait after 3rd curtain, got %v", w)
+	}
+
+	// 4th -> ~10s, 5th -> ~20s, 6th -> capped <=30s.
+	_, d4 := p.OnCurtainStall(t0.Add(12 * time.Second))
+	if d4 < 8*time.Second || d4 > 12*time.Second {
+		t.Fatalf("4th curtain: expected d in [8s,12s], got %v", d4)
+	}
+	_, d5 := p.OnCurtainStall(t0.Add(24 * time.Second))
+	if d5 < 16*time.Second || d5 > 24*time.Second {
+		t.Fatalf("5th curtain: expected d in [16s,24s], got %v", d5)
+	}
+	_, d6 := p.OnCurtainStall(t0.Add(40 * time.Second))
+	if d6 < 24*time.Second || d6 > 30*time.Second {
+		t.Fatalf("6th curtain: expected d in [24s,30s], got %v", d6)
+	}
+
+	// Genuine traffic progress or handover resets backoff to 0 immediately.
+	p.OnTrafficHealthy()
+	if w := p.CurtainWait(t0.Add(41 * time.Second)); w != 0 {
+		t.Fatalf("expected CurtainWait=0 after OnTrafficHealthy, got %v", w)
+	}
+	if streak, d := p.OnCurtainStall(t0.Add(42 * time.Second)); streak != 1 || d != 0 {
+		t.Fatalf("post-reset 1st curtain: expected streak=1 d=0, got streak=%d d=%v", streak, d)
+	}
+}

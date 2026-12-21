@@ -22,6 +22,7 @@ import (
 	tun "github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/control"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 
@@ -1171,4 +1172,67 @@ func TestDNSCacheKeyLengthCapAndMultiRecordSNI(t *testing.T) {
 	if got := extractClientHelloSNI(twoRec); got != "api.vk.com" {
 		t.Fatalf("multi-record extractClientHelloSNI: got %q, want %q", got, "api.vk.com")
 	}
+}
+
+func TestWindowsPhysicalInterfaceFallbackAndCache(t *testing.T) {
+	st := &winPhysicalIfState{}
+	// Must ignore WinTun adapter and invalid indices.
+	st.remember(winTunName, 7)
+	st.remember("Wi-Fi", 0)
+	if name, idx := st.last(); name != "" || idx != 0 {
+		t.Fatalf("expected invalid/WinTun interfaces ignored, got (%q, %d)", name, idx)
+	}
+	st.remember("Wi-Fi", 12)
+	if name, idx := st.last(); name != "Wi-Fi" || idx != 12 {
+		t.Fatalf("expected cached (Wi-Fi, 12), got (%q, %d)", name, idx)
+	}
+	// Subsequent WinTun noise must NOT overwrite cached physical NIC.
+	st.remember(winTunName, 99)
+	if name, idx := st.last(); name != "Wi-Fi" || idx != 12 {
+		t.Fatalf("WinTun overwrote cached physical NIC: got (%q, %d)", name, idx)
+	}
+
+	// isUsablePhysicalInterface filters out WinTun, loopback, down, link-local, and TUN subnet.
+	badCases := []control.Interface{
+		{Index: 5, Name: winTunName, Flags: net.FlagUp, Addresses: []netip.Prefix{netip.MustParsePrefix("192.168.1.5/24")}},
+		{Index: 1, Name: "Loopback", Flags: net.FlagUp | net.FlagLoopback, Addresses: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/8")}},
+		{Index: 6, Name: "Ethernet", Flags: 0, Addresses: []netip.Prefix{netip.MustParsePrefix("192.168.1.5/24")}},
+		{Index: 7, Name: "APIPA", Flags: net.FlagUp, Addresses: []netip.Prefix{netip.MustParsePrefix("169.254.10.2/16")}},
+		{Index: 8, Name: "TunSubnet", Flags: net.FlagUp, Addresses: []netip.Prefix{tunIPv4Prefix}},
+	}
+	for _, tc := range badCases {
+		if isUsablePhysicalInterface(tc) {
+			t.Fatalf("expected isUsablePhysicalInterface=false for %+v", tc)
+		}
+	}
+	good := control.Interface{
+		Index:     12,
+		Name:      "Wi-Fi",
+		Flags:     net.FlagUp | net.FlagBroadcast,
+		Addresses: []netip.Prefix{netip.MustParsePrefix("192.168.1.42/24")},
+	}
+	if !isUsablePhysicalInterface(good) {
+		t.Fatalf("expected isUsablePhysicalInterface=true for %+v", good)
+	}
+
+	// When TUN is inactive (physIf==nil, active==false), dialOuterBypassTUN must fall back to
+	// normal dialing instead of failing with "physical default interface unavailable for outer TUN dial".
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		if c, aerr := ln.Accept(); aerr == nil {
+			_ = c.Close()
+		}
+	}()
+	tm := newTunManager(nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	c, err := tm.dialOuterBypassTUN(ctx, "tcp4", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("inactive TUN dialOuterBypassTUN failed: %v", err)
+	}
+	_ = c.Close()
 }

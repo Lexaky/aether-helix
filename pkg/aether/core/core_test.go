@@ -770,18 +770,19 @@ func TestStallBreakerEscalatesDesyncAndWorksEndToEnd(t *testing.T) {
 	if eng.CurrentDesyncMode() != reality.DesyncNone {
 		t.Fatalf("expected initial desync mode empty, got %q", eng.CurrentDesyncMode())
 	}
-	// v8.2.4 regression guard: mid-stream megabyte congestion stalls (curtain=false or tx>256KB)
+	// v8.2.5 regression guard: mid-stream megabyte congestion stalls (curtain=false OR high wire-confirmed ACK/RX)
 	// MUST NOT escalate desync mode or burn healthy SNIs!
-	eng.handleStallEscalation(90, "direct", 945468, false)
-	eng.handleStallEscalation(91, "direct", 2394900, true)
+	eng.handleStallEscalation(90, "direct", 945468, 900000, 1200000, false)
+	eng.handleStallEscalation(91, "direct", 2394900, 128*1024, 256*1024, true)
 	if eng.CurrentDesyncMode() != reality.DesyncNone || eng.Status().StallEscalations != 0 {
 		t.Fatalf("mid-stream congestion stall must not escalate desync=%q escalations=%d",
 			eng.CurrentDesyncMode(), eng.Status().StallEscalations)
 	}
-	// Trigger StallBreaker escalation -> activates Reality tlsrec (--auto=torst)!
-	eng.handleStallEscalation(1, "direct", 16384, true)
+	// Trigger StallBreaker escalation on genuine early curtain (even when local SO_SNDBUF absorbed 410 KB
+	// while wire-confirmed ACK/RX remained tiny, as observed on Android LTE IP curtains in v8.2.4)!
+	eng.handleStallEscalation(1, "direct", 410000, 4096, 7061, true)
 	if eng.CurrentDesyncMode() != reality.DesyncTLSRec {
-		t.Fatalf("expected desync=tlsrec after 16KB stall, got %q", eng.CurrentDesyncMode())
+		t.Fatalf("expected desync=tlsrec after early curtain stall, got %q", eng.CurrentDesyncMode())
 	}
 
 	// Force a fresh leg dial under tlsrec desync and verify full end-to-end echo!
@@ -809,13 +810,26 @@ func TestStallBreakerEscalatesDesyncAndWorksEndToEnd(t *testing.T) {
 		t.Fatal("tlsrec post-stall echo mismatch")
 	}
 
-	// Second stall escalates to level 2 and rotates AltSNIs
-	eng.handleStallEscalation(2, "direct", 16384, true)
+	// Second stall escalates to level 3 and rotates AltSNIs
+	eng.handleStallEscalation(2, "direct", 16384, 2048, 3674, true)
 	if eng.Status().StallEscalations != 2 {
 		t.Fatalf("expected StallEscalations=2, got %d", eng.Status().StallEscalations)
 	}
 	if sni := eng.currentDialSNI(cfg); sni != "alt.example.com" {
 		t.Fatalf("expected rotated SNI alt.example.com, got %q", sni)
+	}
+	// v8.2.5 IP-curtain / mobile whitelist guard: 3rd rapid curtain (past 3s parallel debounce)
+	// must hold current SNI instead of burning the entire pool during an IP-level block!
+	eng.lastDesyncEscalateUnix.Store(time.Now().Unix() - 5)
+	eng.desyncMu.Lock()
+	eng.lastIPCurtainRotateUnix = time.Now().Unix() - 5
+	eng.desyncMu.Unlock()
+	eng.handleStallEscalation(3, "direct", 350000, 1530, 3674, true)
+	if eng.Status().StallEscalations != 2 {
+		t.Fatalf("expected IP-curtain throttle to hold StallEscalations=2, got %d", eng.Status().StallEscalations)
+	}
+	if sni := eng.currentDialSNI(cfg); sni != "alt.example.com" {
+		t.Fatalf("expected IP-curtain throttle to hold SNI alt.example.com, got %q", sni)
 	}
 }
 
@@ -887,7 +901,7 @@ func TestEndToEndServerAndClientEngineHelixV7(t *testing.T) {
 			time.Sleep(80 * time.Millisecond)
 
 			status := eng.Status()
-			if !status.Running || status.Version != "8.2.4" || status.StealthProfile != profile {
+			if !status.Running || status.Version != "8.2.5" || status.StealthProfile != profile {
 				t.Fatalf("unexpected status: %+v", status)
 			}
 		})
