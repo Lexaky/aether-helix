@@ -693,17 +693,62 @@ func (e *ClientEngine) handleFastTorstEscalation(dialErr error) {
 	}
 }
 
-// handleStallEscalation escalates next Reality dials on a 16 KB stall (Stage 1 Req #7: --auto=torst).
+// handleStallEscalation escalates next Reality dials ONLY on genuine early TSPU curtains
+// (curtain==true && txBytes <= 256 KiB). Mid-stream congestion stalls after megabytes of clean
+// traffic replace the hung leg without forcing tlsrec or burning healthy SNIs (v8.2.4).
 func (e *ClientEngine) handleStallEscalation(legID uint64, carrier string, txBytes int64, curtain bool) {
 	e.mu.Lock()
 	cfg := e.cfg
 	e.mu.Unlock()
 	prevSNI := e.currentDialSNI(cfg)
 
+	const maxCurtainTxBytes int64 = 256 * 1024
+	if !curtain || txBytes > maxCurtainTxBytes {
+		e.Logf("Leg congestion stall (leg=%d carrier=%s tx=%dB curtain=%v) -> replacing leg on same SNI=%s without desync escalation",
+			legID, carrier, txBytes, curtain, prevSNI)
+		if col := e.getTelemetry(); col != nil {
+			pq := cfg.OuterPQ && !e.forceClassicOuterPQ.Load()
+			col.RecordEvent(telemetry.DPIEvent{
+				Kind:       "leg_congestion_stall",
+				Carrier:    carrier,
+				SNI:        prevSNI,
+				DesyncMode: e.CurrentDesyncMode(),
+				OuterPQ:    &pq,
+				TxBytes:    txBytes,
+				ErrClass:   "congestion_stall",
+				Detail: map[string]any{
+					"leg_id":  legID,
+					"curtain": curtain,
+				},
+			})
+		}
+		if e.Diag != nil {
+			e.Diag.Record(diag.Event{
+				Level:   "info",
+				Carrier: "helix",
+				Kind:    "leg_congestion_stall",
+				Detail: map[string]any{
+					"leg_id":      legID,
+					"leg_carrier": carrier,
+					"tx_bytes":    txBytes,
+					"curtain":     curtain,
+					"sni":         prevSNI,
+				},
+			})
+		}
+		return
+	}
+
 	e.desyncMu.Lock()
-	e.stallEscalations.Add(1)
-	e.lastDesyncEscalateUnix.Store(time.Now().Unix())
+	nowSec := time.Now().Unix()
 	prev := e.desyncLevel.Load()
+	// Debounce rapid parallel-leg SNI burn when already at level 3 within 3 seconds.
+	if prev >= 3 && nowSec-e.lastDesyncEscalateUnix.Load() < 3 {
+		e.desyncMu.Unlock()
+		return
+	}
+	e.stallEscalations.Add(1)
+	e.lastDesyncEscalateUnix.Store(nowSec)
 	var next int32
 	if prev < 2 {
 		next = 2
@@ -837,7 +882,7 @@ func (e *ClientEngine) Status() EngineStatus {
 	}
 
 	return EngineStatus{
-		Version:           "8.2.2",
+		Version:           "8.2.4",
 		LastConnectErr:    lastConnErr,
 		Running:           running,
 		ActiveCarrier:     ac,

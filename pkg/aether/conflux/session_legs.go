@@ -1122,7 +1122,15 @@ func (s *Session) rtoWatchdogLoop() {
 				al.retiring.Store(true)
 				totalStalls := s.StallEvents.Add(1)
 				ackedB := al.ackedBytes.Load()
-				curtain := (txB >= s.cfg.StallMinBytes && txB <= s.cfg.StallMaxBytes*2) || (ackedB <= s.cfg.StallMaxBytes)
+				rxB := al.rxBytes.Load()
+				// Genuine TSPU early curtains stall in the initial ~8..256 KiB window before substantial
+				// bidirectional traffic is acknowledged; megabyte mid-stream stalls are Wi-Fi/ISP congestion,
+				// NOT ClientHello/SNI curtains (fixes 146 PC false-positive SNI rotations in v8.2.4).
+				curtainMaxTx := max(s.cfg.StallMaxBytes*4, int64(256*1024))
+				curtain := txB >= s.cfg.StallMinBytes &&
+					txB <= curtainMaxTx &&
+					ackedB <= s.cfg.StallMaxBytes &&
+					rxB <= s.cfg.StallMaxBytes*2
 				ev := StallEvent{
 					LegID:           al.id,
 					Carrier:         al.carrier,

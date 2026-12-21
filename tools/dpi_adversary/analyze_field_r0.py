@@ -354,42 +354,51 @@ def evaluate_stage3_splits(traces):
     # Filter flows with >= 4 post-handshake 0x17 records so handshake-only drops don't pollute post-HS ML
     valid = [f for f in traces if len(get_post_hs_app_records(f)) >= 4]
     helix = [f for f in valid if f.get("meta", {}).get("label", "").startswith("helix")]
+    helix_client = [f for f in valid if f.get("meta", {}).get("label") == "helix_client"]
     benign = [f for f in valid if f.get("meta", {}).get("label", "").startswith("benign")]
 
     days = sorted({f.get("meta", {}).get("day_utc", "") for f in valid if f.get("meta", {}).get("day_utc")})
     nets = sorted({f.get("meta", {}).get("net_type", "") for f in valid if f.get("meta", {}).get("net_type")})
 
-    report = {
-        "valid_post_hs_flows": {"helix": len(helix), "benign": len(benign)},
-        "days_observed": days,
-        "networks_observed": nets,
-        "cross_day": {},
-        "cross_network": {},
-        "wefde_first10": first10_wefde_summary(helix, benign) if (len(helix) >= 5 and len(benign) >= 5) else None,
-        "netlexicon": netlexicon_token_audit(helix, benign) if (len(helix) >= 5 and len(benign) >= 5) else None,
-        "local_order_disjoint_cnn": local_order_disjoint_cnn_audit(helix, benign) if (len(helix) >= 6 and len(benign) >= 6) else None,
-    }
+    def qualifying_days_for(pos_list, neg_list):
+        pos_by_day = Counter(f.get("meta", {}).get("day_utc", "") for f in pos_list)
+        neg_by_day = Counter(f.get("meta", {}).get("day_utc", "") for f in neg_list)
+        return [d for d in days if pos_by_day[d] >= MIN_FLOWS_PER_CLASS and neg_by_day[d] >= MIN_FLOWS_PER_CLASS]
 
-    # 1. Cross-day split: earliest day -> subsequent days (strict temporal holdout!)
-    if len(days) >= 2:
-        tr_day = days[0]
-        te_days = set(days[1:])
-        tr_pos = [f for f in helix if f.get("meta", {}).get("day_utc") == tr_day]
-        tr_neg = [f for f in benign if f.get("meta", {}).get("day_utc") == tr_day]
-        te_pos = [f for f in helix if f.get("meta", {}).get("day_utc") in te_days]
-        te_neg = [f for f in benign if f.get("meta", {}).get("day_utc") in te_days]
-        for reg in ("A", "B"):
-            report["cross_day"][f"regime_{reg}"] = eval_explicit_split(
-                tr_pos, tr_neg, te_pos, te_neg, regime=reg, split_name=f"train:{tr_day}->test:{','.join(sorted(te_days))}"
-            )
-    else:
-        report["cross_day"]["status"] = f"need_>=2_days (observed={days})"
+    def run_cross_day(pos_list, neg_list, tag):
+        qdays = qualifying_days_for(pos_list, neg_list)
+        if len(qdays) < 2:
+            return {"status": f"need_>=2_qualifying_days (observed={days}, qualifying={qdays})"}
+        tr_days = set(qdays[:-1])
+        te_day = qdays[-1]
+        tr_pos = [f for f in pos_list if f.get("meta", {}).get("day_utc") in tr_days]
+        tr_neg = [f for f in neg_list if f.get("meta", {}).get("day_utc") in tr_days]
+        te_pos = [f for f in pos_list if f.get("meta", {}).get("day_utc") == te_day]
+        te_neg = [f for f in neg_list if f.get("meta", {}).get("day_utc") == te_day]
+        split_label = f"{tag}:train:{','.join(sorted(tr_days))}->test:{te_day}"
+        return {
+            f"regime_{reg}": eval_explicit_split(tr_pos, tr_neg, te_pos, te_neg, regime=reg, split_name=split_label)
+            for reg in ("A", "B")
+        }
+
+    report = {
+        "valid_post_hs_flows": {"helix_all": len(helix), "helix_client": len(helix_client), "benign": len(benign)},
+        "days_observed": days,
+        "qualifying_days_client": qualifying_days_for(helix_client, benign),
+        "networks_observed": nets,
+        "cross_day": run_cross_day(helix, benign, "all"),
+        "cross_day_client_only": run_cross_day(helix_client, benign, "client_only"),
+        "cross_network": {},
+        "wefde_first10": first10_wefde_summary(helix_client, benign) if (len(helix_client) >= 5 and len(benign) >= 5) else None,
+        "netlexicon": netlexicon_token_audit(helix_client, benign) if (len(helix_client) >= 5 and len(benign) >= 5) else None,
+        "local_order_disjoint_cnn": local_order_disjoint_cnn_audit(helix_client, benign) if (len(helix_client) >= 6 and len(benign) >= 6) else None,
+    }
 
     # 2. Cross-network splits: wifi <-> cellular (strict physical-network transfer!)
     for tr_net, te_net in (("wifi", "cellular"), ("cellular", "wifi"), ("ethernet", "cellular")):
-        tr_pos = [f for f in helix if f.get("meta", {}).get("net_type") == tr_net]
+        tr_pos = [f for f in helix_client if f.get("meta", {}).get("net_type") == tr_net]
         tr_neg = [f for f in benign if f.get("meta", {}).get("net_type") == tr_net]
-        te_pos = [f for f in helix if f.get("meta", {}).get("net_type") == te_net]
+        te_pos = [f for f in helix_client if f.get("meta", {}).get("net_type") == te_net]
         te_neg = [f for f in benign if f.get("meta", {}).get("net_type") == te_net]
         if len(tr_pos) + len(te_pos) == 0:
             continue
@@ -402,7 +411,7 @@ def evaluate_stage3_splits(traces):
     # Honest Tier-2 verdict across all evaluated splits
     worst_auc = 0.0
     any_eval = False
-    for group in (report["cross_day"],):
+    for group in (report["cross_day"], report["cross_day_client_only"]):
         for v in group.values():
             if isinstance(v, dict) and v.get("status") == "evaluated":
                 any_eval = True

@@ -17,6 +17,7 @@ import (
 	"github.com/sagernet/sing-tun/gtcpip/header"
 
 	"proto-lab/pkg/aether/core"
+	"proto-lab/pkg/aether/netutil"
 )
 
 const (
@@ -73,8 +74,10 @@ var (
 	tunIPv4Prefix = netip.MustParsePrefix("198.18.0.1/30")
 	tunIPv6Prefix = netip.MustParsePrefix("fdfe:dcba:9876::1/126")
 
-	defaultDNSUpstreams       = []string{"1.1.1.1:53", "8.8.8.8:53", "9.9.9.9:53"}
-	defaultDirectDNSUpstreams = []string{"77.88.8.8:53", "1.1.1.1:53", "8.8.8.8:53"}
+	defaultDNSUpstreams = []string{"1.1.1.1:53", "8.8.8.8:53", "9.9.9.9:53"}
+	// Domestic UDP fallback strictly for .ru/RU GeoDNS when encrypted Yandex DoT is unreachable.
+	// Plaintext UDP/53 to 1.1.1.1/8.8.8.8 is removed to prevent MSK-IX UDP/53 hijacking (v8.2.4).
+	defaultDirectDNSUpstreams = []string{"77.88.8.8:53", "77.88.8.1:53"}
 
 	// Local/non-routable ranges always excluded so Windows loopback (Web UI, SOCKS5, HTTP),
 	// link-local/APIPA, multicast, and broadcast never enter WinTun.
@@ -161,6 +164,10 @@ func buildTunRouteExclusions(
 	} else {
 		if resolver == nil {
 			resolver = func(rctx context.Context, h string) ([]netip.Addr, error) {
+				// Prefer IP-pinned encrypted DoH/DoT so MSK-IX UDP/53 hijacking cannot poison VPS/CDN hostnames!
+				if ips, serr := netutil.ResolveHostIPv4Secure(rctx, h, netutil.ForeignSecureDNSUpstreams, nil); serr == nil && len(ips) > 0 {
+					return ips, nil
+				}
 				return net.DefaultResolver.LookupNetIP(rctx, "ip", h)
 			}
 		}
@@ -995,6 +1002,23 @@ func (t *directIPTable) Clear() {
 	t.mu.Lock()
 	clear(t.entries)
 	t.mu.Unlock()
+}
+
+// directSecureDNSQueryWithDialer resolves Split-Tunnel direct domains via encrypted IP-pinned DoT/DoH
+// bound strictly to the physical NIC (immune to MSK-IX plaintext UDP/53 hijacking).
+func directSecureDNSQueryWithDialer(
+	ctx context.Context,
+	qname string,
+	query []byte,
+	dialFn func(ctx context.Context, network, addr string) (net.Conn, error),
+) ([]byte, error) {
+	if netutil.IsDomesticRUDomain(qname) {
+		if resp, err := netutil.QueryWireSecureDNS(ctx, query, netutil.DomesticSecureDNSUpstreams, dialFn); err == nil {
+			return resp, nil
+		}
+		return directUDPDNSQueryWithDialer(ctx, query, defaultDirectDNSUpstreams, dialFn)
+	}
+	return netutil.QueryWireSecureDNS(ctx, query, netutil.ForeignSecureDNSUpstreams, dialFn)
 }
 
 // directUDPDNSQueryWithDialer performs a direct UDP DNS query using dialFn (which on Windows

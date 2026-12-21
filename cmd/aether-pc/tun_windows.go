@@ -536,40 +536,38 @@ func (m *tunManager) dialOuterBypassTUN(ctx context.Context, network, addr strin
 		return d.DialContext(ctx, network, addr)
 	}
 
-	// Hostname server: resolve via physical-NIC-bound DNS (avoiding WinTun DNS hijack deadlock)
-	// and dial the resulting IP strictly over the physical NIC.
-	d.Resolver = &net.Resolver{
-		PreferGo: true,
-		Dial: func(rctx context.Context, rnet, raddr string) (net.Conn, error) {
-			target := raddr
-			dialNet := rnet
-			if rh, _, err := net.SplitHostPort(raddr); err == nil {
-				if rip, err := netip.ParseAddr(strings.Trim(rh, "[]")); err == nil && rip.IsLoopback() {
-					n := m.outerDNSRR.Add(1) - 1
-					target = defaultDNSUpstreams[int(n)%len(defaultDNSUpstreams)]
-					if strings.HasPrefix(dialNet, "tcp") {
-						dialNet = "tcp4"
-					} else {
-						dialNet = "udp4"
-					}
+	// Hostname server: resolve via physical-NIC-bound encrypted DoH/DoT FIRST (immune to MSK-IX
+	// plaintext UDP/53 NXDOMAIN hijacking and WinTun DNS hijack deadlock!), then dial resulting IP.
+	physTCPDial := func(rctx context.Context, rnet, raddr string) (net.Conn, error) {
+		nd := netutil.DisableMultipathTCPDialer(&net.Dialer{
+			Timeout:   3 * time.Second,
+			KeepAlive: 30 * time.Second,
+			Control:   ctrl,
+		})
+		return nd.DialContext(rctx, rnet, raddr)
+	}
+	var err error
+	if splitErr == nil && host != "" && port != "" {
+		rctx, rcancel := context.WithTimeout(ctx, 4*time.Second)
+		secIPs, serr := netutil.ResolveHostIPv4Secure(rctx, host, netutil.ForeignSecureDNSUpstreams, physTCPDial)
+		rcancel()
+		if serr == nil && len(secIPs) > 0 {
+			for _, sip := range secIPs {
+				if c, derr := d.DialContext(ctx, network, net.JoinHostPort(sip.String(), port)); derr == nil {
+					return c, nil
+				} else {
+					err = derr
 				}
 			}
-			nd := netutil.DisableMultipathTCPDialer(&net.Dialer{
-				Timeout: 2 * time.Second,
-				Control: ctrl,
-			})
-			return nd.DialContext(rctx, dialNet, target)
-		},
-	}
-	conn, err := d.DialContext(ctx, network, addr)
-	if err == nil {
-		return conn, nil
+		} else {
+			err = serr
+		}
 	}
 
-	// Fallback if physical UDP/53 is blocked on ISP/captive network: try pre-resolved
+	// Fallback if all encrypted DoH/DoT upstreams are unreachable: try pre-resolved
 	// server IPs saved before TUN started, still strictly bound to the physical NIC.
 	if excl := m.exclusions.Load(); excl != nil && splitErr == nil && port != "" {
-		var lastErr error = err
+		lastErr := err
 		for _, srvIP := range excl.ServerAddrs {
 			if ctx != nil && ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -584,7 +582,12 @@ func (m *tunManager) dialOuterBypassTUN(ctx context.Context, network, addr strin
 			}
 			lastErr = derr
 		}
-		return nil, lastErr
+		if lastErr != nil {
+			return nil, lastErr
+		}
+	}
+	if err == nil {
+		err = fmt.Errorf("failed to resolve/dial outer server %q via encrypted DoH/DoT", addr)
 	}
 	return nil, err
 }
@@ -652,8 +655,10 @@ func (m *tunManager) handleDNSPacket(query []byte, destination M.Socksaddr, writ
 	}
 	splitOn := sr != nil && sr.Enabled()
 	wantDirect := false
+	qname := ""
 	if splitOn {
-		if qname := parseDNSQuestionName(query); qname != "" {
+		qname = parseDNSQuestionName(query)
+		if qname != "" {
 			wantDirect = sr.MatchDomain(qname) == core.RouteDirect
 		}
 	}
@@ -688,8 +693,8 @@ func (m *tunManager) handleDNSPacket(query []byte, destination M.Socksaddr, writ
 		usedDirectDNS bool
 	)
 	if wantDirect {
-		dctx, cancel := context.WithTimeout(parentCtx, 1500*time.Millisecond)
-		resp, err = directUDPDNSQueryWithDialer(dctx, query, defaultDirectDNSUpstreams, m.dialDirectBypassTUN)
+		dctx, cancel := context.WithTimeout(parentCtx, 2500*time.Millisecond)
+		resp, err = directSecureDNSQueryWithDialer(dctx, qname, query, m.dialDirectBypassTUN)
 		cancel()
 		if err == nil && len(resp) >= 12 {
 			usedDirectDNS = true

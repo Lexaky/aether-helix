@@ -332,9 +332,9 @@ func TestBenignSamplerLocalH2AndZeroGoroutineLeak(t *testing.T) {
 
 	cert := generateTestCert(t, "localhost")
 	mux := http.NewServeMux()
-	mux.HandleFunc("/robots.txt", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")
-		_, _ = w.Write([]byte("User-agent: *\nDisallow:\n" + strings.Repeat("a", 4096)))
+		_, _ = w.Write([]byte("User-agent: *\nPath: " + r.URL.Path + "\n" + strings.Repeat("a", 2048)))
 	})
 	srv := &http.Server{Handler: mux}
 	if err := http2.ConfigureServer(srv, &http2.Server{}); err != nil {
@@ -359,15 +359,21 @@ func TestBenignSamplerLocalH2AndZeroGoroutineLeak(t *testing.T) {
 	sampler := StartBenignSampler(context.Background(), BenignSamplerConfig{
 		Collector: col,
 		Targets: []BenignTarget{
-			{Host: "localhost", Addr: rawLn.Addr().String(), Path: "/robots.txt", Workload: "small_get", MaxBytes: 16 << 10},
+			{
+				Host:     "localhost",
+				Addr:     rawLn.Addr().String(),
+				Paths:    []string{"/robots.txt", "/p1", "/p2", "/p3", "/p4", "/p5", "/p6", "/p7"},
+				Workload: "web_h2_session",
+				MaxBytes: 16 << 10,
+			},
 		},
 		InitialDelay:       10 * time.Millisecond,
 		Interval:           10 * time.Minute,
 		TargetsPerBurst:    1,
-		PerTargetTimeout:   5 * time.Second,
+		PerTargetTimeout:   8 * time.Second,
 		InsecureSkipVerify: true,
 	})
-	deadline := time.Now().Add(4 * time.Second)
+	deadline := time.Now().Add(6 * time.Second)
 	for time.Now().Before(deadline) {
 		if col.Stats().BenignProbeFlows >= 1 {
 			break
@@ -388,8 +394,8 @@ func TestBenignSamplerLocalH2AndZeroGoroutineLeak(t *testing.T) {
 	if err := json.Unmarshal([]byte(traces[0]), &fr); err != nil {
 		t.Fatalf("unmarshal benign trace: %v", err)
 	}
-	if fr.Meta.Label != "benign_open_world" || fr.Meta.Carrier != "benign_h2" || len(fr.TLSRecords) < 4 {
-		t.Fatalf("unexpected benign trace: meta=%+v recs=%d", fr.Meta, len(fr.TLSRecords))
+	if fr.Meta.Label != "benign_open_world" || fr.Meta.Carrier != "benign_h2" || len(fr.TLSRecords) < 16 {
+		t.Fatalf("expected multi-request H2 benign trace (>=16 TLS records), got meta=%+v recs=%d", fr.Meta, len(fr.TLSRecords))
 	}
 
 	time.Sleep(80 * time.Millisecond)

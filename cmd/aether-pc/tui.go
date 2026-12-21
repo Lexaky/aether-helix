@@ -1240,7 +1240,7 @@ func (m tuiModel) renderHeader(w int) string {
 			stateBadge = lipgloss.NewStyle().Foreground(colOK).Background(colOKBg).Bold(true).Padding(0, 1).Render(lbl)
 		}
 	}
-	title := lipgloss.NewStyle().Foreground(colText).Bold(true).Render("AETHER-HELIX v8.2.2")
+	title := lipgloss.NewStyle().Foreground(colText).Bold(true).Render("AETHER-HELIX v8.2.4")
 	leftTop := fmt.Sprintf("%s %s  %s", dot, title, stateBadge)
 
 	rightTop := ""

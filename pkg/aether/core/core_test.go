@@ -770,6 +770,14 @@ func TestStallBreakerEscalatesDesyncAndWorksEndToEnd(t *testing.T) {
 	if eng.CurrentDesyncMode() != reality.DesyncNone {
 		t.Fatalf("expected initial desync mode empty, got %q", eng.CurrentDesyncMode())
 	}
+	// v8.2.4 regression guard: mid-stream megabyte congestion stalls (curtain=false or tx>256KB)
+	// MUST NOT escalate desync mode or burn healthy SNIs!
+	eng.handleStallEscalation(90, "direct", 945468, false)
+	eng.handleStallEscalation(91, "direct", 2394900, true)
+	if eng.CurrentDesyncMode() != reality.DesyncNone || eng.Status().StallEscalations != 0 {
+		t.Fatalf("mid-stream congestion stall must not escalate desync=%q escalations=%d",
+			eng.CurrentDesyncMode(), eng.Status().StallEscalations)
+	}
 	// Trigger StallBreaker escalation -> activates Reality tlsrec (--auto=torst)!
 	eng.handleStallEscalation(1, "direct", 16384, true)
 	if eng.CurrentDesyncMode() != reality.DesyncTLSRec {
@@ -879,7 +887,7 @@ func TestEndToEndServerAndClientEngineHelixV7(t *testing.T) {
 			time.Sleep(80 * time.Millisecond)
 
 			status := eng.Status()
-			if !status.Running || status.Version != "8.2.2" || status.StealthProfile != profile {
+			if !status.Running || status.Version != "8.2.4" || status.StealthProfile != profile {
 				t.Fatalf("unexpected status: %+v", status)
 			}
 		})

@@ -3,15 +3,11 @@ package telemetry
 import (
 	"context"
 	"crypto/rand"
-	"crypto/x509"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
-	"os"
-	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -25,51 +21,46 @@ import (
 
 // BenignTarget defines one safe, low-bandwidth public TLS 1.3 + HTTP/2 target
 // used to gather matched open-world benign baselines from the same host/network/day as Helix.
+// Multiple Paths on one persistent H2 connection produce realistic 10-40+ TLS record flows
+// (eliminating the single-GET c2s_len_6..9==0 shortcut identified in Stage 3 R0 analysis).
 type BenignTarget struct {
 	Host     string
-	Addr     string // optional override (defaults to Host+":443")
-	Path     string
-	Workload string // "small_get" | "web_html" | "medium_get"
-	MaxBytes int64
+	Addr     string   // optional override (defaults to Host+":443")
+	Path     string   // legacy single-path fallback
+	Paths    []string // sequential/multi-resource browsing paths fetched over ONE persistent H2 conn
+	Workload string   // "web_h2_session" | "small_get" | "web_html" | "medium_get"
+	MaxBytes int64    // per-response body cap
 }
 
-// DefaultBenignTargets spans diverse real TLS 1.3 CDNs/stacks (Fastly, GitHub, Wikimedia,
-// Cloudflare, Go/Google, Mozilla, Kernel, ArchLinux, Netlify, JetBrains, Habr, Python)
-// while keeping total daily transfer under ~10 MB/day.
+// DefaultBenignTargets spans diverse reachable TLS 1.3 CDNs/stacks (GitHub, Go/Google,
+// Mozilla, Kernel, ArchLinux, Netlify, JetBrains, Kubernetes, Habr, RBC, Fastly, Cloudflare)
+// while excluding Fastly 151.101.*.223 (www.python.org) which times out 100% on RU home ISPs.
 var DefaultBenignTargets = []BenignTarget{
-	{Host: "github.com", Path: "/robots.txt", Workload: "small_get", MaxBytes: 16 << 10},
-	{Host: "www.mozilla.org", Path: "/robots.txt", Workload: "small_get", MaxBytes: 16 << 10},
-	{Host: "www.kernel.org", Path: "/robots.txt", Workload: "small_get", MaxBytes: 16 << 10},
-	{Host: "go.dev", Path: "/robots.txt", Workload: "small_get", MaxBytes: 16 << 10},
-	{Host: "www.archlinux.org", Path: "/robots.txt", Workload: "small_get", MaxBytes: 16 << 10},
-	{Host: "www.netlify.com", Path: "/robots.txt", Workload: "small_get", MaxBytes: 16 << 10},
-	{Host: "www.jetbrains.com", Path: "/robots.txt", Workload: "small_get", MaxBytes: 16 << 10},
-	{Host: "www.kubernetes.io", Path: "/robots.txt", Workload: "small_get", MaxBytes: 16 << 10},
-	{Host: "habr.com", Path: "/robots.txt", Workload: "small_get", MaxBytes: 16 << 10},
-	{Host: "www.rbc.ru", Path: "/robots.txt", Workload: "small_get", MaxBytes: 16 << 10},
-	{Host: "www.python.org", Path: "/", Workload: "web_html", MaxBytes: 64 << 10},
-	{Host: "www.fastly.com", Path: "/", Workload: "medium_get", MaxBytes: 64 << 10},
-}
-
-// defaultPublicDNSServers provides fallback resolvers for CGO_ENABLED=0 Android builds
-// where /etc/resolv.conf does not exist and Go's default stub hits [::1]:53.
-var defaultPublicDNSServers = []string{
-	"77.88.8.8:53",
-	"8.8.8.8:53",
-	"1.1.1.1:53",
+	{Host: "github.com", Paths: []string{"/robots.txt", "/favicon.ico", "/features", "/security", "/pricing", "/about", "/topics", "/explore"}, Workload: "web_h2_session", MaxBytes: 24 << 10},
+	{Host: "go.dev", Paths: []string{"/robots.txt", "/favicon.ico", "/", "/doc/", "/learn/", "/solutions/", "/blog/", "/dl/"}, Workload: "web_h2_session", MaxBytes: 24 << 10},
+	{Host: "www.mozilla.org", Paths: []string{"/robots.txt", "/favicon.ico", "/en-US/", "/en-US/about/", "/en-US/privacy/", "/en-US/firefox/", "/en-US/mission/", "/en-US/foundation/"}, Workload: "web_h2_session", MaxBytes: 24 << 10},
+	{Host: "www.kernel.org", Paths: []string{"/robots.txt", "/favicon.ico", "/", "/releases.json", "/category/about.html", "/category/releases.html", "/category/faq.html", "/category/signatures.html"}, Workload: "web_h2_session", MaxBytes: 24 << 10},
+	{Host: "www.archlinux.org", Paths: []string{"/robots.txt", "/favicon.ico", "/", "/packages/", "/news/", "/download/", "/about/", "/donate/"}, Workload: "web_h2_session", MaxBytes: 24 << 10},
+	{Host: "www.netlify.com", Paths: []string{"/robots.txt", "/favicon.ico", "/", "/pricing/", "/platform/", "/blog/", "/about/", "/security/"}, Workload: "web_h2_session", MaxBytes: 24 << 10},
+	{Host: "www.jetbrains.com", Paths: []string{"/robots.txt", "/favicon.ico", "/", "/go/", "/idea/", "/pycharm/", "/company/", "/help/"}, Workload: "web_h2_session", MaxBytes: 24 << 10},
+	{Host: "www.kubernetes.io", Paths: []string{"/robots.txt", "/favicon.ico", "/", "/docs/home/", "/blog/", "/community/", "/releases/", "/case-studies/"}, Workload: "web_h2_session", MaxBytes: 24 << 10},
+	{Host: "habr.com", Paths: []string{"/robots.txt", "/favicon.ico", "/ru/articles/", "/ru/news/", "/ru/hubs/", "/ru/flows/develop/", "/ru/flows/admin/", "/ru/flows/popsci/"}, Workload: "web_h2_session", MaxBytes: 24 << 10},
+	{Host: "www.rbc.ru", Paths: []string{"/robots.txt", "/favicon.ico", "/", "/economics/", "/technology_and_media/", "/finances/", "/business/", "/society/"}, Workload: "web_h2_session", MaxBytes: 24 << 10},
+	{Host: "www.fastly.com", Paths: []string{"/robots.txt", "/favicon.ico", "/", "/products/", "/pricing/", "/about/", "/security/", "/blog/"}, Workload: "web_h2_session", MaxBytes: 24 << 10},
+	{Host: "www.cloudflare.com", Paths: []string{"/robots.txt", "/favicon.ico", "/", "/plans/", "/learning/", "/network/", "/trust-hub/", "/about-overview/"}, Workload: "web_h2_session", MaxBytes: 24 << 10},
 }
 
 // BenignSamplerConfig configures periodic background open-world benign HTTPS sampling.
 type BenignSamplerConfig struct {
 	Collector          *Collector
 	Targets            []BenignTarget
-	DNSServers         []string                                                          // Optional fallback DNS servers (default: 77.88.8.8:53, 8.8.8.8:53, 1.1.1.1:53)
+	DNSServers         []string                                                          // Optional explicit UDP/TCP DNS override (tests only; production uses encrypted DoH/DoT)
 	DialContext        func(ctx context.Context, network, addr string) (net.Conn, error) // Physical NIC / non-TUN dialer
 	OSProfile          string                                                            // "auto" | "desktop" | "android"
 	InitialDelay       time.Duration                                                     // Default 15s after VPN connect
 	Interval           time.Duration                                                     // Default 15m
 	TargetsPerBurst    int                                                               // Default 3
-	PerTargetTimeout   time.Duration                                                     // Default 10s
+	PerTargetTimeout   time.Duration                                                     // Default 15s
 	InsecureSkipVerify bool                                                              // ONLY for local loopback unit tests
 }
 
@@ -78,7 +69,7 @@ type dnsCacheEntry struct {
 	expires time.Time
 }
 
-// BenignSampler periodically fetches tiny public HTTPS resources using the exact same
+// BenignSampler periodically fetches realistic multi-request public HTTPS sessions using the exact same
 // Chrome 133 uTLS + HTTP/2 stack as Helix, capturing matched open-world traces over real Wi-Fi/LTE.
 type BenignSampler struct {
 	cfg BenignSamplerConfig
@@ -101,9 +92,6 @@ func StartBenignSampler(parent context.Context, cfg BenignSamplerConfig) *Benign
 	if len(cfg.Targets) == 0 {
 		cfg.Targets = append([]BenignTarget(nil), DefaultBenignTargets...)
 	}
-	if len(cfg.DNSServers) == 0 {
-		cfg.DNSServers = append([]string(nil), defaultPublicDNSServers...)
-	}
 	if cfg.InitialDelay <= 0 {
 		cfg.InitialDelay = 15 * time.Second
 	}
@@ -114,7 +102,7 @@ func StartBenignSampler(parent context.Context, cfg BenignSamplerConfig) *Benign
 		cfg.TargetsPerBurst = 3
 	}
 	if cfg.PerTargetTimeout <= 0 {
-		cfg.PerTargetTimeout = 10 * time.Second
+		cfg.PerTargetTimeout = 15 * time.Second
 	}
 	if parent == nil {
 		parent = context.Background()
@@ -183,7 +171,6 @@ func (s *BenignSampler) loop() {
 			if time.Since(lastNetBurst) < 5*time.Minute {
 				continue
 			}
-			// Wait 12s for the new Wi-Fi/LTE interface to settle before probing.
 			settle := time.NewTimer(12 * time.Second)
 			select {
 			case <-s.ctx.Done():
@@ -204,14 +191,23 @@ func (s *BenignSampler) jitteredInterval() time.Duration {
 	}
 	var rb [2]byte
 	_, _ = rand.Read(rb[:])
-	// ±20% uniform jitter so probes never create periodic FFT spikes!
-	frac := (float64(binary.BigEndian.Uint16(rb[:])) / 65535.0) - 0.5 // [-0.5 .. +0.5]
+	frac := (float64(binary.BigEndian.Uint16(rb[:])) / 65535.0) - 0.5
 	delta := time.Duration(float64(base) * 0.4 * frac)
 	out := base + delta
 	if out < time.Second {
 		return time.Second
 	}
 	return out
+}
+
+func randDurationMs(minMs, maxMs int) time.Duration {
+	if maxMs <= minMs {
+		return time.Duration(minMs) * time.Millisecond
+	}
+	var b [2]byte
+	_, _ = rand.Read(b[:])
+	span := maxMs - minMs + 1
+	return time.Duration(minMs+int(binary.BigEndian.Uint16(b[:]))%span) * time.Millisecond
 }
 
 // RunBurstOnce executes one bounded sampling burst synchronously (useful for tests).
@@ -227,7 +223,6 @@ func (s *BenignSampler) runBurst() {
 	if len(targets) == 0 {
 		return
 	}
-	// Crypto-random Fisher-Yates shuffle
 	for i := len(targets) - 1; i > 0; i-- {
 		var b [4]byte
 		_, _ = rand.Read(b[:])
@@ -269,13 +264,17 @@ func (s *BenignSampler) probeTarget(tgt BenignTarget) {
 		s.recordProbeErr(tgt, t0, "dns_resolve", rerr)
 		return
 	}
-	path := tgt.Path
-	if path == "" {
-		path = "/"
+	paths := tgt.Paths
+	if len(paths) == 0 {
+		p := tgt.Path
+		if p == "" {
+			p = "/"
+		}
+		paths = []string{p}
 	}
 	maxBytes := tgt.MaxBytes
 	if maxBytes <= 0 {
-		maxBytes = 32 << 10
+		maxBytes = 24 << 10
 	}
 
 	var raw net.Conn
@@ -300,7 +299,7 @@ func (s *BenignSampler) probeTarget(tgt BenignTarget) {
 			Carrier:       "benign_h2",
 			Profile:       "benign",
 			Workload:      tgt.Workload,
-			ControlSource: "open_world_chrome133",
+			ControlSource: "open_world_chrome133_h2multi",
 			SNI:           tgt.Host,
 			OuterPQ:       true,
 		},
@@ -316,7 +315,7 @@ func (s *BenignSampler) probeTarget(tgt BenignTarget) {
 	}
 	uconn := utls.UClient(tapped, &utls.Config{
 		ServerName:         tgt.Host,
-		RootCAs:            platformRootCAs(),
+		RootCAs:            netutil.PlatformRootCAs(),
 		InsecureSkipVerify: s.cfg.InsecureSkipVerify,
 		NextProtos:         []string{"h2", "http/1.1"},
 	}, utls.HelloCustom)
@@ -331,16 +330,18 @@ func (s *BenignSampler) probeTarget(tgt BenignTarget) {
 	defer uconn.Close()
 
 	proto := uconn.ConnectionState().NegotiatedProtocol
-	reqURL := fmt.Sprintf("https://%s%s", tgt.Host, path)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
-	if err != nil {
-		return
+	makeReq := func(p string) (*http.Request, error) {
+		reqURL := fmt.Sprintf("https://%s%s", tgt.Host, p)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36")
+		req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+		req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+		return req, nil
 	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36")
-	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
 
-	var resp *http.Response
 	if proto == "h2" {
 		tr := &http2.Transport{}
 		cc, cerr := tr.NewClientConn(uconn)
@@ -349,29 +350,76 @@ func (s *BenignSampler) probeTarget(tgt BenignTarget) {
 			return
 		}
 		defer cc.Close()
-		resp, err = cc.RoundTrip(req)
-	} else {
-		var used sync.Once
-		tr := &http.Transport{
-			DisableKeepAlives: true,
-			DialTLSContext: func(context.Context, string, string) (net.Conn, error) {
-				var out net.Conn
-				used.Do(func() { out = uconn })
-				if out == nil {
-					return nil, io.EOF
+
+		// Issue realistic sequential multi-resource fetches over ONE persistent HTTP/2 connection
+		// (8+ requests -> 12-40+ C2S & S2C records, closing the single-GET c2s_len_6..9==0 shortcut!).
+		for idx, p := range paths {
+			if ctx.Err() != nil {
+				break
+			}
+			req, rerr := makeReq(p)
+			if rerr != nil {
+				continue
+			}
+			resp, gerr := cc.RoundTrip(req)
+			if gerr != nil {
+				if idx == 0 {
+					s.recordProbeErr(tgt, t0, "http_get", gerr)
 				}
-				return out, nil
-			},
+				break
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxBytes))
+			_ = resp.Body.Close()
+
+			if idx+1 < len(paths) {
+				pace := time.NewTimer(randDurationMs(45, 220))
+				select {
+				case <-ctx.Done():
+					pace.Stop()
+					return
+				case <-pace.C:
+				}
+			}
 		}
-		defer tr.CloseIdleConnections()
-		resp, err = tr.RoundTrip(req)
-	}
-	if err != nil {
-		s.recordProbeErr(tgt, t0, "http_get", err)
 		return
 	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxBytes))
+
+	// HTTP/1.1 keep-alive fallback (fetch up to 4 paths over the single TLS connection)
+	var used sync.Once
+	tr := &http.Transport{
+		DialTLSContext: func(context.Context, string, string) (net.Conn, error) {
+			var out net.Conn
+			used.Do(func() { out = uconn })
+			if out == nil {
+				return nil, io.EOF
+			}
+			return out, nil
+		},
+	}
+	defer tr.CloseIdleConnections()
+
+	lim := len(paths)
+	if lim > 4 {
+		lim = 4
+	}
+	for idx := 0; idx < lim; idx++ {
+		if ctx.Err() != nil {
+			break
+		}
+		req, rerr := makeReq(paths[idx])
+		if rerr != nil {
+			continue
+		}
+		resp, gerr := tr.RoundTrip(req)
+		if gerr != nil {
+			if idx == 0 {
+				s.recordProbeErr(tgt, t0, "http_get", gerr)
+			}
+			break
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxBytes))
+		_ = resp.Body.Close()
+	}
 }
 
 func (s *BenignSampler) resolveDialAddr(ctx context.Context, addr string) (string, error) {
@@ -400,35 +448,16 @@ func (s *BenignSampler) resolveDialAddr(ctx context.Context, addr string) (strin
 		return net.JoinHostPort(ip, port), nil
 	}
 
-	// On desktop/non-Android platforms, try the OS resolver first (respects local DNS/ISP).
-	// On Android (CGO_ENABLED=0 Linux without /etc/resolv.conf), net.DefaultResolver hits [::1]:53,
-	// so go straight to pure-Go UDP/TCP public resolvers (77.88.8.8 -> 8.8.8.8 -> 1.1.1.1).
-	useSystemFirst := runtime.GOOS != "linux" || (s.cfg.Collector != nil && s.cfg.Collector.HostRole() != "android")
-	if useSystemFirst {
-		rctx, rcancel := context.WithTimeout(ctx, 2500*time.Millisecond)
-		ips, lerr := net.DefaultResolver.LookupIP(rctx, "ip4", host)
-		rcancel()
-		if lerr == nil && len(ips) > 0 {
-			return cacheAndReturn(ips[0].String())
-		}
-	}
-
-	var lastErr error
-	for _, dnsSrv := range s.cfg.DNSServers {
-		for _, proto := range []string{"udp", "tcp"} {
-			if ctx.Err() != nil {
-				return "", ctx.Err()
-			}
+	// Explicit test-only DNSServers override (used by TestBenignSamplerPureGoDNSFallback).
+	if len(s.cfg.DNSServers) > 0 {
+		var lastErr error
+		for _, dnsSrv := range s.cfg.DNSServers {
 			srv := dnsSrv
-			netProto := proto
 			res := &net.Resolver{
 				PreferGo: true,
 				Dial: func(dctx context.Context, _, _ string) (net.Conn, error) {
-					if netProto == "tcp" && s.cfg.DialContext != nil {
-						return s.cfg.DialContext(dctx, "tcp", srv)
-					}
 					d := netutil.NewNoMPTCPDialer(2 * time.Second)
-					return d.DialContext(dctx, netProto, srv)
+					return d.DialContext(dctx, "udp", srv)
 				},
 			}
 			qctx, qcancel := context.WithTimeout(ctx, 2*time.Second)
@@ -439,55 +468,27 @@ func (s *BenignSampler) resolveDialAddr(ctx context.Context, addr string) (strin
 			}
 			lastErr = lerr
 		}
+		if lastErr == nil {
+			lastErr = fmt.Errorf("no IPv4 address for %s", host)
+		}
+		return "", lastErr
 	}
-	if lastErr == nil {
-		lastErr = fmt.Errorf("no IPv4 address for %s", host)
-	}
-	return "", lastErr
-}
 
-var (
-	platformRootsOnce sync.Once
-	platformRootsPool *x509.CertPool
-)
-
-// platformRootCAs loads the OS system cert pool plus Android's official Conscrypt/system CA directories
-// (/apex/com.android.conscrypt/cacerts on Android 14+, /system/etc/security/cacerts on Android 8-13),
-// which Go's GOOS=linux crypto/x509 does not scan automatically under CGO_ENABLED=0.
-func platformRootCAs() *x509.CertPool {
-	platformRootsOnce.Do(func() {
-		pool, err := x509.SystemCertPool()
-		if err != nil || pool == nil {
-			pool = x509.NewCertPool()
-		}
-		if runtime.GOOS == "linux" {
-			loadCACertDir(pool, "/apex/com.android.conscrypt/cacerts")
-			loadCACertDir(pool, "/system/etc/security/cacerts")
-		}
-		platformRootsPool = pool
-	})
-	return platformRootsPool
-}
-
-func loadCACertDir(pool *x509.CertPool, dir string) int {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return 0
+	// Production: strictly use IP-pinned encrypted DoH/DoT (immune to MSK-IX plaintext UDP/53 hijacking
+	// AND works natively on CGO_ENABLED=0 Android without /etc/resolv.conf!).
+	var upstreams []netutil.SecureDNSUpstream
+	if netutil.IsDomesticRUDomain(host) {
+		upstreams = append(upstreams, netutil.DomesticSecureDNSUpstreams...)
+		upstreams = append(upstreams, netutil.ForeignSecureDNSUpstreams...)
+	} else {
+		upstreams = append(upstreams, netutil.ForeignSecureDNSUpstreams...)
+		upstreams = append(upstreams, netutil.DomesticSecureDNSUpstreams...)
 	}
-	loaded := 0
-	for _, de := range entries {
-		if de.IsDir() {
-			continue
-		}
-		data, rerr := os.ReadFile(filepath.Join(dir, de.Name()))
-		if rerr != nil || len(data) == 0 {
-			continue
-		}
-		if pool.AppendCertsFromPEM(data) {
-			loaded++
-		}
+	ips, serr := netutil.ResolveHostIPv4Secure(ctx, host, upstreams, s.cfg.DialContext)
+	if serr == nil && len(ips) > 0 {
+		return cacheAndReturn(ips[0].String())
 	}
-	return loaded
+	return "", fmt.Errorf("encrypted DoH/DoT resolve %s failed: %w", host, serr)
 }
 
 func (s *BenignSampler) recordProbeErr(tgt BenignTarget, t0 time.Time, stage string, err error) {

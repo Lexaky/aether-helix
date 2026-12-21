@@ -151,6 +151,7 @@ type activeLeg struct {
 	ewmaJitterUs        atomic.Int64 // Live EWMA RTT jitter in microseconds
 	cachedBanditMilli   atomic.Int64 // Cached LinUCB score * 1000 updated on PONG
 	txBytes             atomic.Int64 // Bytes flushed to hs
+	rxBytes             atomic.Int64 // Bytes received on this leg (bidirectional progress for StallBreaker curtain check)
 	txQueuedBytes       atomic.Int64 // Bytes dispatched onto this leg (catches blocked Write stalls too!)
 	txFrames            atomic.Int64
 	ackedBytes          atomic.Int64 // Bytes acknowledged on this leg (StallBreaker 8-32KB curtain check!)

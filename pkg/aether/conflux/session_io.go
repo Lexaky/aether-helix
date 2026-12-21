@@ -1247,6 +1247,7 @@ func (s *Session) rxLegLoop(al *activeLeg) {
 			}
 		}
 		nowNs := time.Now().UnixNano()
+		al.rxBytes.Add(int64(muxHdrSize + len(f.payload)))
 		al.lastRxNs.Store(nowNs)
 		al.probeSentNs.Store(0)
 		if (framesRead & 15) == 1 {

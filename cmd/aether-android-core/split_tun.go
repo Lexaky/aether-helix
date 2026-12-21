@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"proto-lab/pkg/aether/core"
+	"proto-lab/pkg/aether/netutil"
 )
 
 const (
@@ -23,10 +24,12 @@ const (
 	sniPeekTimeout        = 200 * time.Millisecond
 )
 
+// Domestic UDP fallback used ONLY for .ru / RU GeoDNS when encrypted Yandex DoT (77.88.8.8:853)
+// is unavailable. Foreign 1.1.1.1:53 / 8.8.8.8:53 plaintext UDP is NEVER used over Russian ISPs
+// to prevent MSK-IX UDP/53 NXDOMAIN hijacking (v8.2.4).
 var defaultDirectDNSUpstreams = []string{
-	"77.88.8.8:53", // Yandex DNS (fast domestic GeoDNS for .ru / RU CDNs)
-	"1.1.1.1:53",
-	"8.8.8.8:53",
+	"77.88.8.8:53",
+	"77.88.8.1:53",
 }
 
 // parseDNSQuestionName extracts the first question's QNAME as a lowercase dotted string
@@ -260,6 +263,20 @@ func (t *directIPTable) Clear() {
 	t.mu.Lock()
 	clear(t.entries)
 	t.mu.Unlock()
+}
+
+// directSecureDNSQuery resolves a Split-Tunnel direct domain using encrypted IP-pinned DoT/DoH
+// (immune to MSK-IX plaintext UDP/53 hijacking):
+//   - Domestic .ru/RU domains -> encrypted Yandex DoT (77.88.8.8:853) with domestic 77.88.8.8:53 fallback
+//   - Non-RU direct domains   -> strictly encrypted Foreign DoH/DoT (1.1.1.1:443 / 8.8.8.8:443 / 9.9.9.9:443)
+func directSecureDNSQuery(ctx context.Context, qname string, query []byte) ([]byte, error) {
+	if netutil.IsDomesticRUDomain(qname) {
+		if resp, err := netutil.QueryWireSecureDNS(ctx, query, netutil.DomesticSecureDNSUpstreams, nil); err == nil {
+			return resp, nil
+		}
+		return directUDPDNSQuery(ctx, query, defaultDirectDNSUpstreams)
+	}
+	return netutil.QueryWireSecureDNS(ctx, query, netutil.ForeignSecureDNSUpstreams, nil)
 }
 
 // directUDPDNSQuery resolves a Split-Tunnel direct domain via direct UDP DNS (bypassing TUN automatically

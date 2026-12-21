@@ -534,8 +534,10 @@ func (m *tunManager) handleDNSPacket(query []byte, destination M.Socksaddr, writ
 	sr := m.engine.SplitRouter()
 	splitOn := sr != nil && sr.Enabled()
 	wantDirect := false
+	qname := ""
 	if splitOn {
-		if qname := parseDNSQuestionName(query); qname != "" {
+		qname = parseDNSQuestionName(query)
+		if qname != "" {
 			wantDirect = sr.MatchDomain(qname) == core.RouteDirect
 		}
 	}
@@ -560,8 +562,8 @@ func (m *tunManager) handleDNSPacket(query []byte, destination M.Socksaddr, writ
 		usedDirectDNS bool
 	)
 	if wantDirect {
-		dctx, cancel := context.WithTimeout(parentCtx, 2*time.Second)
-		resp, err = directUDPDNSQuery(dctx, query, defaultDirectDNSUpstreams)
+		dctx, cancel := context.WithTimeout(parentCtx, 2500*time.Millisecond)
+		resp, err = directSecureDNSQuery(dctx, qname, query)
 		cancel()
 		if err == nil && len(resp) >= 12 {
 			usedDirectDNS = true
