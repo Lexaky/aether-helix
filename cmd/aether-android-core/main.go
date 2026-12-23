@@ -38,6 +38,8 @@ func main() {
 
 	engine := core.NewClientEngine()
 	engine.SetLowMemoryMode(true)
+	outerDialer := newAndroidOuterDialer()
+	engine.SetOuterDialer(outerDialer.DialContext)
 	if td := strings.TrimSpace(*telemetryDir); td != "" {
 		if terr := engine.SetTelemetryDir(td, "android", true, true); terr != nil {
 			log.Printf("[WARN] R0 telemetry init failed (%s): %v", td, terr)
@@ -65,7 +67,7 @@ func main() {
 		log.Fatalf("[SEC] control unix socket init failed: %v", err)
 	}
 
-	mux := newControlMux(engine, tunMgr, cronet)
+	mux := newControlMuxWithDialer(engine, tunMgr, cronet, outerDialer)
 	srv := &http.Server{
 		Handler:           requireAPIToken(apiToken, mux),
 		ReadHeaderTimeout: 5 * time.Second,

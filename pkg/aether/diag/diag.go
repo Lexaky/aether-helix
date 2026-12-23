@@ -261,7 +261,7 @@ func percentile(vals []float64, p float64) float64 {
 }
 
 var (
-	reSecretKV  = regexp.MustCompile(`(?i)\b(psk|sec|secret|token|password|key)=([^\s&;,]+)`)
+	reSecretKV  = regexp.MustCompile(`(?i)\b(psk|sec|secret|token|password|mail_pass|key)=([^\s&;,]+)`)
 	reAetherURI = regexp.MustCompile(`aether://[^\s"']+`)
 	reHex64     = regexp.MustCompile(`\b[0-9a-fA-F]{64}\b`)
 )
@@ -285,7 +285,7 @@ func redactDetailMap(in map[string]any) map[string]any {
 	out := make(map[string]any, len(in))
 	for k, v := range in {
 		kl := strings.ToLower(k)
-		if strings.Contains(kl, "psk") || strings.Contains(kl, "secret") || strings.Contains(kl, "token") || strings.Contains(kl, "password") || kl == "uri" {
+		if strings.Contains(kl, "psk") || strings.Contains(kl, "secret") || strings.Contains(kl, "token") || strings.Contains(kl, "password") || strings.Contains(kl, "mail_pass") || kl == "uri" {
 			out[k] = "<redacted>"
 			continue
 		}

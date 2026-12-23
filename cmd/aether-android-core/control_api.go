@@ -24,6 +24,7 @@ const (
 type tunController interface {
 	Active() bool
 	ResetDNSConn()
+	SetMailMode(enabled bool)
 	ResetNetwork()
 	StopTun()
 }
@@ -146,6 +147,10 @@ func applyAndroidConfigDefaults(cfg *core.Config) {
 }
 
 func newControlMux(engine *core.ClientEngine, tunMgr tunController, cronet *cronetBridge) *http.ServeMux {
+	return newControlMuxWithDialer(engine, tunMgr, cronet, nil)
+}
+
+func newControlMuxWithDialer(engine *core.ClientEngine, tunMgr tunController, cronet *cronetBridge, outer *androidOuterDialer) *http.ServeMux {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
@@ -185,12 +190,19 @@ func newControlMux(engine *core.ClientEngine, tunMgr tunController, cronet *cron
 			return
 		}
 		var netMeta struct {
-			NetType string `json:"net_type"`
+			NetType   string   `json:"net_type"`
+			SystemDNS []string `json:"system_dns"`
 		}
-		if json.Unmarshal(rawBody, &netMeta) == nil && strings.TrimSpace(netMeta.NetType) != "" {
-			engine.SetNetworkType(netMeta.NetType, "vpn_start")
+		if json.Unmarshal(rawBody, &netMeta) == nil {
+			if strings.TrimSpace(netMeta.NetType) != "" {
+				engine.SetNetworkType(netMeta.NetType, "vpn_start")
+			}
+			if outer != nil && len(netMeta.SystemDNS) > 0 {
+				outer.SetSystemDNS(netMeta.SystemDNS)
+			}
 		}
 		applyAndroidConfigDefaults(&cfg)
+		tunMgr.SetMailMode(cfg.Carrier == core.CarrierMail)
 		if err := engine.Start(cfg); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -218,14 +230,22 @@ func newControlMux(engine *core.ClientEngine, tunMgr tunController, cronet *cron
 			return
 		}
 		var req struct {
-			NetType string `json:"net_type"`
-			Reason  string `json:"reason"`
+			NetType   string   `json:"net_type"`
+			Reason    string   `json:"reason"`
+			SystemDNS []string `json:"system_dns"`
 		}
 		if r.Body != nil {
 			_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req)
 		}
 		if strings.TrimSpace(req.NetType) != "" {
 			engine.SetNetworkType(req.NetType, req.Reason)
+		}
+		if outer != nil {
+			if len(req.SystemDNS) > 0 {
+				outer.SetSystemDNS(req.SystemDNS)
+			} else {
+				outer.ClearCache()
+			}
 		}
 		tunMgr.ResetDNSConn()
 		tunMgr.ResetNetwork()
@@ -263,6 +283,63 @@ func newControlMux(engine *core.ClientEngine, tunMgr tunController, cronet *cron
 		rep := engine.RunSelfProbe(cfg)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(rep)
+	})
+
+	mux.HandleFunc("/api/mail-probe", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSONError(w, http.StatusMethodNotAllowed, "POST only")
+			return
+		}
+		rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		cfg := core.Config{UDPRelay: true, Carrier: core.CarrierMail}
+		if err := json.Unmarshal(rawBody, &cfg); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		var netMeta struct {
+			SystemDNS []string `json:"system_dns"`
+		}
+		if json.Unmarshal(rawBody, &netMeta) == nil && outer != nil && len(netMeta.SystemDNS) > 0 {
+			outer.SetSystemDNS(netMeta.SystemDNS)
+		}
+		applyAndroidConfigDefaults(&cfg)
+		res, perr := engine.ProbeMailCarrierContext(r.Context(), cfg)
+		out := struct {
+			OK           bool    `json:"ok"`
+			Provider     string  `json:"provider"`
+			ServerAddr   string  `json:"server_addr"`
+			ConnectMs    float64 `json:"connect_ms"`
+			DraftRTTMs   float64 `json:"draft_rtt_ms"`
+			TxFolder     string  `json:"tx_folder"`
+			RxFolder     string  `json:"rx_folder"`
+			SingleFolder bool    `json:"single_folder"`
+			Capabilities string  `json:"capabilities"`
+			Error        string  `json:"error,omitempty"`
+		}{
+			Provider:   cfg.MailCarrierConfig().Provider,
+			ServerAddr: cfg.EffectiveMailIMAPAddr(),
+		}
+		if res != nil {
+			out.OK = res.OK
+			out.Provider = res.Provider
+			out.ServerAddr = res.ServerAddr
+			out.ConnectMs = res.ConnectMs
+			out.DraftRTTMs = res.DraftRTTMs
+			out.TxFolder = res.TxFolder
+			out.RxFolder = res.RxFolder
+			out.SingleFolder = res.SingleFolder
+			out.Capabilities = res.Capabilities
+		}
+		if perr != nil {
+			out.OK = false
+			out.Error = perr.Error()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(out)
 	})
 
 	mux.HandleFunc("/api/parse-uri", func(w http.ResponseWriter, r *http.Request) {

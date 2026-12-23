@@ -25,6 +25,7 @@ import (
 	"proto-lab/pkg/aether/diag"
 	"proto-lab/pkg/aether/h2connect"
 	"proto-lab/pkg/aether/helix_crypto"
+	"proto-lab/pkg/aether/mail_carrier"
 	"proto-lab/pkg/aether/netguise_huma"
 	"proto-lab/pkg/aether/netutil"
 	"proto-lab/pkg/aether/reality"
@@ -57,8 +58,10 @@ type ServerConfig struct {
 	PublicIP                 string             // Public IP (used by optional full_carriers WebRTC ICE)
 	TCPPort                  int                // Unified HTTPS/HTTP2 port (default 443; explicit overrides e.g. 8443 honored)
 	UDPSidecarPort           int                // Phase C: Lightweight stateless UDP-Sidecar port (0 = same as TCPPort; <0 = disabled)
-	XHTTPPath                string             // Phase D: CDN Split-HTTP base path (default "/api/v2/xhttp")
-	XHTTPOriginAddr          string             // Phase D: Optional local HTTP origin listener (e.g. "127.0.0.1:8080") for Caddy/Nginx/Cloudflare Tunnel
+	XHTTPPath                string              // Phase D: CDN Split-HTTP base path (default "/api/v2/xhttp")
+	XHTTPOriginAddr          string              // Phase D: Optional local HTTP origin listener (e.g. "127.0.0.1:8080") for Caddy/Nginx/Cloudflare Tunnel
+	MailCarrier              mail_carrier.Config   // Whitelist Mode: Optional IMAP4rev1 Drafts listener (enabled when Username+Password set)
+	MailCarriers             []mail_carrier.Config // Whitelist Mode: Optional multiple simultaneous IMAP mailboxes (e.g. Yandex + Rambler)
 	QUICPort                 int                // Optional MASQUE QUIC UDP port (full_carriers tag)
 	RTCPort                  int                // Optional Obscura-RTP WebRTC UDP port (full_carriers tag)
 	WATMPort                 int                // Optional WATER WASM TCP port (full_carriers tag)
@@ -99,6 +102,8 @@ type Server struct {
 	udpSidecar      *udpsidecar.Server
 	xhttpSrv        *xhttp_carrier.Server
 	xhttpOriginHTTP *http.Server
+	mailMu          sync.Mutex
+	mailSrvs        []*mail_carrier.Server
 	userStore       *users.Store
 	ownsUserStore   bool
 	humaSrv         *netguise_huma.Server
@@ -350,6 +355,31 @@ func (s *Server) XHTTPServer() *xhttp_carrier.Server {
 		return nil
 	}
 	return s.xhttpSrv
+}
+
+// MailServer returns the first active Whitelist IMAP Drafts carrier server (nil if disabled or connecting).
+func (s *Server) MailServer() *mail_carrier.Server {
+	if s == nil {
+		return nil
+	}
+	s.mailMu.Lock()
+	defer s.mailMu.Unlock()
+	if len(s.mailSrvs) == 0 {
+		return nil
+	}
+	return s.mailSrvs[0]
+}
+
+// MailServers returns all currently active Whitelist IMAP Drafts carrier listeners.
+func (s *Server) MailServers() []*mail_carrier.Server {
+	if s == nil {
+		return nil
+	}
+	s.mailMu.Lock()
+	defer s.mailMu.Unlock()
+	out := make([]*mail_carrier.Server, len(s.mailSrvs))
+	copy(out, s.mailSrvs)
+	return out
 }
 
 // UDPSidecar returns the active Phase C stateless UDP-Sidecar server (nil if disabled).
@@ -623,8 +653,9 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 					}
 				}
 			}
-			// Push Stork Direct-UDP Migration offer once per session when Exit-VPS has a direct UDP-Sidecar listener!
-			if udpSidecarSrv != nil && strings.TrimSpace(cfg.PublicIP) != "" && udpSidecarActualPort > 0 && sess.MarkUDPMigrateOffered() {
+			// Push Stork Direct-UDP Migration offer once per session when Exit-VPS has a direct UDP-Sidecar listener
+			// (skip for Whitelist Mail sessions, where the client has zero direct connectivity to the VPS IP).
+			if udpSidecarSrv != nil && sess.ActiveCarrier() != "mail" && strings.TrimSpace(cfg.PublicIP) != "" && udpSidecarActualPort > 0 && sess.MarkUDPMigrateOffered() {
 				if offer, oerr := udpsidecar.NewMigrationOffer(strings.TrimSpace(cfg.PublicIP), udpSidecarActualPort, 90*time.Second); oerr == nil {
 					if rawOffer, merr := offer.Marshal(); merr == nil {
 						_ = sess.SendControlExtension(conflux.CmdUDPMigrate, rawOffer)
@@ -797,8 +828,99 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 		}
 	}
 
+	// Whitelist Mode: Optional IMAP4rev1 Drafts carrier(s) (Yandex / Rambler / Mail.ru / Custom).
+	// Supports running multiple mailboxes simultaneously (e.g. Yandex + Rambler side by side).
+	var rawMailCfgs []mail_carrier.Config
+	if strings.TrimSpace(cfg.MailCarrier.Username) != "" || strings.TrimSpace(cfg.MailCarrier.Password) != "" {
+		rawMailCfgs = append(rawMailCfgs, cfg.MailCarrier)
+	}
+	for _, extra := range cfg.MailCarriers {
+		if strings.TrimSpace(extra.Username) != "" || strings.TrimSpace(extra.Password) != "" {
+			rawMailCfgs = append(rawMailCfgs, extra)
+		}
+	}
+
+	var mailCfgs []mail_carrier.Config
+	seenMail := make(map[string]struct{}, len(rawMailCfgs))
+	for _, mc := range rawMailCfgs {
+		if strings.TrimSpace(mc.PSK) == "" {
+			mc.PSK = cfg.PSK
+		}
+		mc = mc.Normalized()
+		if err := mc.Validate(); err != nil {
+			srvCancel()
+			if xhttpOriginHTTP != nil {
+				_ = xhttpOriginHTTP.Close()
+			}
+			_ = xhttpSrv.Close()
+			if udpSidecarSrv != nil {
+				_ = udpSidecarSrv.Close()
+			}
+			anonPQRing.Close()
+			_ = helixReg.Close()
+			_ = humaSrv.Close()
+			if telCol != nil {
+				telCol.Close()
+			}
+			rec.Close()
+			return nil, fmt.Errorf("mail carrier config (%s): %w", mc.Username, err)
+		}
+		dedupKey := strings.ToLower(mc.ServerAddr + "|" + mc.Username + "|" + mc.Channel)
+		if _, dup := seenMail[dedupKey]; dup {
+			continue
+		}
+		seenMail[dedupKey] = struct{}{}
+		if mc.Logf == nil {
+			mc.Logf = log.Printf
+		}
+		mailCfgs = append(mailCfgs, mc)
+	}
+
+	var mailSrvs []*mail_carrier.Server
+	var mailRetryCfgs []mail_carrier.Config
+	for _, mcfg := range mailCfgs {
+		provTag := mcfg.Provider
+		onMailStream := func(st io.ReadWriteCloser) {
+			rec.Record(diag.Event{Carrier: "mail", Kind: "session_ok", Detail: map[string]any{"via": "mail", "provider": provTag}})
+			if err := helixReg.HandleCarrierLeg(st, "mail"); err != nil {
+				rec.Record(diag.Event{Level: "warn", Carrier: "mail", Kind: "session_err", Error: err.Error(), Detail: map[string]any{"via": "mail", "provider": provTag}})
+			}
+		}
+		ms, merr := mail_carrier.StartServer(srvCtx, mcfg, onMailStream)
+		if merr != nil {
+			if cfg.AllowPrivateForTest {
+				srvCancel()
+				for _, started := range mailSrvs {
+					_ = started.Close()
+				}
+				if xhttpOriginHTTP != nil {
+					_ = xhttpOriginHTTP.Close()
+				}
+				_ = xhttpSrv.Close()
+				if udpSidecarSrv != nil {
+					_ = udpSidecarSrv.Close()
+				}
+				anonPQRing.Close()
+				_ = helixReg.Close()
+				_ = humaSrv.Close()
+				if telCol != nil {
+					telCol.Close()
+				}
+				rec.Close()
+				return nil, fmt.Errorf("start mail carrier (%s): %w", mcfg.Username, merr)
+			}
+			log.Printf("[Aether-Mail:%s] initial IMAP connect failed (%v); retrying in background while :%d Reality stays active", mcfg.Provider, merr, cfg.TCPPort)
+			mailRetryCfgs = append(mailRetryCfgs, mcfg)
+		} else {
+			mailSrvs = append(mailSrvs, ms)
+		}
+	}
+
 	cleanupInit := func() {
 		srvCancel()
+		for _, ms := range mailSrvs {
+			_ = ms.Close()
+		}
 		if xhttpOriginHTTP != nil {
 			_ = xhttpOriginHTTP.Close()
 		}
@@ -1019,6 +1141,7 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 		udpSidecar:      udpSidecarSrv,
 		xhttpSrv:        xhttpSrv,
 		xhttpOriginHTTP: xhttpOriginHTTP,
+		mailSrvs:        mailSrvs,
 		userStore:       userStore,
 		ownsUserStore:   ownsUserStore,
 		humaSrv:         humaSrv,
@@ -1045,6 +1168,42 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 		Capabilities:  []string{"swrlnc", "olympus-rlcc", "uniproxy", "stork", "h2wf", "netguise", "hlx91", "akem-pq-fs", "akem-pq-wire", "manifest-chain"},
 	})
 	srvRef.Store(srv)
+	for _, retryCfg := range mailRetryCfgs {
+		go func(ctx context.Context, s *Server, mcfg mail_carrier.Config) {
+			provTag := mcfg.Provider
+			onMailStream := func(st io.ReadWriteCloser) {
+				rec.Record(diag.Event{Carrier: "mail", Kind: "session_ok", Detail: map[string]any{"via": "mail", "provider": provTag}})
+				if err := helixReg.HandleCarrierLeg(st, "mail"); err != nil {
+					rec.Record(diag.Event{Level: "warn", Carrier: "mail", Kind: "session_err", Error: err.Error(), Detail: map[string]any{"via": "mail", "provider": provTag}})
+				}
+			}
+			backoff := 5 * time.Second
+			for ctx.Err() == nil {
+				t := time.NewTimer(backoff)
+				select {
+				case <-ctx.Done():
+					t.Stop()
+					return
+				case <-t.C:
+				}
+				ms, merr := mail_carrier.StartServer(ctx, mcfg, onMailStream)
+				if merr != nil {
+					log.Printf("[Aether-Mail:%s] reconnect retry failed (%v); next retry in %s", mcfg.Provider, merr, backoff)
+					backoff = min(backoff*2, 60*time.Second)
+					continue
+				}
+				s.mailMu.Lock()
+				if ctx.Err() != nil {
+					s.mailMu.Unlock()
+					_ = ms.Close()
+					return
+				}
+				s.mailSrvs = append(s.mailSrvs, ms)
+				s.mailMu.Unlock()
+				return
+			}
+		}(srvCtx, srv, retryCfg)
+	}
 	// R4-wire: Periodically rotate the ML-KEM-768 anonymity key ring (default 6h, 12h grace window)
 	// so expired decapsulation seeds are proactively evicted & wiped in production for Forward Secrecy.
 	rotInterval := cfg.AnonPQRotateInterval
@@ -1133,8 +1292,8 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 		},
 	})
 
-	log.Printf("[Aether-Helix v8.2.5 Server] READY -> Reality+O1Users+R4Wire+R5Chain+R8Parity+R0Tel(%v)+NoMPTCP+(:%d/tcp -> %s, pool=%d) | XHTTP=%s(H2WF) | UDP-Sidecar=%v | Stealth=%s | %s",
-		telCol != nil, cfg.TCPPort, activeDonor, poolSize, xhttpSrv.BasePath(), udpSidecarSrv != nil, cfg.StealthProfile, optSrv.Banner())
+	log.Printf("[Aether-Helix v8.2.5 Server] READY -> Reality+O1Users+R4Wire+R5Chain+R8Parity+R0Tel(%v)+NoMPTCP+(:%d/tcp -> %s, pool=%d) | XHTTP=%s(H2WF) | MailDrafts=%d | UDP-Sidecar=%v | Stealth=%s | %s",
+		telCol != nil, cfg.TCPPort, activeDonor, poolSize, xhttpSrv.BasePath(), len(mailCfgs), udpSidecarSrv != nil, cfg.StealthProfile, optSrv.Banner())
 	return srv, nil
 }
 
@@ -1168,6 +1327,15 @@ func (s *Server) Close() error {
 	}
 	if s.xhttpSrv != nil {
 		_ = s.xhttpSrv.Close()
+	}
+	s.mailMu.Lock()
+	allMail := s.mailSrvs
+	s.mailSrvs = nil
+	s.mailMu.Unlock()
+	for _, ms := range allMail {
+		if ms != nil {
+			_ = ms.Close()
+		}
 	}
 	if s.ownsUserStore && s.userStore != nil {
 		_ = s.userStore.Close()

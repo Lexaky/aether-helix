@@ -128,6 +128,23 @@ func TestBuildTunRouteExclusionsServerIPLiteralAndZeroLoop(t *testing.T) {
 	if !anyPrefixContains(rangesNoSplit, netip.MustParseAddr("192.168.1.1")) {
 		t.Fatal("expected 192.168.1.1 to be covered when SplitTunnel=false")
 	}
+
+	// 3. Whitelist Mail Drafts mode: IMAP server IP must be excluded so outer IMAP never loops into TUN.
+	cfgMail := core.DefaultConfig("", "test-psk")
+	cfgMail.Carrier = core.CarrierMail
+	cfgMail.MailProvider = "yandex"
+	exclMail, err := buildTunRouteExclusions(context.Background(), cfgMail, func(_ context.Context, host string) ([]netip.Addr, error) {
+		if host != "imap.yandex.ru" {
+			return nil, fmt.Errorf("expected imap.yandex.ru, got %q", host)
+		}
+		return []netip.Addr{netip.MustParseAddr("77.88.21.125")}, nil
+	})
+	if err != nil {
+		t.Fatalf("buildTunRouteExclusions (mail): %v", err)
+	}
+	if !exclMail.Contains(netip.MustParseAddr("77.88.21.125")) {
+		t.Fatal("mail IMAP server IP 77.88.21.125 must be excluded from WinTun routes")
+	}
 }
 
 func TestBuildTunRouteExclusionsHostnameResolutionAndErrors(t *testing.T) {
@@ -1235,4 +1252,38 @@ func TestWindowsPhysicalInterfaceFallbackAndCache(t *testing.T) {
 		t.Fatalf("inactive TUN dialOuterBypassTUN failed: %v", err)
 	}
 	_ = c.Close()
+}
+
+func TestMailCarrierDNSTimeoutAndRouteExclusion(t *testing.T) {
+	// 1. Mail carrier route exclusions must exclude BOTH the IMAP server IP and literal VPS IP,
+	// while keeping ServerAddrs strictly IMAP IPs (never attempting IMAP connect to the VPS IP).
+	cfg := core.DefaultConfig("203.0.113.58", "psk-test-1234567890abcdef")
+	cfg.Carrier = core.CarrierMail
+	cfg.MailProvider = "yandex"
+	imapIP := netip.MustParseAddr("77.88.21.125")
+	excl, err := buildTunRouteExclusions(context.Background(), cfg, func(_ context.Context, host string) ([]netip.Addr, error) {
+		if host != "imap.yandex.ru" {
+			t.Fatalf("expected IMAP host lookup, got %q", host)
+		}
+		return []netip.Addr{imapIP}, nil
+	})
+	if err != nil {
+		t.Fatalf("buildTunRouteExclusions mail: %v", err)
+	}
+	if len(excl.ServerAddrs) != 1 || excl.ServerAddrs[0] != imapIP {
+		t.Fatalf("expected ServerAddrs=[%s], got %v", imapIP, excl.ServerAddrs)
+	}
+	if !excl.Contains(imapIP) || !excl.Contains(netip.MustParseAddr("203.0.113.58")) {
+		t.Fatalf("expected both IMAP IP and literal VPS IP excluded from WinTun routes")
+	}
+
+	// 2. persistentDNSTunnel.SetTimeout(mailCarrierDNSTimeout) updates query timeout cleanly.
+	p := newPersistentDNSTunnel(nil, nil, defaultDNSTimeout)
+	if got := p.currentTimeout(); got != defaultDNSTimeout {
+		t.Fatalf("initial timeout=%v, want %v", got, defaultDNSTimeout)
+	}
+	p.SetTimeout(mailCarrierDNSTimeout)
+	if got := p.currentTimeout(); got != mailCarrierDNSTimeout {
+		t.Fatalf("updated timeout=%v, want %v", got, mailCarrierDNSTimeout)
+	}
 }

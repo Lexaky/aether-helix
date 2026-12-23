@@ -249,6 +249,7 @@ type tunManager struct {
 	physIf              atomic.Pointer[winPhysicalIfState]
 	exclusions          atomic.Pointer[tunRouteExclusions]
 	active              atomic.Bool
+	mailMode            atomic.Bool
 	strictRouteDisabled atomic.Bool
 	ipv6Disabled        atomic.Bool
 	outerDNSRR          atomic.Uint32
@@ -373,6 +374,13 @@ func (m *tunManager) Start(cfg core.Config) error {
 	// BEFORE applying WinTun routes so multi-IP / DNS round-robin Helix legs NEVER loop into TUN (M-12).
 	stackCtx, cancel := context.WithCancel(context.Background())
 	m.exclusions.Store(excl)
+	isMail := cfg.Carrier == core.CarrierMail
+	m.mailMode.Store(isMail)
+	if isMail {
+		m.dnsPool.SetTimeout(mailCarrierDNSTimeout)
+	} else {
+		m.dnsPool.SetTimeout(defaultDNSTimeout)
+	}
 	physState := &winPhysicalIfState{ifMon: ifMon, ifFinder: ifFinder, stackCtx: stackCtx}
 	if di := ifMon.DefaultInterface(); di != nil && di.Index > 0 && !strings.EqualFold(di.Name, winTunName) {
 		physState.remember(di.Name, di.Index)
@@ -464,6 +472,7 @@ func (m *tunManager) Stop() {
 
 func (m *tunManager) stopLocked() {
 	wasActive := m.active.Swap(false)
+	m.mailMode.Store(false)
 	m.strictRouteDisabled.Store(false)
 	m.ipv6Disabled.Store(false)
 	if m.engine != nil {
@@ -614,6 +623,48 @@ func (m *tunManager) dialOuterBypassTUN(ctx context.Context, network, addr strin
 		return d.DialContext(ctx, network, addr)
 	}
 
+	// Whitelist Mail Drafts mode: NEVER waste 4s timing out against blocked foreign DoH/DoT
+	// (1.1.1.1/8.8.8.8) when dialing domestic IMAP (e.g. imap.yandex.ru)! Try pre-resolved
+	// IMAP IPs saved before TUN started FIRST, then domestic Yandex DoT bound to physical NIC.
+	var err error
+	if m.mailMode.Load() && splitErr == nil && host != "" && port != "" {
+		if excl := m.exclusions.Load(); excl != nil && len(excl.ServerAddrs) > 0 {
+			for _, srvIP := range excl.ServerAddrs {
+				if ctx != nil && ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				if c, derr := d.DialContext(ctx, network, net.JoinHostPort(srvIP.String(), port)); derr == nil {
+					return c, nil
+				} else {
+					err = derr
+				}
+			}
+		}
+		physDomDial := func(rctx context.Context, rnet, raddr string) (net.Conn, error) {
+			nd := netutil.DisableMultipathTCPDialer(&net.Dialer{
+				Timeout:   3 * time.Second,
+				KeepAlive: 30 * time.Second,
+				Control:   ctrl,
+			})
+			return nd.DialContext(rctx, rnet, raddr)
+		}
+		rctx, rcancel := context.WithTimeout(ctx, 4*time.Second)
+		domIPs, derr := netutil.ResolveHostIPv4Secure(rctx, host, netutil.DomesticSecureDNSUpstreams, physDomDial)
+		rcancel()
+		if derr == nil && len(domIPs) > 0 {
+			for _, dip := range domIPs {
+				if c, cerr := d.DialContext(ctx, network, net.JoinHostPort(dip.String(), port)); cerr == nil {
+					return c, nil
+				} else {
+					err = cerr
+				}
+			}
+		} else if derr != nil {
+			err = derr
+		}
+		return nil, err
+	}
+
 	// Hostname server: resolve via physical-NIC-bound encrypted DoH/DoT FIRST (immune to MSK-IX
 	// plaintext UDP/53 NXDOMAIN hijacking and WinTun DNS hijack deadlock!), then dial resulting IP.
 	physTCPDial := func(rctx context.Context, rnet, raddr string) (net.Conn, error) {
@@ -624,7 +675,6 @@ func (m *tunManager) dialOuterBypassTUN(ctx context.Context, network, addr strin
 		})
 		return nd.DialContext(rctx, rnet, raddr)
 	}
-	var err error
 	if splitErr == nil && host != "" && port != "" {
 		rctx, rcancel := context.WithTimeout(ctx, 4*time.Second)
 		secIPs, serr := netutil.ResolveHostIPv4Secure(rctx, host, netutil.ForeignSecureDNSUpstreams, physTCPDial)

@@ -25,6 +25,7 @@ import (
 	"proto-lab/pkg/aether/diag"
 	"proto-lab/pkg/aether/h2connect"
 	"proto-lab/pkg/aether/helix_crypto"
+	"proto-lab/pkg/aether/mail_carrier"
 	"proto-lab/pkg/aether/netguise_huma"
 	"proto-lab/pkg/aether/netutil"
 	"proto-lab/pkg/aether/reality"
@@ -924,12 +925,15 @@ func (e *ClientEngine) Status() EngineStatus {
 	var activeEpName, activeTier string
 	var epCount int
 	var activeHost = cfg.ServerHost
+	if cfg.Carrier == CarrierMail {
+		activeHost = cfg.EffectiveMailIMAPAddr()
+	}
 	if fm := e.getFailoverManager(); fm != nil {
 		epCount = fm.Count()
 		_, ep := fm.Active()
 		activeEpName = ep.Name
 		activeTier = ep.Tier
-		if ep.ServerHost != "" {
+		if cfg.Carrier != CarrierMail && ep.ServerHost != "" {
 			activeHost = ep.ServerHost
 		}
 	}
@@ -1081,6 +1085,53 @@ func (e *ClientEngine) RunSelfProbeContext(parent context.Context, cfg Config) P
 	return rep
 }
 
+// ProbeMailCarrierContext verifies IMAP login, capabilities (IDLE/LITERAL+/UIDPLUS),
+// folder resolution, and a signed draft write->read->delete round-trip using the active outer dialer.
+func (e *ClientEngine) ProbeMailCarrierContext(parent context.Context, cfg Config) (*mail_carrier.ProbeResult, error) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	mcfg := cfg.MailCarrierConfig()
+	mcfg.DialContext = e.getOuterDialer()
+	mcfg.Logf = e.Logf
+
+	pctx, cancel := context.WithTimeout(parent, 20*time.Second)
+	defer cancel()
+	res, err := mail_carrier.Probe(pctx, mcfg, true)
+	if err != nil {
+		e.Logf("Mail-Probe FAIL (%s / %s): %v", mcfg.ServerAddr, mcfg.Username, err)
+	} else {
+		e.Logf("Mail-Probe OK (%s, connect=%.0fms, draftRTT=%.0fms, tx=%s, rx=%s, caps=[%s])",
+			res.ServerAddr, res.ConnectMs, res.DraftRTTMs, res.TxFolder, res.RxFolder, res.Capabilities)
+	}
+	if e.Diag != nil {
+		ev := diag.Event{
+			Carrier: "mail",
+			Kind:    "mail_probe",
+			Target:  mcfg.ServerAddr,
+			Detail: map[string]any{
+				"provider":      mcfg.Provider,
+				"ok":            res != nil && res.OK,
+				"connect_ms":    0.0,
+				"draft_rtt_ms":  0.0,
+				"capabilities":  "",
+				"single_folder": res != nil && res.SingleFolder,
+			},
+		}
+		if res != nil {
+			ev.Detail["connect_ms"] = res.ConnectMs
+			ev.Detail["draft_rtt_ms"] = res.DraftRTTMs
+			ev.Detail["capabilities"] = res.Capabilities
+		}
+		if err != nil {
+			ev.Level = "warn"
+			ev.Error = err.Error()
+		}
+		e.Diag.Record(ev)
+	}
+	return res, err
+}
+
 func (e *ClientEngine) Start(cfg Config) error {
 	e.startStopMu.Lock()
 	defer e.startStopMu.Unlock()
@@ -1101,7 +1152,15 @@ func (e *ClientEngine) Start(cfg Config) error {
 	if _, err := e.buildRealityDialOptions(cfg); err != nil {
 		return err
 	}
-	if !isLoopbackTestHost(cfg.ServerHost) {
+	if cfg.Carrier == CarrierMail {
+		if err := cfg.MailCarrierConfig().Validate(); err != nil {
+			return err
+		}
+		if strings.TrimSpace(cfg.ServerHost) == "" {
+			cfg.ServerHost = cfg.EffectiveMailIMAPHost()
+		}
+	}
+	if !isLoopbackTestHost(cfg.ServerHost) && !(cfg.Carrier == CarrierMail && isLoopbackTestHost(cfg.EffectiveMailIMAPHost())) {
 		if err := ValidatePSK(cfg.PSK); err != nil {
 			return err
 		}
@@ -1130,8 +1189,8 @@ func (e *ClientEngine) Start(cfg Config) error {
 	e.splitRouter.Store(NewSplitRouter(cfg))
 
 	selected := cfg.Carrier
-	if selected == CarrierAuto || selected == "" || selected == CarrierCronet || selected == CarrierXHTTP {
-		// DPI-P0-7 / DPI-P1-03: Connect directly to Helix (Direct / XHTTP / H2Connect fallback)
+	if selected == CarrierAuto || selected == "" || selected == CarrierCronet || selected == CarrierXHTTP || selected == CarrierMail {
+		// DPI-P0-7 / DPI-P1-03: Connect directly to Helix (Direct / XHTTP / Mail / H2Connect fallback)
 		// without firing a telltale parallel 4ms Go-H2 Self-Probe socket on startup!
 		selected = CarrierHelix
 	}
@@ -1231,7 +1290,7 @@ func (e *ClientEngine) Start(cfg Config) error {
 		if col.HostRole() == "pc" {
 			col.SetNetType(telemetry.DetectLocalNetType())
 		}
-		if col.Dir() != "" && !isLoopbackTestHost(cfg.ServerHost) && !e.disableBenignSampler.Load() {
+		if col.Dir() != "" && !isLoopbackTestHost(cfg.ServerHost) && cfg.Carrier != CarrierMail && !e.disableBenignSampler.Load() {
 			osProf := reality.OSProfileAuto
 			if col.HostRole() == "android" {
 				osProf = reality.OSProfileAndroid
@@ -1466,6 +1525,12 @@ func (e *ClientEngine) dialSingleHelixCarrier(ctx context.Context, cfg Config, c
 		}
 		return conn, derr
 	}
+	if c == "mail" {
+		mcfg := cfg.MailCarrierConfig()
+		mcfg.DialContext = e.getOuterDialer()
+		mcfg.Logf = e.Logf
+		return mail_carrier.Dial(ctx, mcfg)
+	}
 	if c == "xhttp" {
 		downHost := strings.TrimSpace(cfg.XHTTPDownHost)
 		if downHost != "" && !strings.Contains(downHost, ":") {
@@ -1572,27 +1637,34 @@ func (e *ClientEngine) dialHelixLeg(cfg Config, preferred string) (io.ReadWriteC
 		runCtx = context.Background()
 	}
 
-	// CODE-P0-06: Gate Android Cronet strictly to eligible WebPKI domain/CDN endpoints
-	// (never against raw-IP Reality self-signed servers, and never stealing Happy Eyeballs slot 1 from h2connect!).
-	cronetAllowed := hasCronet && IsCronetEligible(cfg)
-	order := make([]string, 0, len(baseOrder)+len(customExt)+1)
-	if preferred == "cronet" && cronetAllowed {
-		order = append(order, "cronet")
-		order = append(order, baseOrder...)
-		order = append(order, customExt...)
-	} else if len(baseOrder) >= 2 {
-		// Slot 0: primary (direct), Slot 1: h2connect (uTLS Chrome 133 + Reality + EKM)
-		order = append(order, baseOrder[0], baseOrder[1])
-		order = append(order, customExt...)
-		if cronetAllowed {
-			order = append(order, "cronet")
-		}
-		order = append(order, baseOrder[2:]...)
+	// Whitelist Mail Mode strict isolation: NEVER race Happy Eyeballs against Cronet, direct TCP,
+	// or any custom external dialer (zero non-IMAP packets even when ServerHost is a domain/empty).
+	var order []string
+	if preferred == "mail" {
+		order = []string{"mail"}
 	} else {
-		order = append(order, baseOrder...)
-		order = append(order, customExt...)
-		if cronetAllowed {
+		// CODE-P0-06: Gate Android Cronet strictly to eligible WebPKI domain/CDN endpoints
+		// (never against raw-IP Reality self-signed servers, and never stealing Happy Eyeballs slot 1 from h2connect!).
+		cronetAllowed := hasCronet && IsCronetEligible(cfg)
+		order = make([]string, 0, len(baseOrder)+len(customExt)+1)
+		if preferred == "cronet" && cronetAllowed {
 			order = append(order, "cronet")
+			order = append(order, baseOrder...)
+			order = append(order, customExt...)
+		} else if len(baseOrder) >= 2 {
+			// Slot 0: primary (direct), Slot 1: h2connect (uTLS Chrome 133 + Reality + EKM)
+			order = append(order, baseOrder[0], baseOrder[1])
+			order = append(order, customExt...)
+			if cronetAllowed {
+				order = append(order, "cronet")
+			}
+			order = append(order, baseOrder[2:]...)
+		} else {
+			order = append(order, baseOrder...)
+			order = append(order, customExt...)
+			if cronetAllowed {
+				order = append(order, "cronet")
+			}
 		}
 	}
 
@@ -1792,10 +1864,33 @@ func (e *ClientEngine) dialSessionForEndpoint(baseCfg Config, fm *FailoverManage
 	}
 
 	preferred := "direct"
-	if epCfg.Carrier == CarrierXHTTP || NormalizeTier(ep.Tier) == TierCDN {
+	if epCfg.Carrier == CarrierMail {
+		preferred = "mail"
+	} else if epCfg.Carrier == CarrierXHTTP || NormalizeTier(ep.Tier) == TierCDN {
 		preferred = "xhttp"
 	} else if epCfg.Carrier == CarrierCronet {
 		preferred = "cronet"
+	}
+	if preferred == "mail" {
+		// Whitelist IMAP Drafts profile: 1 persistent Conflux leg backed by multi-lane parallel
+		// IMAP APPEND workers inside mail_carrier, zero XMUX stream-reuse/time/byte rotations,
+		// zero decoy Maybenot drafts, generous 45s timeouts, and a 4 MiB stream window.
+		mpCfg.TargetLegs = 1
+		mpCfg.MaxLegs = 1
+		mpCfg.RotateInterval = 0
+		mpCfg.RotateBytes = 0
+		mpCfg.XMUX = conflux.XMUXConfig{Enabled: false}
+		mpCfg.EnableMaybenot = false
+		mpCfg.EnableSplitPath = false
+		mpCfg.EnableCrossPathRLNC = false
+		mpCfg.EnableSTORM = false
+		mpCfg.RTOMin = 3 * time.Second
+		mpCfg.PongTimeout = 45 * time.Second
+		mpCfg.StallTimeout = 45 * time.Second
+		mpCfg.OnStall = nil
+		if mpCfg.StreamReceiveWindow < 4<<20 {
+			mpCfg.StreamReceiveWindow = 4 << 20
+		}
 	}
 
 	curIdx := epIdx
@@ -1820,14 +1915,16 @@ func (e *ClientEngine) dialSessionForEndpoint(baseCfg Config, fm *FailoverManage
 			return conn, carrier, nil
 		}
 
-		if fm != nil {
+		if fm != nil && baseCfg.Carrier != CarrierMail {
 			fm.RecordOutcome(idx, false, 0)
 			// Phase B Zero-Drop Same-Exit Continuity: if an alternate endpoint (e.g., RU ZTB v2 Bridge)
 			// reaches the EXACT same ExitStaticPub, attach a live Conflux leg via the alternate route!
 			if altIdx, altEp, ok := fm.SameExitAlternate(); ok {
 				altCfg := baseCfg.ConfigForEndpoint(altEp)
 				altPref := "direct"
-				if altCfg.Carrier == CarrierXHTTP || NormalizeTier(altEp.Tier) == TierCDN {
+				if altCfg.Carrier == CarrierMail {
+					altPref = "mail"
+				} else if altCfg.Carrier == CarrierXHTTP || NormalizeTier(altEp.Tier) == TierCDN {
 					altPref = "xhttp"
 				}
 				tAlt := time.Now()
@@ -1921,13 +2018,16 @@ func (e *ClientEngine) ensureHelixContext(ctx context.Context) (*conflux.Session
 
 		// Phase B Event-Driven Tiered Failover: only when primary fails AND multiple endpoints exist,
 		// run bounded tiered burst probe (Stage 1 direct -> Stage 2 cdn -> Stage 3 bridge) without 20s beacons!
-		if err != nil && fm.Count() > 1 && runCtx.Err() == nil {
+		// Never fail over out of strict Whitelist Mail mode onto direct VPS/CDN endpoints.
+		if err != nil && fm.Count() > 1 && runCtx.Err() == nil && cfg.Carrier != CarrierMail {
 			fm.RecordOutcome(activeIdx, false, 0)
 			bestIdx, bestEp, bestRTT, selErr := fm.SelectBestEndpoint(runCtx, activeIdx, func(pCtx context.Context, _ int, cand EndpointConfig) (time.Duration, error) {
 				pt0 := time.Now()
 				candCfg := cfg.ConfigForEndpoint(cand)
 				pref := "direct"
-				if candCfg.Carrier == CarrierXHTTP || NormalizeTier(cand.Tier) == TierCDN {
+				if candCfg.Carrier == CarrierMail {
+					pref = "mail"
+				} else if candCfg.Carrier == CarrierXHTTP || NormalizeTier(cand.Tier) == TierCDN {
 					pref = "xhttp"
 				}
 				c, cerr := e.dialSingleHelixCarrier(pCtx, candCfg, pref)
@@ -1991,6 +2091,10 @@ func (e *ClientEngine) ensureHelixContext(ctx context.Context) (*conflux.Session
 							m.Epoch, len(m.Endpoints), len(m.AltSNIs), m.Capabilities)
 					}
 				case conflux.CmdUDPMigrate:
+					// Whitelist Mail mode must NEVER send direct UDP packets to the VPS IP!
+					if usedEp.Carrier == CarrierMail || cfg.Carrier == CarrierMail {
+						return
+					}
 					if (!cfg.UDPFastPath && cfg.UDPBulkPacingMbps <= 0) || NormalizeStealthProfile(cfg.StealthProfile) == StealthDAITAMax {
 						return
 					}
@@ -2046,7 +2150,9 @@ func (e *ClientEngine) ensureHelixContext(ctx context.Context) (*conflux.Session
 			// on direct endpoints when enabled and NOT in DAITA-Max stealth profile!
 			wantUDP := (cfg.UDPFastPath || cfg.UDPBulkPacingMbps > 0) &&
 				NormalizeStealthProfile(cfg.StealthProfile) != StealthDAITAMax &&
-				NormalizeTier(usedEp.Tier) == TierDirect
+				NormalizeTier(usedEp.Tier) == TierDirect &&
+				usedEp.Carrier != CarrierMail &&
+				cfg.Carrier != CarrierMail
 			if wantUDP && e.udpAttachActive.CompareAndSwap(false, true) {
 				uPort := usedEp.UDPPort
 				if uPort == 0 {

@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"proto-lab/pkg/aether/mail_carrier"
 	"proto-lab/pkg/aether/reality"
 )
 
@@ -22,6 +23,7 @@ const (
 	CarrierAuto    CarrierMode = "auto"    // Aether-Helix v8.0 Direct -> H2Connect auto-selection (PQ + Conflux zero-drop handover)
 	CarrierHelix   CarrierMode = "helix"   // Aether-Helix v8.0: HLX9 X-Wing + RFC 5705 EKM + Conflux + Ephemeral Maybenot-v2
 	CarrierXHTTP   CarrierMode = "xhttp"   // Phase D: CDN-compatible Split-HTTP (packet-up POST + stream-down GET + xmux + E2E HLX9)
+	CarrierMail    CarrierMode = "mail"    // Whitelist Mode: IMAP4rev1 Drafts (Yandex/Rambler/Mail.ru + IDLE + LITERAL+ + E2E HLX9)
 	CarrierCronet  CarrierMode = "cronet"  // Explicit WebPKI CDN/domain Android Cronet carrier leg (non-IP WebPKI endpoints only)
 	CarrierAnyTLS  CarrierMode = "anytls"  // AnyTLS v2 TCP Stealth (Reality Chrome 133+ + Server-Pushed PaddingScheme)
 	CarrierObscura CarrierMode = "obscura" // Obscura-FEC In-Band SRTP VP8 + GF(2^8) RLNC (full_carriers)
@@ -168,6 +170,14 @@ type Config struct {
 	XHTTPDownHost           string           `json:"xhttp_down_host,omitempty"`           // Phase D: Optional separate CDN download host (split-path)
 	XHTTPDialIP             string           `json:"xhttp_dial_ip,omitempty"`             // Phase D: Optional clean CDN edge IP override
 	XHTTPInsecureSkipVerify bool             `json:"xhttp_insecure_test,omitempty"`       // Phase D: Test-only local self-signed CDN mock flag
+	MailProvider            string           `json:"mail_provider,omitempty"`             // Whitelist Mail: yandex | rambler | mailru | custom
+	MailIMAPAddr            string           `json:"mail_imap_addr,omitempty"`            // Whitelist Mail: IMAP host:port (auto-filled from provider if empty)
+	MailUser                string           `json:"mail_user,omitempty"`                 // Whitelist Mail: mailbox email address
+	MailPass                string           `json:"mail_pass,omitempty"`                 // Whitelist Mail: app password (masked in UI/diag)
+	MailFolder              string           `json:"mail_folder,omitempty"`               // Whitelist Mail: "auto" (dedicated C2S/S2C) or explicit folder (e.g. "Drafts")
+	MailChannel             string           `json:"mail_channel,omitempty"`              // Whitelist Mail: channel namespace (default "default")
+	MailWorkers             int              `json:"mail_workers,omitempty"`              // Whitelist Mail: parallel TX IMAP APPEND lanes (0 = auto: 3 client / 4 server; range 1..6)
+	MailInsecurePlainTCP    bool             `json:"mail_plain_test,omitempty"`           // Test-only local loopback IMAP mock flag
 	Endpoints               []EndpointConfig `json:"endpoints,omitempty"`                 // Phase B: Multi-server failover pool (Direct -> CDN -> RU-Bridge)
 	ExitStaticPub           string           `json:"exit_static_pub,omitempty"`           // Phase B: E2E Exit static pubkey when dialing via a Zero-Trust RU-Bridge
 	ExitPSK                 string           `json:"exit_psk,omitempty"`                  // Phase B: E2E Exit PSK when dialing via a Zero-Trust RU-Bridge
@@ -246,10 +256,60 @@ func (c Config) ToURI() string {
 	if c.XHTTPPath != "" {
 		q.Set("xhttp_path", c.XHTTPPath)
 	}
+	if c.Carrier == CarrierMail {
+		q.Set("carrier", string(CarrierMail))
+	}
+	if p := strings.TrimSpace(c.MailProvider); p != "" {
+		q.Set("mail_provider", mail_carrier.NormalizeProvider(p))
+	}
+	if addr := strings.TrimSpace(c.MailIMAPAddr); addr != "" {
+		q.Set("mail_imap", addr)
+	}
+	if f := strings.TrimSpace(c.MailFolder); f != "" {
+		q.Set("mail_folder", f)
+	}
+	if ch := strings.TrimSpace(c.MailChannel); ch != "" {
+		q.Set("mail_channel", ch)
+	}
+	if c.MailWorkers > 0 {
+		q.Set("mail_workers", strconv.Itoa(c.MailWorkers))
+	}
 	if len(q) > 0 {
 		out += "?" + q.Encode()
 	}
 	return out
+}
+
+// EffectiveMailIMAPAddr returns the normalized IMAP host:port for whitelist mail drafts mode.
+func (c Config) EffectiveMailIMAPAddr() string {
+	return mail_carrier.Config{
+		Provider:   c.MailProvider,
+		ServerAddr: c.MailIMAPAddr,
+	}.Normalized().ServerAddr
+}
+
+// EffectiveMailIMAPHost returns the hostname (without port) of the active IMAP mail server.
+func (c Config) EffectiveMailIMAPHost() string {
+	addr := c.EffectiveMailIMAPAddr()
+	if h, _, err := net.SplitHostPort(addr); err == nil && h != "" {
+		return h
+	}
+	return addr
+}
+
+// MailCarrierConfig constructs a normalized mail_carrier.Config from client Config.
+func (c Config) MailCarrierConfig() mail_carrier.Config {
+	return mail_carrier.Config{
+		Provider:    c.MailProvider,
+		ServerAddr:  c.MailIMAPAddr,
+		Username:    c.MailUser,
+		Password:    c.MailPass,
+		Mailbox:     c.MailFolder,
+		Channel:     c.MailChannel,
+		TxWorkers:   c.MailWorkers,
+		PSK:         c.PSK,
+		UsePlainTCP: c.MailInsecurePlainTCP,
+	}.Normalized()
 }
 
 // EffectiveExitStaticPub returns the E2E Exit server static public key (ExitStaticPub for bridges, else ServerStaticPub).
@@ -599,6 +659,26 @@ func ParseURI(raw string) (Config, error) {
 		if v := strings.TrimSpace(query.Get("xhttp_path")); v != "" {
 			cfg.XHTTPPath = v
 		}
+		if v := strings.TrimSpace(query.Get("mail_provider")); v != "" {
+			cfg.MailProvider = mail_carrier.NormalizeProvider(v)
+		}
+		if v := strings.TrimSpace(query.Get("mail_imap")); v != "" {
+			cfg.MailIMAPAddr = v
+		}
+		if v := strings.TrimSpace(query.Get("mail_user")); v != "" {
+			cfg.MailUser = v
+		}
+		if v := strings.TrimSpace(query.Get("mail_folder")); v != "" {
+			cfg.MailFolder = v
+		}
+		if v := strings.TrimSpace(query.Get("mail_channel")); v != "" {
+			cfg.MailChannel = v
+		}
+		if v := strings.TrimSpace(query.Get("mail_workers")); v != "" {
+			if n, err := strconv.Atoi(v); err == nil && n >= 0 && n <= 6 {
+				cfg.MailWorkers = n
+			}
+		}
 		if v := strings.TrimSpace(query.Get("desync")); v != "" {
 			cfg.DesyncMode = NormalizeDesyncMode(v)
 		} else if v := strings.TrimSpace(query.Get("desync_mode")); v != "" {
@@ -636,6 +716,9 @@ func ParseURI(raw string) (Config, error) {
 		if cfg.ServerCertPin == "" {
 			cfg.ServerCertPin = first.ServerCertPin
 		}
+	}
+	if cfg.ServerHost == "" && cfg.Carrier == CarrierMail {
+		cfg.ServerHost = cfg.EffectiveMailIMAPHost()
 	}
 	if cfg.ServerHost == "" {
 		return Config{}, fmt.Errorf("missing server host")
@@ -887,7 +970,11 @@ func isLoopbackTestHost(host string) bool {
 // ValidateConfig strictly validates connection parameters, PSK entropy (M-01),
 // ServerStaticPub/ServerCertPin formatting (M-18), and ShortID syntax.
 func ValidateConfig(cfg Config) error {
-	if strings.TrimSpace(cfg.ServerHost) == "" {
+	if cfg.Carrier == CarrierMail {
+		if err := cfg.MailCarrierConfig().Validate(); err != nil {
+			return err
+		}
+	} else if strings.TrimSpace(cfg.ServerHost) == "" {
 		return errors.New("missing server host")
 	}
 	if cfg.TCPPort != 0 && (cfg.TCPPort < 1 || cfg.TCPPort > 65535) {

@@ -25,6 +25,7 @@ const (
 	winTunMTU                 uint32 = 9000
 	dnsMaxMsgSize                    = 9000
 	defaultDNSTimeout                = 3 * time.Second
+	mailCarrierDNSTimeout            = 18 * time.Second
 	minDNSTTL                        = 15 * time.Second
 	maxDNSTTL                        = 300 * time.Second
 	maxDNSCacheItems                 = 4096
@@ -150,8 +151,13 @@ func buildTunRouteExclusions(
 	resolver func(ctx context.Context, host string) ([]netip.Addr, error),
 ) (*tunRouteExclusions, error) {
 	host := strings.TrimSpace(cfg.ServerHost)
+	if cfg.Carrier == core.CarrierMail {
+		// In Whitelist Mail Drafts mode, all outer traffic goes strictly to the IMAP server
+		// (e.g. imap.yandex.ru / imap.rambler.ru / imap.mail.ru), never to the foreign VPS IP.
+		host = strings.TrimSpace(cfg.EffectiveMailIMAPHost())
+	}
 	if host == "" {
-		return nil, errors.New("не указан адрес сервера (host) — запуск Windows TUN отменён")
+		return nil, errors.New("не указан адрес сервера (host / mail_imap_addr) — запуск Windows TUN отменён")
 	}
 	if h, _, err := net.SplitHostPort(host); err == nil && h != "" {
 		host = h
@@ -164,6 +170,14 @@ func buildTunRouteExclusions(
 	} else {
 		if resolver == nil {
 			resolver = func(rctx context.Context, h string) ([]netip.Addr, error) {
+				if cfg.Carrier == core.CarrierMail {
+					// Under Russian mobile whitelists, ISP system DNS resolves domestic mail servers
+					// while foreign DoH (1.1.1.1/8.8.8.8) is blocked.
+					if ips, err := net.DefaultResolver.LookupNetIP(rctx, "ip", h); err == nil && len(ips) > 0 {
+						return ips, nil
+					}
+					return netutil.ResolveHostIPv4Secure(rctx, h, netutil.ForeignSecureDNSUpstreams, nil)
+				}
 				// Prefer IP-pinned encrypted DoH/DoT so MSK-IX UDP/53 hijacking cannot poison VPS/CDN hostnames!
 				if ips, serr := netutil.ResolveHostIPv4Secure(rctx, h, netutil.ForeignSecureDNSUpstreams, nil); serr == nil && len(ips) > 0 {
 					return ips, nil
@@ -187,9 +201,9 @@ func buildTunRouteExclusions(
 			}
 		}
 	}
-
+	// Compute ServerAddrs strictly from the outer carrier target (IMAP host in Mail mode, VPS host otherwise).
 	out := &tunRouteExclusions{}
-	seenAddr := make(map[netip.Addr]struct{}, len(resolved))
+	seenAddr := make(map[netip.Addr]struct{}, len(resolved)+1)
 	for _, ip := range resolved {
 		ip = ip.Unmap()
 		if !ip.IsValid() {
@@ -208,6 +222,25 @@ func buildTunRouteExclusions(
 	}
 	if len(out.ServerAddrs) == 0 {
 		return nil, fmt.Errorf("сервер %q не вернул ни одного IP-адреса — запуск Windows TUN отменён во избежание петли маршрутизации", host)
+	}
+	// If Mail mode also has a literal VPS ServerHost configured, exclude it from WinTun routes too
+	// (without adding it to ServerAddrs, which holds only IMAP server dial IPs).
+	if cfg.Carrier == core.CarrierMail {
+		if srvHost := strings.Trim(strings.TrimSpace(cfg.ServerHost), "[]"); srvHost != "" {
+			if ip, err := netip.ParseAddr(srvHost); err == nil {
+				ip = ip.Unmap()
+				if ip.IsValid() {
+					if _, dup := seenAddr[ip]; !dup {
+						seenAddr[ip] = struct{}{}
+						if ip.Is4() {
+							out.Inet4 = append(out.Inet4, netip.PrefixFrom(ip, 32))
+						} else {
+							out.Inet6 = append(out.Inet6, netip.PrefixFrom(ip, 128))
+						}
+					}
+				}
+			}
+		}
 	}
 
 	out.Inet4 = append(out.Inet4, alwaysExcludedIPv4...)
@@ -1093,11 +1126,13 @@ type dnsDeadlineConn interface {
 }
 
 type dnsMuxConn struct {
-	upstream string
-	conn     io.ReadWriteCloser
-	txCh     chan []byte
-	doneCh   chan struct{}
-	closeOne sync.Once
+	upstream     string
+	conn         io.ReadWriteCloser
+	readTimeout  time.Duration
+	writeTimeout time.Duration
+	txCh         chan []byte
+	doneCh       chan struct{}
+	closeOne     sync.Once
 
 	pendingMu           sync.Mutex
 	closed              bool
@@ -1108,13 +1143,25 @@ type dnsMuxConn struct {
 }
 
 func newDNSMuxConn(upstream string, conn io.ReadWriteCloser, onDead func(string, *dnsMuxConn)) *dnsMuxConn {
+	return newDNSMuxConnWithTimeouts(upstream, conn, defaultDNSTimeout, dnsWriteTimeout, onDead)
+}
+
+func newDNSMuxConnWithTimeouts(upstream string, conn io.ReadWriteCloser, readTimeout, writeTimeout time.Duration, onDead func(string, *dnsMuxConn)) *dnsMuxConn {
+	if readTimeout <= 0 {
+		readTimeout = defaultDNSTimeout
+	}
+	if writeTimeout <= 0 {
+		writeTimeout = dnsWriteTimeout
+	}
 	mc := &dnsMuxConn{
-		upstream: upstream,
-		conn:     conn,
-		txCh:     make(chan []byte, 64),
-		doneCh:   make(chan struct{}),
-		pending:  make(map[uint16]chan []byte, 32),
-		onDead:   onDead,
+		upstream:     upstream,
+		conn:         conn,
+		readTimeout:  readTimeout,
+		writeTimeout: writeTimeout,
+		txCh:         make(chan []byte, 64),
+		doneCh:       make(chan struct{}),
+		pending:      make(map[uint16]chan []byte, 32),
+		onDead:       onDead,
 	}
 	go mc.writeLoop()
 	go mc.readLoop()
@@ -1151,7 +1198,7 @@ func (mc *dnsMuxConn) writeLoop() {
 			return
 		case frame := <-mc.txCh:
 			if dc, ok := mc.conn.(dnsDeadlineConn); ok {
-				_ = dc.SetWriteDeadline(time.Now().Add(dnsWriteTimeout))
+				_ = dc.SetWriteDeadline(time.Now().Add(mc.writeTimeout))
 			}
 			if _, err := mc.conn.Write(frame); err != nil {
 				return
@@ -1163,9 +1210,13 @@ func (mc *dnsMuxConn) writeLoop() {
 func (mc *dnsMuxConn) readLoop() {
 	defer mc.close()
 	var lenBuf [2]byte
+	idleWin := dnsIdleReadWindow
+	if w := mc.readTimeout * 4; w > idleWin {
+		idleWin = w
+	}
 	for {
 		if dc, ok := mc.conn.(dnsDeadlineConn); ok {
-			_ = dc.SetReadDeadline(time.Now().Add(dnsIdleReadWindow))
+			_ = dc.SetReadDeadline(time.Now().Add(idleWin))
 		}
 		if _, err := io.ReadFull(mc.conn, lenBuf[:]); err != nil {
 			return
@@ -1176,7 +1227,7 @@ func (mc *dnsMuxConn) readLoop() {
 		}
 		resp := make([]byte, respLen)
 		if dc, ok := mc.conn.(dnsDeadlineConn); ok {
-			_ = dc.SetReadDeadline(time.Now().Add(defaultDNSTimeout))
+			_ = dc.SetReadDeadline(time.Now().Add(mc.readTimeout))
 		}
 		if _, err := io.ReadFull(mc.conn, resp); err != nil {
 			return
@@ -1308,6 +1359,33 @@ func newPersistentDNSTunnel(dialFn func(ctx context.Context, target string) (io.
 	}
 }
 
+// SetTimeout updates the per-query DNS tunnel timeout safely (e.g. 18s in Mail Drafts whitelist mode vs 3s direct).
+func (d *persistentDNSTunnel) SetTimeout(timeout time.Duration) {
+	if d == nil {
+		return
+	}
+	if timeout <= 0 {
+		timeout = defaultDNSTimeout
+	}
+	d.mu.Lock()
+	changed := d.timeout != timeout
+	d.timeout = timeout
+	d.mu.Unlock()
+	if changed {
+		d.Reset()
+	}
+}
+
+func (d *persistentDNSTunnel) currentTimeout() time.Duration {
+	d.mu.Lock()
+	t := d.timeout
+	d.mu.Unlock()
+	if t <= 0 {
+		return defaultDNSTimeout
+	}
+	return t
+}
+
 func (d *persistentDNSTunnel) Reset() {
 	if d == nil {
 		return
@@ -1369,12 +1447,24 @@ func (d *persistentDNSTunnel) getOrDialConn(ctx context.Context, upstream string
 			return nil, resetCh, ctx.Err()
 		}
 	}
-	dialBudget := d.timeout * 2
+	curTimeout := d.timeout
+	if curTimeout <= 0 {
+		curTimeout = defaultDNSTimeout
+	}
+	dialBudget := curTimeout * 2
 	if dialBudget < 2*time.Second {
 		dialBudget = 2 * time.Second
 	}
-	if dialBudget > 10*time.Second {
-		dialBudget = 10 * time.Second
+	maxDialBudget := 10 * time.Second
+	if curTimeout > 5*time.Second {
+		maxDialBudget = 30 * time.Second
+	}
+	if dialBudget > maxDialBudget {
+		dialBudget = maxDialBudget
+	}
+	writeTimeout := dnsWriteTimeout
+	if curTimeout/2 > writeTimeout {
+		writeTimeout = curTimeout / 2
 	}
 	dialCtx, dialCancel := context.WithTimeout(context.Background(), dialBudget)
 	call := &dnsDialCall{
@@ -1408,7 +1498,7 @@ func (d *persistentDNSTunnel) getOrDialConn(ctx context.Context, upstream string
 			close(call.done)
 			return
 		}
-		mc := newDNSMuxConn(upstream, raw, d.detachConn)
+		mc := newDNSMuxConnWithTimeouts(upstream, raw, curTimeout, writeTimeout, d.detachConn)
 		d.conns[upstream] = mc
 		d.mu.Unlock()
 
@@ -1439,7 +1529,8 @@ func (d *persistentDNSTunnel) QueryContext(parent context.Context, query []byte)
 	if parent == nil {
 		parent = context.Background()
 	}
-	ctx, cancel := context.WithTimeout(parent, d.timeout)
+	curTimeout := d.currentTimeout()
+	ctx, cancel := context.WithTimeout(parent, curTimeout)
 	defer cancel()
 
 	var lastErr error
@@ -1450,7 +1541,7 @@ func (d *persistentDNSTunnel) QueryContext(parent context.Context, query []byte)
 		}
 		dl, ok := ctx.Deadline()
 		if !ok {
-			dl = time.Now().Add(d.timeout)
+			dl = time.Now().Add(curTimeout)
 		}
 		rem := time.Until(dl)
 		if rem <= 0 {
@@ -1463,8 +1554,12 @@ func (d *persistentDNSTunnel) QueryContext(parent context.Context, query []byte)
 			if share < 400*time.Millisecond && rem > 400*time.Millisecond {
 				share = 400 * time.Millisecond
 			}
-			if idx == 0 && share < (d.timeout*45)/100 && rem > (d.timeout*45)/100 {
-				share = (d.timeout * 45) / 100
+			primaryPct := time.Duration(45)
+			if curTimeout >= 8*time.Second {
+				primaryPct = 60
+			}
+			if idx == 0 && share < (curTimeout*primaryPct)/100 && rem > (curTimeout*primaryPct)/100 {
+				share = (curTimeout * primaryPct) / 100
 			}
 			if share < attemptBudget {
 				attemptBudget = share

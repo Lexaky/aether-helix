@@ -51,14 +51,39 @@ public class MainActivity extends Activity {
     private static final int REQ_NOTIF = 4202;
     private static final String DEFAULT_SNI = "github.com";
 
-    private static final String[] CARRIER_KEYS = {"auto", "helix", "anytls", "obscura", "huma", "masque"};
+    private static final String[] CARRIER_KEYS = {"auto", "mail", "helix", "anytls", "obscura", "huma", "masque"};
     private static final String[] CARRIER_LABELS = {
             "AUTO — Aether-Helix v8.2.5 (HLXA PQ-FS + R5 Chain + R8 Parity + R0 Telemetry)",
+            "MAIL — БС-Почта (белые списки через черновики IMAP: Яндекс / Rambler / Mail.ru)",
             "HELIX — v7.5 Direct + H2Connect + Cronet + MultiPath + cmdDATAGRAM",
             "ANYTLS — AnyTLS v2 (Reality Chrome 133+ + PaddingScheme)",
             "OBSCURA — Obscura-FEC UDP (опциональный режим)",
             "HUMA — NetGuise-Huma v2 GET-only (анти-ML TCP)",
             "MASQUE — QUICstep UDP (опциональный режим)"
+    };
+
+    private static final String[] MAIL_PROVIDER_KEYS = {
+            AetherConfigStore.MAIL_PROVIDER_YANDEX,
+            AetherConfigStore.MAIL_PROVIDER_RAMBLER,
+            AetherConfigStore.MAIL_PROVIDER_MAILRU,
+            AetherConfigStore.MAIL_PROVIDER_CUSTOM
+    };
+    private static final String[] MAIL_PROVIDER_LABELS = {
+            "Яндекс Почта (imap.yandex.ru:993) — рекомендовано",
+            "Rambler Почта (imap.rambler.ru:993)",
+            "Mail.ru (imap.mail.ru:993 — нужен Mail Space)",
+            "Свой IMAP-сервер (Custom host:port)"
+    };
+
+    private static final int[] MAIL_WORKER_VALUES = {0, 1, 2, 3, 4, 5, 6};
+    private static final String[] MAIL_WORKER_LABELS = {
+            "Авто (3 параллельных потока, оптимально)",
+            "1 поток (минимум соединений)",
+            "2 потока",
+            "3 потока (по умолчанию)",
+            "4 потока",
+            "5 потоков",
+            "6 потоков (максимум)"
     };
 
     private static final String[] STEALTH_KEYS = {
@@ -82,17 +107,22 @@ public class MainActivity extends Activity {
     };
 
     private TextView tvStatusBadge, tvCarrierBadge, tvStats, tvProbeResult, tvLogs;
-    private Button btnConnect, btnProbe, btnQuickTile, btnBattery;
+    private Button btnConnect, btnProbe, btnMailProbe, btnQuickTile, btnBattery;
     private EditText etUri, etHost, etTcpPort, etQuicPort, etRtcPort, etPsk, etSni, etQuicSni, etVideoPpf;
     private EditText etServerStaticPub, etCertPin;
-    private Spinner spCarrier, spStealthProfile, spDesyncMode;
+    private EditText etMailUser, etMailPass, etMailImapAddr, etMailFolder, etMailChannel;
+    private LinearLayout mailSection;
+    private Spinner spCarrier, spStealthProfile, spDesyncMode, spMailProvider, spMailWorkers;
     private Switch swSplitTunnel, swUdpRelay;
 
     private boolean donorAutoFlag = false;
+    private boolean savedMultiUserAuth = false;
     private String savedShortId = "";
+    private String savedXhttpPath = "";
     private JSONArray savedAltSnis = null;
     private JSONArray savedDirectDomains = null;
     private JSONArray savedProxyDomains = null;
+    private JSONArray savedEndpoints = null;
 
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     // CODE-P2-10 & CODE-P3-04b: Dedicated background executors for Keystore/disk I/O and bounded status polling.
@@ -356,7 +386,95 @@ public class MainActivity extends Activity {
         spCarrier.setAdapter(ad);
         spCarrier.setBackground(cardBg(Color.parseColor("#1E293B"), 8, Color.parseColor("#334155")));
         spCarrier.setPadding(dp(8), dp(8), dp(8), dp(8));
+        spCarrier.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int pos, long id) {
+                updateMailSectionVisibility();
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {}
+        });
         cfgCard.addView(spCarrier);
+
+        // Whitelist Mail Drafts (IMAP) configuration panel — shown automatically when carrier=mail.
+        mailSection = new LinearLayout(this);
+        mailSection.setOrientation(LinearLayout.VERTICAL);
+        mailSection.setBackground(cardBg(Color.parseColor("#0F172A"), 10, Color.parseColor("#0E7490")));
+        mailSection.setPadding(dp(12), dp(12), dp(12), dp(12));
+        LinearLayout.LayoutParams msLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        msLp.topMargin = dp(10);
+        msLp.bottomMargin = dp(4);
+        mailSection.setLayoutParams(msLp);
+        mailSection.setVisibility(View.GONE);
+
+        TextView mailTitle = new TextView(this);
+        mailTitle.setText("БС-Почта (трафик через черновики IMAP)");
+        mailTitle.setTextColor(Color.parseColor("#38BDF8"));
+        mailTitle.setTextSize(13);
+        mailTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        mailSection.addView(mailTitle);
+
+        TextView mailHint = new TextView(this);
+        mailHint.setText("Для белых списков: трафик шифруется E2E (HLX9) и идёт через черновики. Для Яндекса нужен пароль приложения: Яндекс ID → Безопасность → Пароли приложений → Почта (шифруется Android Keystore).");
+        mailHint.setTextColor(Color.parseColor("#94A3B8"));
+        mailHint.setTextSize(11);
+        mailHint.setPadding(0, dp(3), 0, dp(6));
+        mailSection.addView(mailHint);
+
+        mailSection.addView(makeFieldLabel("Почтовый провайдер"));
+        spMailProvider = new Spinner(this);
+        ArrayAdapter<String> mpAd = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, MAIL_PROVIDER_LABELS);
+        mpAd.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        spMailProvider.setAdapter(mpAd);
+        spMailProvider.setBackground(cardBg(Color.parseColor("#1E293B"), 8, Color.parseColor("#334155")));
+        spMailProvider.setPadding(dp(8), dp(8), dp(8), dp(8));
+        spMailProvider.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int pos, long id) {
+                updateMailImapHint();
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {}
+        });
+        mailSection.addView(spMailProvider);
+
+        mailSection.addView(makeFieldLabel("Email (логин ящика)"));
+        etMailUser = makeInput("name@ya.ru или name@rambler.ru", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        mailSection.addView(etMailUser);
+
+        mailSection.addView(makeFieldLabel("Пароль приложения IMAP (Keystore AES-GCM)"));
+        etMailPass = makeInput("16-символьный пароль приложения Почты", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        mailSection.addView(etMailPass);
+
+        mailSection.addView(makeFieldLabel("IMAP сервер host:port (пусто = авто по провайдеру)"));
+        etMailImapAddr = makeInput("imap.yandex.ru:993", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        mailSection.addView(etMailImapAddr);
+
+        LinearLayout mailMetaRow = new LinearLayout(this);
+        mailMetaRow.setOrientation(LinearLayout.HORIZONTAL);
+        etMailFolder = makeTextCol(mailMetaRow, "Папка (auto = C2S/S2C)", "auto");
+        etMailChannel = makeTextCol(mailMetaRow, "Канал (namespace)", "default");
+        mailSection.addView(mailMetaRow);
+
+        mailSection.addView(makeFieldLabel("Параллельные потоки отправки (TX lanes)"));
+        spMailWorkers = new Spinner(this);
+        ArrayAdapter<String> mwAd = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, MAIL_WORKER_LABELS);
+        mwAd.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        spMailWorkers.setAdapter(mwAd);
+        spMailWorkers.setBackground(cardBg(Color.parseColor("#1E293B"), 8, Color.parseColor("#334155")));
+        spMailWorkers.setPadding(dp(8), dp(8), dp(8), dp(8));
+        mailSection.addView(spMailWorkers);
+
+        btnMailProbe = makeButton("ПРОВЕРИТЬ ПОЧТУ (IMAP Probe)", "#0369A1", "#FFFFFF");
+        LinearLayout.LayoutParams mpBtnLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        mpBtnLp.topMargin = dp(10);
+        btnMailProbe.setLayoutParams(mpBtnLp);
+        btnMailProbe.setOnClickListener(v -> onRunMailProbe());
+        mailSection.addView(btnMailProbe);
+
+        cfgCard.addView(mailSection);
 
         cfgCard.addView(makeFieldLabel("Профиль анти-ML скрытности (Stealth Profile)"));
         spStealthProfile = new Spinner(this);
@@ -554,6 +672,63 @@ public class MainActivity extends Activity {
         return et;
     }
 
+    private EditText makeTextCol(LinearLayout row, String label, String defVal) {
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        lp.rightMargin = dp(6);
+        col.setLayoutParams(lp);
+        col.addView(makeFieldLabel(label));
+        EditText et = makeInput(defVal, InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        et.setText(defVal);
+        col.addView(et);
+        row.addView(col);
+        return et;
+    }
+
+    private String selectedCarrier() {
+        int pos = spCarrier != null ? spCarrier.getSelectedItemPosition() : 0;
+        return CARRIER_KEYS[pos >= 0 && pos < CARRIER_KEYS.length ? pos : 0];
+    }
+
+    private String selectedMailProvider() {
+        int pos = spMailProvider != null ? spMailProvider.getSelectedItemPosition() : 0;
+        return MAIL_PROVIDER_KEYS[pos >= 0 && pos < MAIL_PROVIDER_KEYS.length ? pos : 0];
+    }
+
+    private int selectedMailWorkers() {
+        int pos = spMailWorkers != null ? spMailWorkers.getSelectedItemPosition() : 0;
+        return MAIL_WORKER_VALUES[pos >= 0 && pos < MAIL_WORKER_VALUES.length ? pos : 0];
+    }
+
+    private void updateMailSectionVisibility() {
+        if (mailSection == null) return;
+        boolean isMail = AetherConfigStore.CARRIER_MAIL.equals(selectedCarrier());
+        mailSection.setVisibility(isMail ? View.VISIBLE : View.GONE);
+        if (btnProbe != null) {
+            btnProbe.setText(isMail
+                    ? "ПРОВЕРИТЬ ПОЧТУ (IMAP Probe)"
+                    : "SELF-PROBE (проверить ТСПУ и носители)");
+        }
+    }
+
+    private void updateMailImapHint() {
+        if (etMailImapAddr == null) return;
+        String def = AetherConfigStore.defaultMailImapAddr(selectedMailProvider());
+        String cur = etMailImapAddr.getText().toString().trim();
+        // If the current IMAP address matches another provider's default preset, sync it cleanly.
+        if (!cur.isEmpty() && !cur.equalsIgnoreCase(def)) {
+            for (String p : MAIL_PROVIDER_KEYS) {
+                String pDef = AetherConfigStore.defaultMailImapAddr(p);
+                if (!pDef.isEmpty() && cur.equalsIgnoreCase(pDef)) {
+                    etMailImapAddr.setText(def);
+                    break;
+                }
+            }
+        }
+        etMailImapAddr.setHint(def.isEmpty() ? "imap.example.com:993 (обязательно)" : def + " (по умолчанию)");
+    }
+
     private Button makeButton(String text, String bgHex, String fgHex) {
         Button b = new Button(this);
         b.setText(text);
@@ -597,24 +772,46 @@ public class MainActivity extends Activity {
         String cpin = etCertPin.getText().toString().trim();
         if (!cpin.isEmpty()) o.put("cert_pin", cpin);
         if (savedShortId != null && !savedShortId.isEmpty()) o.put("short_id", savedShortId);
+        if (savedMultiUserAuth) o.put("user_auth", true);
         if (donorAutoFlag) o.put("donor_auto", true);
+        if (savedXhttpPath != null && !savedXhttpPath.isEmpty()) o.put("xhttp_path", savedXhttpPath);
         if (savedAltSnis != null && savedAltSnis.length() > 0) o.put("alt_snis", savedAltSnis);
         if (savedDirectDomains != null && savedDirectDomains.length() > 0) o.put("direct_domains", savedDirectDomains);
         if (savedProxyDomains != null && savedProxyDomains.length() > 0) o.put("proxy_domains", savedProxyDomains);
+        if (savedEndpoints != null && savedEndpoints.length() > 0) o.put("endpoints", savedEndpoints);
         o.put("split_tunnel", swSplitTunnel != null && swSplitTunnel.isChecked());
         o.put("udp_relay", swUdpRelay == null || swUdpRelay.isChecked());
         String sniVal = etSni.getText().toString().trim();
         String qsniVal = etQuicSni.getText().toString().trim();
         o.put("sni", sniVal.isEmpty() ? DEFAULT_SNI : sniVal);
         o.put("quic_sni", qsniVal.isEmpty() ? (sniVal.isEmpty() ? DEFAULT_SNI : sniVal) : qsniVal);
-        int pos = spCarrier.getSelectedItemPosition();
-        o.put("carrier", CARRIER_KEYS[pos >= 0 && pos < CARRIER_KEYS.length ? pos : 0]);
+        String car = selectedCarrier();
+        o.put("carrier", car);
         o.put("stealth_profile", selectedStealthProfile());
         String dm = selectedDesyncMode();
         if (!dm.isEmpty()) o.put("desync_mode", dm);
         o.put("socks_addr", "127.0.0.1:10808");
         o.put("http_addr", "127.0.0.1:10809");
         o.put("video_ppf", parseIntOr(etVideoPpf, 5));
+
+        // Whitelist Mail Drafts (IMAP) fields — persisted encrypted inside Android Keystore even when switching modes.
+        String mProv = selectedMailProvider();
+        String mAddr = etMailImapAddr != null ? etMailImapAddr.getText().toString().trim() : "";
+        String mUser = etMailUser != null ? etMailUser.getText().toString().trim() : "";
+        String mPass = etMailPass != null ? etMailPass.getText().toString().trim() : "";
+        String mFolder = etMailFolder != null ? etMailFolder.getText().toString().trim() : "";
+        String mChan = etMailChannel != null ? etMailChannel.getText().toString().trim() : "";
+        int mWorkers = selectedMailWorkers();
+        boolean hasMailFields = AetherConfigStore.CARRIER_MAIL.equals(car) || !mUser.isEmpty() || !mPass.isEmpty() || !mAddr.isEmpty();
+        if (hasMailFields) {
+            o.put("mail_provider", mProv);
+            if (!mAddr.isEmpty()) o.put("mail_imap_addr", mAddr);
+            if (!mUser.isEmpty()) o.put("mail_user", mUser);
+            if (!mPass.isEmpty()) o.put("mail_pass", mPass);
+            if (!mFolder.isEmpty()) o.put("mail_folder", mFolder);
+            if (!mChan.isEmpty()) o.put("mail_channel", mChan);
+            if (mWorkers > 0) o.put("mail_workers", mWorkers);
+        }
         return o;
     }
 
@@ -656,6 +853,10 @@ public class MainActivity extends Activity {
         etSni.setText(DEFAULT_SNI);
         etQuicSni.setText(DEFAULT_SNI);
         etVideoPpf.setText("5");
+        etMailFolder.setText("auto");
+        etMailChannel.setText("default");
+        updateMailImapHint();
+        updateMailSectionVisibility();
         final android.content.Context appCtx = getApplicationContext();
         storeExec.execute(() -> {
             final String raw = AetherConfigStore.loadConfigJson(appCtx);
@@ -816,10 +1017,13 @@ public class MainActivity extends Activity {
         etServerStaticPub.setText(c.optString("server_static_pub", ""));
         etCertPin.setText(c.optString("cert_pin", ""));
         savedShortId = c.optString("short_id", "").trim();
+        savedMultiUserAuth = c.optBoolean("user_auth", false);
         donorAutoFlag = c.optBoolean("donor_auto", false);
+        savedXhttpPath = c.optString("xhttp_path", "").trim();
         savedAltSnis = c.optJSONArray("alt_snis");
         savedDirectDomains = c.optJSONArray("direct_domains");
         savedProxyDomains = c.optJSONArray("proxy_domains");
+        savedEndpoints = c.optJSONArray("endpoints");
         boolean splitVal = c.has("split_tunnel") ? c.optBoolean("split_tunnel", fallbackSplit) : fallbackSplit;
         setSplitSwitch(splitVal);
         boolean udpVal = c.has("udp_relay") ? c.optBoolean("udp_relay", fallbackUdp) : fallbackUdp;
@@ -832,12 +1036,56 @@ public class MainActivity extends Activity {
         etQuicSni.setText(qsni);
         etVideoPpf.setText(String.valueOf(c.optInt("video_ppf", 5)));
         String car = c.optString("carrier", "auto");
+        int carIdx = 0;
         for (int i = 0; i < CARRIER_KEYS.length; i++) {
             if (CARRIER_KEYS[i].equalsIgnoreCase(car)) {
-                spCarrier.setSelection(i);
+                carIdx = i;
                 break;
             }
         }
+        spCarrier.setSelection(carIdx);
+
+        // Apply Whitelist Mail Drafts (IMAP) settings (preserve existing UI credentials if importing a standard aether:// URI without mail fields).
+        if (c.has("mail_provider")) {
+            String mp = AetherConfigStore.normalizeMailProvider(c.optString("mail_provider", AetherConfigStore.MAIL_PROVIDER_YANDEX));
+            for (int i = 0; i < MAIL_PROVIDER_KEYS.length; i++) {
+                if (MAIL_PROVIDER_KEYS[i].equals(mp)) {
+                    spMailProvider.setSelection(i);
+                    break;
+                }
+            }
+        }
+        if (c.has("mail_imap_addr")) {
+            etMailImapAddr.setText(c.optString("mail_imap_addr", ""));
+        }
+        if (c.has("mail_user")) {
+            etMailUser.setText(c.optString("mail_user", ""));
+        }
+        if (c.has("mail_pass")) {
+            etMailPass.setText(c.optString("mail_pass", ""));
+        }
+        String mf = c.optString("mail_folder", "").trim();
+        if (!mf.isEmpty()) {
+            etMailFolder.setText(mf);
+        }
+        String mch = c.optString("mail_channel", "").trim();
+        if (!mch.isEmpty()) {
+            etMailChannel.setText(mch);
+        }
+        if (c.has("mail_workers")) {
+            int mw = c.optInt("mail_workers", 0);
+            int mwIdx = 0;
+            for (int i = 0; i < MAIL_WORKER_VALUES.length; i++) {
+                if (MAIL_WORKER_VALUES[i] == mw) {
+                    mwIdx = i;
+                    break;
+                }
+            }
+            spMailWorkers.setSelection(mwIdx);
+        }
+        updateMailImapHint();
+        updateMailSectionVisibility();
+
         selectStealthSpinner(c.optString("stealth_profile", fallbackStealthProfile));
         selectDesyncSpinner(c.has("desync_mode") ? c.optString("desync_mode", fallbackDesync) : fallbackDesync);
     }
@@ -907,6 +1155,10 @@ public class MainActivity extends Activity {
     }
 
     private void onRunProbe() {
+        if (AetherConfigStore.CARRIER_MAIL.equals(selectedCarrier())) {
+            onRunMailProbe();
+            return;
+        }
         if (etHost.getText().toString().trim().isEmpty()) {
             Toast.makeText(this, "Укажите IP/домен сервера", Toast.LENGTH_SHORT).show();
             return;
@@ -937,16 +1189,91 @@ public class MainActivity extends Activity {
                 uiHandler.post(() -> {
                     tvProbeResult.setText(txt);
                     btnProbe.setEnabled(true);
-                    btnProbe.setText("SELF-PROBE (проверить ТСПУ и носители)");
+                    updateMailSectionVisibility();
                 });
             } catch (Exception e) {
                 uiHandler.post(() -> {
                     tvProbeResult.setText("Ошибка Self-Probe: " + e.getMessage());
                     btnProbe.setEnabled(true);
-                    btnProbe.setText("SELF-PROBE (проверить ТСПУ и носители)");
+                    updateMailSectionVisibility();
                 });
             }
         }, "aether-probe").start();
+    }
+
+    private void onRunMailProbe() {
+        String user = etMailUser != null ? etMailUser.getText().toString().trim() : "";
+        String pass = etMailPass != null ? etMailPass.getText().toString().trim() : "";
+        String prov = selectedMailProvider();
+        String addr = etMailImapAddr != null ? etMailImapAddr.getText().toString().trim() : "";
+        if (user.isEmpty() || pass.isEmpty()) {
+            Toast.makeText(this, "Укажите Email и пароль приложения IMAP", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (AetherConfigStore.MAIL_PROVIDER_CUSTOM.equals(prov) && addr.isEmpty()) {
+            Toast.makeText(this, "Для Custom IMAP укажите адрес host:port", Toast.LENGTH_LONG).show();
+            return;
+        }
+        saveConfig();
+        final JSONObject probeCfg;
+        try {
+            probeCfg = buildConfigJson();
+            probeCfg.put("carrier", AetherConfigStore.CARRIER_MAIL);
+            JSONArray sysDns = AetherVpnService.detectUnderlyingSystemDns(getApplicationContext());
+            if (sysDns.length() > 0) {
+                probeCfg.put("system_dns", sysDns);
+            }
+        } catch (Exception e) {
+            Toast.makeText(this, "Ошибка конфигурации: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (btnMailProbe != null) {
+            btnMailProbe.setEnabled(false);
+            btnMailProbe.setText("Проверка IMAP + черновика...");
+        }
+        btnProbe.setEnabled(false);
+        tvProbeResult.setVisibility(View.VISIBLE);
+        tvProbeResult.setText("Подключаемся к IMAP и тестируем цикл черновика (запись → чтение → удаление)...");
+        new Thread(() -> {
+            try {
+                ensureVpnCoreReady();
+                JSONObject rep = AetherCoreBridge.httpJson(getApplicationContext(), "POST", "/api/mail-probe", probeCfg, 25000);
+                final String txt;
+                if (rep.optBoolean("ok", false)) {
+                    txt = String.format(
+                            "IMAP Probe OK (%s)\nВход: %.0f ms | Черновик RTT: %.0f ms\nПапки: TX=%s | RX=%s%s\nCaps: %s",
+                            rep.optString("server_addr", ""),
+                            rep.optDouble("connect_ms", 0),
+                            rep.optDouble("draft_rtt_ms", 0),
+                            rep.optString("tx_folder", ""),
+                            rep.optString("rx_folder", ""),
+                            rep.optBoolean("single_folder", false) ? " (одна папка)" : "",
+                            rep.optString("capabilities", "")
+                    );
+                } else {
+                    txt = "IMAP Probe ОШИБКА (" + rep.optString("server_addr", "") + "):\n" + rep.optString("error", "неизвестная ошибка");
+                }
+                uiHandler.post(() -> {
+                    tvProbeResult.setText(txt);
+                    if (btnMailProbe != null) {
+                        btnMailProbe.setEnabled(true);
+                        btnMailProbe.setText("ПРОВЕРИТЬ ПОЧТУ (IMAP Probe)");
+                    }
+                    btnProbe.setEnabled(true);
+                    updateMailSectionVisibility();
+                });
+            } catch (Exception e) {
+                uiHandler.post(() -> {
+                    tvProbeResult.setText("Ошибка IMAP Probe: " + e.getMessage());
+                    if (btnMailProbe != null) {
+                        btnMailProbe.setEnabled(true);
+                        btnMailProbe.setText("ПРОВЕРИТЬ ПОЧТУ (IMAP Probe)");
+                    }
+                    btnProbe.setEnabled(true);
+                    updateMailSectionVisibility();
+                });
+            }
+        }, "aether-mail-probe").start();
     }
 
     private void onToggleConnect() {
@@ -957,7 +1284,21 @@ public class MainActivity extends Activity {
             btnConnect.setText("ОТКЛЮЧЕНИЕ...");
             return;
         }
-        if (etHost.getText().toString().trim().isEmpty() || etPsk.getText().toString().trim().isEmpty()) {
+        String psk = etPsk.getText().toString().trim();
+        if (AetherConfigStore.CARRIER_MAIL.equals(selectedCarrier())) {
+            String mUser = etMailUser != null ? etMailUser.getText().toString().trim() : "";
+            String mPass = etMailPass != null ? etMailPass.getText().toString().trim() : "";
+            String mProv = selectedMailProvider();
+            String mAddr = etMailImapAddr != null ? etMailImapAddr.getText().toString().trim() : "";
+            if (psk.isEmpty() || mUser.isEmpty() || mPass.isEmpty()) {
+                Toast.makeText(this, "Для БС-Почты заполните PSK, Email и пароль приложения IMAP", Toast.LENGTH_LONG).show();
+                return;
+            }
+            if (AetherConfigStore.MAIL_PROVIDER_CUSTOM.equals(mProv) && mAddr.isEmpty()) {
+                Toast.makeText(this, "Для Custom IMAP укажите адрес сервера host:port", Toast.LENGTH_LONG).show();
+                return;
+            }
+        } else if (etHost.getText().toString().trim().isEmpty() || psk.isEmpty()) {
             Toast.makeText(this, "Заполните Сервер и PSK (или импортируйте aether:// URI)", Toast.LENGTH_LONG).show();
             return;
         }
@@ -1055,8 +1396,13 @@ public class MainActivity extends Activity {
         }
 
         String car = st.optString("active_carrier", "—");
+        String cfgCar = st.optString("configured_carrier", "");
         String hCar = st.optString("helix_carrier", "");
-        tvCarrierBadge.setText("CARRIER: " + (car.isEmpty() ? "—" : car.toUpperCase()) + (hCar.isEmpty() ? "" : " [" + hCar.toUpperCase() + "]"));
+        if (AetherConfigStore.CARRIER_MAIL.equalsIgnoreCase(cfgCar) || "mail".equalsIgnoreCase(hCar)) {
+            tvCarrierBadge.setText("CARRIER: MAIL [IMAP]");
+        } else {
+            tvCarrierBadge.setText("CARRIER: " + (car.isEmpty() ? "—" : car.toUpperCase()) + (hCar.isEmpty() ? "" : " [" + hCar.toUpperCase() + "]"));
+        }
 
         long tx = st.optLong("tx_bytes", 0);
         long rx = st.optLong("rx_bytes", 0);

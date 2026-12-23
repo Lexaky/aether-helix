@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -10,12 +11,14 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"proto-lab/pkg/aether/core"
 	"proto-lab/pkg/aether/diag"
+	"proto-lab/pkg/aether/mail_carrier"
 	"proto-lab/pkg/aether/reality"
 	"proto-lab/pkg/aether/users"
 	"proto-lab/pkg/aether/ztb"
@@ -193,9 +196,118 @@ func runUserCLI(args []string) {
 	}
 }
 
+type mailAccountEntry struct {
+	Enabled  *bool  `json:"enabled,omitempty"`
+	Provider string `json:"provider,omitempty"`
+	IMAPAddr string `json:"imap_addr,omitempty"`
+	User     string `json:"user"`
+	Pass     string `json:"pass"`
+	Folder   string `json:"folder,omitempty"`
+	Channel  string `json:"channel,omitempty"`
+	Proxy    string `json:"proxy,omitempty"`
+	Workers  int    `json:"workers,omitempty"`
+	PSK      string `json:"psk,omitempty"`
+}
+
+func loadMailAccountsFile(path string) ([]mail_carrier.Config, error) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return nil, nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read mail accounts file %s: %w", path, err)
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return nil, nil
+	}
+	var entries []mailAccountEntry
+	if strings.HasPrefix(trimmed, "[") {
+		if err := json.Unmarshal(raw, &entries); err != nil {
+			return nil, fmt.Errorf("parse mail accounts array %s: %w", path, err)
+		}
+	} else {
+		var wrap struct {
+			Accounts []mailAccountEntry `json:"accounts"`
+		}
+		if err := json.Unmarshal(raw, &wrap); err != nil {
+			return nil, fmt.Errorf("parse mail accounts object %s: %w", path, err)
+		}
+		entries = wrap.Accounts
+	}
+	out := make([]mail_carrier.Config, 0, len(entries))
+	for _, e := range entries {
+		if e.Enabled != nil && !*e.Enabled {
+			continue
+		}
+		if strings.TrimSpace(e.User) == "" && strings.TrimSpace(e.Pass) == "" {
+			continue
+		}
+		out = append(out, mail_carrier.Config{
+			Provider:   e.Provider,
+			ServerAddr: e.IMAPAddr,
+			Username:   e.User,
+			Password:   e.Pass,
+			Mailbox:    e.Folder,
+			Channel:    e.Channel,
+			ProxyURL:   e.Proxy,
+			TxWorkers:  e.Workers,
+			PSK:        e.PSK,
+		})
+	}
+	return out, nil
+}
+
+func runMailCheckCLI(args []string) {
+	fs := flag.NewFlagSet("mail-check", flag.ExitOnError)
+	provider := fs.String("mail-provider", mail_carrier.ProviderYandex, "Mail provider preset: yandex | rambler | mailru | custom")
+	imapAddr := fs.String("mail-imap", "", "Optional IMAP host:port override (auto-filled from -mail-provider)")
+	user := fs.String("mail-user", os.Getenv("AETHER_MAIL_USER"), "Mailbox login email (or AETHER_MAIL_USER env)")
+	pass := fs.String("mail-pass", os.Getenv("AETHER_MAIL_PASS"), "Mailbox App Password (or AETHER_MAIL_PASS env)")
+	folder := fs.String("mail-folder", "auto", "Folder mode: 'auto' (dedicated C2S/S2C) or explicit folder (e.g. Drafts)")
+	channel := fs.String("mail-channel", "default", "Channel namespace")
+	proxyURL := fs.String("mail-proxy", os.Getenv("AETHER_MAIL_PROXY"), "Optional outbound proxy (socks5://... or http://...)")
+	psk := fs.String("psk", os.Getenv("AETHER_PSK"), "PSK for signed probe draft (defaults to temporary probe key)")
+	_ = fs.Parse(args)
+
+	effPSK := strings.TrimSpace(*psk)
+	if effPSK == "" {
+		effPSK = "probe-only-psk-0123456789abcdef0123456789abcdef"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	res, err := mail_carrier.Probe(ctx, mail_carrier.Config{
+		Provider:   *provider,
+		ServerAddr: *imapAddr,
+		Username:   *user,
+		Password:   *pass,
+		Mailbox:    *folder,
+		Channel:    *channel,
+		ProxyURL:   *proxyURL,
+		PSK:        effPSK,
+	}, true)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[FAIL] Mail-Drafts check (%s / %s): %v\n", res.ServerAddr, res.Username, err)
+		os.Exit(1)
+	}
+	fmt.Printf("[OK] Mail-Drafts READY!\n")
+	fmt.Printf("  Provider:     %s (%s)\n", res.Provider, res.ServerAddr)
+	fmt.Printf("  Account:      %s\n", res.Username)
+	fmt.Printf("  Connect+Auth: %.0f ms\n", res.ConnectMs)
+	fmt.Printf("  Draft RTT:    %.0f ms (write -> read -> delete verified)\n", res.DraftRTTMs)
+	fmt.Printf("  Folders:      TX=%q  RX=%q  (single=%v)\n", res.TxFolder, res.RxFolder, res.SingleFolder)
+	fmt.Printf("  Capabilities: %s (IDLE=%v, LITERAL+=%v, UIDPLUS=%v)\n",
+		res.Capabilities, res.HasIdle, res.HasLiteralP, res.HasUIDPlus)
+}
+
 func main() {
 	if len(os.Args) >= 2 && os.Args[1] == "user" {
 		runUserCLI(os.Args[2:])
+		return
+	}
+	if len(os.Args) >= 2 && os.Args[1] == "mail-check" {
+		runMailCheckCLI(os.Args[2:])
 		return
 	}
 	mode := flag.String("mode", "server", "Run mode: 'server' (full exit server) or 'bridge' (Zero-Trust Domestic Bridge / Helix-ZTB)")
@@ -204,6 +316,21 @@ func main() {
 	udpSidecarPort := flag.Int("udp-sidecar-port", 0, "Phase C: Stateless UDP-Sidecar port (0 = same as -tcp-port; -1 = disabled)")
 	xhttpPath := flag.String("xhttp-path", "/api/v2/xhttp", "Phase D: CDN Split-HTTP route prefix")
 	xhttpOrigin := flag.String("xhttp-origin", "", "Phase D: Optional local HTTP origin listener (e.g. 127.0.0.1:8080) for Cloudflare Tunnel / Caddy / Nginx")
+	mailProvider := flag.String("mail-provider", os.Getenv("AETHER_MAIL_PROVIDER"), "Whitelist Mail Drafts provider: yandex | rambler | mailru | custom")
+	mailIMAP := flag.String("mail-imap", os.Getenv("AETHER_MAIL_IMAP"), "Whitelist Mail Drafts IMAP host:port override (auto-filled from -mail-provider)")
+	mailUser := flag.String("mail-user", os.Getenv("AETHER_MAIL_USER"), "Whitelist Mail Drafts mailbox login (enables IMAP Drafts listener; or AETHER_MAIL_USER env)")
+	mailPass := flag.String("mail-pass", os.Getenv("AETHER_MAIL_PASS"), "Whitelist Mail Drafts app password (prefer AETHER_MAIL_PASS env so it stays out of ps)")
+	mailFolder := flag.String("mail-folder", os.Getenv("AETHER_MAIL_FOLDER"), "Whitelist Mail Drafts folder: 'auto' (dedicated C2S/S2C) or explicit folder (e.g. Drafts)")
+	mailChannel := flag.String("mail-channel", os.Getenv("AETHER_MAIL_CHANNEL"), "Whitelist Mail Drafts channel namespace (default 'default')")
+	mailProxy := flag.String("mail-proxy", os.Getenv("AETHER_MAIL_PROXY"), "Optional outbound proxy for IMAP (e.g. socks5://... or http://...)")
+	mailWorkersDef := 0
+	if envW := strings.TrimSpace(os.Getenv("AETHER_MAIL_WORKERS")); envW != "" {
+		if n, err := strconv.Atoi(envW); err == nil && n > 0 {
+			mailWorkersDef = n
+		}
+	}
+	mailWorkers := flag.Int("mail-workers", mailWorkersDef, "Parallel IMAP TX APPEND lanes for Mail Drafts (0 = auto 4 lanes, range 1..6; or AETHER_MAIL_WORKERS)")
+	mailAccountsFile := flag.String("mail-accounts-file", os.Getenv("AETHER_MAIL_ACCOUNTS_FILE"), "Optional JSON file listing multiple simultaneous Mail Drafts mailboxes (e.g. /etc/aether/mail_accounts.json)")
 	psk := flag.String("psk", "", "Pre-shared key (auto-generated if empty)")
 	usersFile := flag.String("users-file", "", "Optional path to users.json for v8.0 O(1) per-user accounts + hot-reload")
 	disableLegacyPSK := flag.Bool("disable-legacy-psk", false, "Reject legacy single-PSK connections when -users-file has users")
@@ -345,12 +472,28 @@ func main() {
 		log.Fatalf("invalid -allowed-short-ids: %v", err)
 	}
 
+	extraMailCarriers, err := loadMailAccountsFile(*mailAccountsFile)
+	if err != nil {
+		log.Fatalf("invalid -mail-accounts-file: %v", err)
+	}
+
 	srv, err := core.StartServer(core.ServerConfig{
 		PublicIP:            *publicIP,
 		TCPPort:             *tcpPort,
 		UDPSidecarPort:      *udpSidecarPort,
 		XHTTPPath:                *xhttpPath,
 		XHTTPOriginAddr:          *xhttpOrigin,
+		MailCarrier: mail_carrier.Config{
+			Provider:   *mailProvider,
+			ServerAddr: *mailIMAP,
+			Username:   *mailUser,
+			Password:   *mailPass,
+			Mailbox:    *mailFolder,
+			Channel:    *mailChannel,
+			ProxyURL:   *mailProxy,
+			TxWorkers:  *mailWorkers,
+		},
+		MailCarriers:             extraMailCarriers,
 		PSK:                      *psk,
 		UsersFile:                *usersFile,
 		DisableLegacyPSK:         *disableLegacyPSK,

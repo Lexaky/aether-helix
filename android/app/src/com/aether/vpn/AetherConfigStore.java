@@ -50,10 +50,32 @@ public final class AetherConfigStore {
     public static final String DESYNC_AUTO = "";
     public static final String DESYNC_TLSREC_SOFT = "tlsrec_soft";
     public static final String DESYNC_TLSREC = "tlsrec";
+    public static final String CARRIER_MAIL = "mail";
+    public static final String MAIL_PROVIDER_YANDEX = "yandex";
+    public static final String MAIL_PROVIDER_RAMBLER = "rambler";
+    public static final String MAIL_PROVIDER_MAILRU = "mailru";
+    public static final String MAIL_PROVIDER_CUSTOM = "custom";
     public static final boolean DEFAULT_SPLIT_TUNNEL = true;
     public static final boolean DEFAULT_UDP_RELAY = true;
 
     private AetherConfigStore() {}
+
+    public static String normalizeMailProvider(String raw) {
+        if (raw == null) return MAIL_PROVIDER_YANDEX;
+        String s = raw.trim().toLowerCase();
+        if (MAIL_PROVIDER_RAMBLER.equals(s)) return MAIL_PROVIDER_RAMBLER;
+        if (MAIL_PROVIDER_MAILRU.equals(s) || "mail.ru".equals(s)) return MAIL_PROVIDER_MAILRU;
+        if (MAIL_PROVIDER_CUSTOM.equals(s)) return MAIL_PROVIDER_CUSTOM;
+        return MAIL_PROVIDER_YANDEX;
+    }
+
+    public static String defaultMailImapAddr(String provider) {
+        String norm = normalizeMailProvider(provider);
+        if (MAIL_PROVIDER_RAMBLER.equals(norm)) return "imap.rambler.ru:993";
+        if (MAIL_PROVIDER_MAILRU.equals(norm)) return "imap.mail.ru:993";
+        if (MAIL_PROVIDER_CUSTOM.equals(norm)) return "";
+        return "imap.yandex.ru:993";
+    }
 
     public static String normalizeStealthProfile(String raw) {
         if (raw == null) return STEALTH_BALANCED;
@@ -392,7 +414,18 @@ public final class AetherConfigStore {
             String raw = loadConfigJson(ctx);
             if (raw.isEmpty()) return false;
             JSONObject o = new JSONObject(raw);
-            return !o.optString("host", "").trim().isEmpty() && !o.optString("psk", "").trim().isEmpty();
+            if (o.optString("psk", "").trim().isEmpty()) return false;
+            if (CARRIER_MAIL.equalsIgnoreCase(o.optString("carrier", "").trim())) {
+                String user = o.optString("mail_user", "").trim();
+                String pass = o.optString("mail_pass", "").trim();
+                if (user.isEmpty() || pass.isEmpty()) return false;
+                String prov = normalizeMailProvider(o.optString("mail_provider", MAIL_PROVIDER_YANDEX));
+                if (MAIL_PROVIDER_CUSTOM.equals(prov) && o.optString("mail_imap_addr", "").trim().isEmpty()) {
+                    return false;
+                }
+                return true;
+            }
+            return !o.optString("host", "").trim().isEmpty();
         } catch (Exception e) {
             return false;
         }

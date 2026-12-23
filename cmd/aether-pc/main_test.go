@@ -386,3 +386,67 @@ func TestTUIOverviewDisplaysTunWarningBanner(t *testing.T) {
 		t.Fatalf("expected Overview tab to visibly display SMHNR & AAAA warning, got:\n%s", view)
 	}
 }
+
+func TestTUIWhitelistMailModeAndSecretRedaction(t *testing.T) {
+	app := newTestPCApp(t)
+	cfg := app.Config()
+	cfg.MailProvider = "yandex"
+	cfg.MailUser = "secretbox@yandex.ru"
+	cfg.MailPass = "ultra-secret-app-password-987654"
+	if err := app.saveConfig(cfg); err != nil {
+		t.Fatalf("saveConfig: %v", err)
+	}
+	if red := redactConfig(app.Config()); red.MailPass != "" || red.PSK != "" {
+		t.Fatalf("redactConfig leaked MailPass or PSK: %+v", red)
+	}
+
+	m := newTUIModel(app, "", false)
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 38})
+	m = next.(tuiModel)
+
+	// Toggle Whitelist Mail mode via Russian hotkey 'ц' (= 'w').
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("ц")})
+	m = next.(tuiModel)
+	if app.Config().Carrier != core.CarrierMail {
+		t.Fatalf("expected Russian hotkey 'ц' to switch carrier -> mail, got %q", app.Config().Carrier)
+	}
+
+	// Render every tab and verify MailPass is NEVER leaked in View() and IMAP target is shown.
+	for _, tabKey := range []string{"1", "2", "3"} {
+		next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(tabKey)})
+		m = next.(tuiModel)
+		v := m.View()
+		if strings.Contains(v, "ultra-secret-app-password-987654") {
+			t.Fatalf("tab %s leaked plaintext MailPass in View()!", tabKey)
+		}
+		if tabKey == "1" && !strings.Contains(v, "imap.yandex.ru:993") {
+			t.Fatalf("tab 1 did not show active IMAP target imap.yandex.ru:993")
+		}
+	}
+
+	// Toggle back via 'w' -> CarrierAuto.
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("1")})
+	m = next.(tuiModel)
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("w")})
+	_ = next.(tuiModel)
+	if app.Config().Carrier != core.CarrierAuto {
+		t.Fatalf("expected 'w' to toggle carrier back to auto, got %q", app.Config().Carrier)
+	}
+
+	// Verify Windows console NUL (\x00) and BOM (\uFEFF) are stripped from modal input and paste.
+	rs, _ := sanitizeAndCapPaste("\x00\uFEFFuser@ya.ru\r\n", 128)
+	if string(rs) != "user@ya.ru" {
+		t.Fatalf("sanitizeAndCapPaste failed to strip NUL/BOM: %q", string(rs))
+	}
+	m.modal = modalEditField
+	m.modalFieldKey = "mail_user"
+	m.inputRunes = nil
+	m.inputCursor = 0
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("\x00clean@ya.ru")})
+	m = next.(tuiModel)
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	_ = next.(tuiModel)
+	if got := app.Config().MailUser; got != "clean@ya.ru" {
+		t.Fatalf("modal KeyRunes did not strip NUL byte: got %q", got)
+	}
+}

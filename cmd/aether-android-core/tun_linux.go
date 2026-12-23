@@ -144,6 +144,16 @@ func newTunManager(engine *core.ClientEngine) *tunManager {
 func (m *tunManager) Active() bool  { return m.active.Load() }
 func (m *tunManager) ResetDNSConn() { m.dnsPool.Reset() }
 
+// SetMailMode adjusts the TUN DNS multiplexer timeout for high-latency Mail-Drafts mode (18s)
+// vs standard low-latency TCP/UDP carriers (3s).
+func (m *tunManager) SetMailMode(enabled bool) {
+	if enabled {
+		m.dnsPool.SetTimeout(mailCarrierDNSTimeout)
+	} else {
+		m.dnsPool.SetTimeout(defaultDNSTimeout)
+	}
+}
+
 func (m *tunManager) ResetNetwork() {
 	m.dns.Clear()
 	m.directIPs.Clear()

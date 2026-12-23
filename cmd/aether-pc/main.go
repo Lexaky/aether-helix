@@ -21,6 +21,7 @@ import (
 
 	"proto-lab/pkg/aether/core"
 	"proto-lab/pkg/aether/diag"
+	"proto-lab/pkg/aether/mail_carrier"
 )
 
 var errAppShuttingDown = errors.New("приложение завершает работу")
@@ -202,9 +203,10 @@ func (a *AppState) saveConfig(c core.Config) error {
 	return nil
 }
 
-// redactConfig strips raw secrets (PSK) when displaying or exporting redacted views.
+// redactConfig strips raw secrets (PSK, MailPass) when displaying or exporting redacted views.
 func redactConfig(c core.Config) core.Config {
 	c.PSK = ""
+	c.MailPass = ""
 	return c
 }
 
@@ -214,6 +216,27 @@ func mergeSubmittedConfig(prev, incoming core.Config) core.Config {
 	}
 	if incoming.PSK == "" {
 		incoming.PSK = prev.PSK
+	}
+	if incoming.MailProvider == "" {
+		incoming.MailProvider = prev.MailProvider
+	}
+	if incoming.MailIMAPAddr == "" {
+		incoming.MailIMAPAddr = prev.MailIMAPAddr
+	}
+	if incoming.MailUser == "" {
+		incoming.MailUser = prev.MailUser
+	}
+	if incoming.MailPass == "" {
+		incoming.MailPass = prev.MailPass
+	}
+	if incoming.MailFolder == "" {
+		incoming.MailFolder = prev.MailFolder
+	}
+	if incoming.MailChannel == "" {
+		incoming.MailChannel = prev.MailChannel
+	}
+	if incoming.MailWorkers == 0 {
+		incoming.MailWorkers = prev.MailWorkers
 	}
 	if incoming.TCPPort == 0 {
 		if prev.TCPPort > 0 {
@@ -295,10 +318,18 @@ func (a *AppState) ImportURI(raw string) (core.Config, error) {
 // ExportURI encodes the current configuration into a shareable `aether://...` URI.
 func (a *AppState) ExportURI() (string, error) {
 	c := a.Config()
-	if strings.TrimSpace(c.ServerHost) == "" || strings.TrimSpace(c.PSK) == "" {
-		return "", errors.New("не заданы сервер (host) или PSK для экспорта")
+	if strings.TrimSpace(c.PSK) == "" {
+		return "", errors.New("не задан PSK для экспорта")
+	}
+	if c.Carrier != core.CarrierMail && strings.TrimSpace(c.ServerHost) == "" {
+		return "", errors.New("не задан сервер (host) для экспорта")
 	}
 	return c.ToURI(), nil
+}
+
+// ProbeMail tests IMAP login, capabilities, folder setup, and a real draft write/read/delete round-trip.
+func (a *AppState) ProbeMail() (*mail_carrier.ProbeResult, error) {
+	return a.engine.ProbeMailCarrierContext(a.Context(), a.Config())
 }
 
 // Connect starts Aether-Helix with the current config, safely tearing down stale TUN routes first.
@@ -309,11 +340,15 @@ func (a *AppState) Connect() error {
 		return errAppShuttingDown
 	}
 	c := a.Config()
-	if strings.TrimSpace(c.ServerHost) == "" {
-		return errors.New("не указан адрес сервера (нажмите [2] Настройки или [i] Импорт aether://)")
-	}
 	if strings.TrimSpace(c.PSK) == "" {
 		return errors.New("не указан PSK (нажмите [i] Импорт aether:// или задайте в [2] Настройки)")
+	}
+	if c.Carrier == core.CarrierMail {
+		if strings.TrimSpace(c.MailUser) == "" || strings.TrimSpace(c.MailPass) == "" {
+			return errors.New("для режима белых списков (Mail) задайте «Почта: логин» и «Почта: пароль прилож.» в [2] Настройки")
+		}
+	} else if strings.TrimSpace(c.ServerHost) == "" {
+		return errors.New("не указан адрес сервера (нажмите [2] Настройки или [i] Импорт aether://)")
 	}
 	if a.tun().Active() {
 		a.tun().Stop()

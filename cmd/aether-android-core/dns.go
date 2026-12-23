@@ -15,6 +15,7 @@ const (
 	// dnsMaxMsgSize matches tunMTU (9000) so EDNS0 / jumbo DNS payloads are never truncated at 2048 B.
 	dnsMaxMsgSize             = 9000
 	defaultDNSTimeout         = 3 * time.Second
+	mailCarrierDNSTimeout     = 18 * time.Second
 	minDNSTTL                 = 15 * time.Second
 	maxDNSTTL                 = 300 * time.Second
 	maxDNSCacheItems          = 2048
@@ -279,11 +280,13 @@ type dnsDeadlineConn interface {
 // dnsMuxConn multiplexes concurrent RFC 7766 DNS-over-TCP queries over one tunnel stream
 // without ever holding a mutex across network I/O.
 type dnsMuxConn struct {
-	upstream string
-	conn     io.ReadWriteCloser
-	txCh     chan []byte
-	doneCh   chan struct{}
-	closeOne sync.Once
+	upstream     string
+	conn         io.ReadWriteCloser
+	writeTimeout time.Duration
+	readTimeout  time.Duration
+	txCh         chan []byte
+	doneCh       chan struct{}
+	closeOne     sync.Once
 
 	pendingMu           sync.Mutex
 	closed              bool
@@ -293,14 +296,24 @@ type dnsMuxConn struct {
 	consecutiveTimeouts atomic.Int32
 }
 
-func newDNSMuxConn(upstream string, conn io.ReadWriteCloser, onDead func(string, *dnsMuxConn)) *dnsMuxConn {
+func newDNSMuxConn(upstream string, conn io.ReadWriteCloser, onDead func(string, *dnsMuxConn), queryTimeout time.Duration) *dnsMuxConn {
+	wt := dnsWriteTimeout
+	rt := defaultDNSTimeout
+	if queryTimeout > rt {
+		rt = queryTimeout
+	}
+	if half := queryTimeout / 2; half > wt {
+		wt = half
+	}
 	mc := &dnsMuxConn{
-		upstream: upstream,
-		conn:     conn,
-		txCh:     make(chan []byte, 64),
-		doneCh:   make(chan struct{}),
-		pending:  make(map[uint16]chan []byte, 32),
-		onDead:   onDead,
+		upstream:     upstream,
+		conn:         conn,
+		writeTimeout: wt,
+		readTimeout:  rt,
+		txCh:         make(chan []byte, 64),
+		doneCh:       make(chan struct{}),
+		pending:      make(map[uint16]chan []byte, 32),
+		onDead:       onDead,
 	}
 	go mc.writeLoop()
 	go mc.readLoop()
@@ -356,7 +369,11 @@ func (mc *dnsMuxConn) writeLoop() {
 			}
 		flushBatch:
 			if dc, ok := mc.conn.(dnsDeadlineConn); ok {
-				_ = dc.SetWriteDeadline(time.Now().Add(dnsWriteTimeout))
+				wt := mc.writeTimeout
+				if wt <= 0 {
+					wt = dnsWriteTimeout
+				}
+				_ = dc.SetWriteDeadline(time.Now().Add(wt))
 			}
 			if _, err := mc.conn.Write(batch); err != nil {
 				return
@@ -381,7 +398,11 @@ func (mc *dnsMuxConn) readLoop() {
 		}
 		resp := make([]byte, respLen)
 		if dc, ok := mc.conn.(dnsDeadlineConn); ok {
-			_ = dc.SetReadDeadline(time.Now().Add(defaultDNSTimeout))
+			rt := mc.readTimeout
+			if rt <= 0 {
+				rt = defaultDNSTimeout
+			}
+			_ = dc.SetReadDeadline(time.Now().Add(rt))
 		}
 		if _, err := io.ReadFull(mc.conn, resp); err != nil {
 			return
@@ -540,6 +561,34 @@ func (d *persistentDNSTunnel) Close() {
 	d.Reset()
 }
 
+// SetTimeout dynamically updates per-query timeout (e.g. 18s for high-latency Mail Drafts
+// vs 3s for normal TCP/UDP carriers) and resets existing sockets if the budget changed.
+func (d *persistentDNSTunnel) SetTimeout(timeout time.Duration) {
+	if d == nil {
+		return
+	}
+	if timeout <= 0 {
+		timeout = defaultDNSTimeout
+	}
+	d.mu.Lock()
+	changed := d.timeout != timeout
+	d.timeout = timeout
+	d.mu.Unlock()
+	if changed {
+		d.Reset()
+	}
+}
+
+func (d *persistentDNSTunnel) currentTimeout() time.Duration {
+	d.mu.Lock()
+	t := d.timeout
+	d.mu.Unlock()
+	if t <= 0 {
+		return defaultDNSTimeout
+	}
+	return t
+}
+
 // Reset immediately aborts all in-flight DNS queries, cancels all in-flight dial contexts (MEM-P1-5),
 // and closes all pooled streams without waiting for any blocked Read/Write/Dial. Always returns in < 5ms.
 func (d *persistentDNSTunnel) Reset() {
@@ -600,12 +649,20 @@ func (d *persistentDNSTunnel) getOrDialConn(ctx context.Context, upstream string
 			return nil, resetCh, ctx.Err()
 		}
 	}
-	dialBudget := d.timeout * 2
+	curTimeout := d.timeout
+	if curTimeout <= 0 {
+		curTimeout = defaultDNSTimeout
+	}
+	dialBudget := curTimeout * 2
 	if dialBudget < 2*time.Second {
 		dialBudget = 2 * time.Second
 	}
-	if dialBudget > 10*time.Second {
-		dialBudget = 10 * time.Second
+	maxDialBudget := 10 * time.Second
+	if curTimeout >= 10*time.Second {
+		maxDialBudget = 30 * time.Second
+	}
+	if dialBudget > maxDialBudget {
+		dialBudget = maxDialBudget
 	}
 	dialCtx, dialCancel := context.WithTimeout(context.Background(), dialBudget)
 	call := &dnsDialCall{
@@ -640,7 +697,7 @@ func (d *persistentDNSTunnel) getOrDialConn(ctx context.Context, upstream string
 			close(call.done)
 			return
 		}
-		mc := newDNSMuxConn(upstream, raw, d.detachConn)
+		mc := newDNSMuxConn(upstream, raw, d.detachConn, curTimeout)
 		d.conns[upstream] = mc
 		d.mu.Unlock()
 
@@ -673,29 +730,35 @@ func (d *persistentDNSTunnel) QueryContext(parent context.Context, query []byte)
 		return nil, errors.New("dns dialer not configured")
 	}
 
-	ctx, cancel := context.WithTimeout(parent, d.timeout)
+	curTimeout := d.currentTimeout()
+	ctx, cancel := context.WithTimeout(parent, curTimeout)
 	defer cancel()
 
 	var lastErr error
 	nUp := len(d.upstreams)
+	primaryPct := time.Duration(45)
+	if curTimeout >= 10*time.Second {
+		primaryPct = 60
+	}
 	for idx, upstream := range d.upstreams {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		rem := time.Until(deadlineFromContext(ctx, d.timeout))
+		rem := time.Until(deadlineFromContext(ctx, curTimeout))
 		if rem <= 0 {
 			return nil, context.DeadlineExceeded
 		}
 		remainingUpstreams := nUp - idx
 		attemptBudget := rem
 		if remainingUpstreams > 1 {
-			// Share deadline across fallback upstreams so a hanging primary still falls back cleanly within <3s.
+			// Share deadline across fallback upstreams so a hanging primary still falls back cleanly.
 			share := rem / time.Duration(remainingUpstreams)
 			if share < 400*time.Millisecond && rem > 400*time.Millisecond {
 				share = 400 * time.Millisecond
 			}
-			if idx == 0 && share < (d.timeout*45)/100 && rem > (d.timeout*45)/100 {
-				share = (d.timeout * 45) / 100
+			primaryShare := (curTimeout * primaryPct) / 100
+			if idx == 0 && share < primaryShare && rem > primaryShare {
+				share = primaryShare
 			}
 			if share < attemptBudget {
 				attemptBudget = share

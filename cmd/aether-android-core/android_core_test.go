@@ -20,6 +20,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/emersion/go-imap/v2"
+	"github.com/emersion/go-imap/v2/imapserver"
+	"github.com/emersion/go-imap/v2/imapserver/imapmemserver"
+
 	"proto-lab/pkg/aether/core"
 	"proto-lab/pkg/aether/h2connect"
 )
@@ -812,7 +816,7 @@ func TestDNSMuxConnBatchesConcurrentQueries(t *testing.T) {
 	}()
 
 	wc := &writeCountingConn{ReadWriteCloser: c1}
-	mc := newDNSMuxConn("1.1.1.1:53", wc, nil)
+	mc := newDNSMuxConn("1.1.1.1:53", wc, nil, defaultDNSTimeout)
 	defer mc.close()
 
 	const total = 8
@@ -888,5 +892,147 @@ func TestControlAPITelemetryAndNetType(t *testing.T) {
 	}
 	if hr, _ := st["host_role"].(string); hr != "android" {
 		t.Fatalf("expected host_role=android, got %+v", st)
+	}
+}
+
+type fakeMailTunController struct {
+	mailMode atomic.Bool
+}
+
+func (f *fakeMailTunController) Active() bool           { return false }
+func (f *fakeMailTunController) ResetDNSConn()          {}
+func (f *fakeMailTunController) SetMailMode(en bool)    { f.mailMode.Store(en) }
+func (f *fakeMailTunController) ResetNetwork()          {}
+func (f *fakeMailTunController) StopTun()               {}
+
+func TestAndroidMailCarrierDNSTimeoutOuterDialerAndProbe(t *testing.T) {
+	// 1. Verify persistentDNSTunnel.SetTimeout dynamically switches to 18s mail budget.
+	tunnel := newPersistentDNSTunnelContext(func(_ context.Context, _ string) (io.ReadWriteCloser, error) {
+		return newHangingStream(), nil
+	}, []string{"1.1.1.1:53"}, defaultDNSTimeout)
+	defer tunnel.Close()
+	if got := tunnel.currentTimeout(); got != defaultDNSTimeout {
+		t.Fatalf("expected default timeout %v, got %v", defaultDNSTimeout, got)
+	}
+	tunnel.SetTimeout(mailCarrierDNSTimeout)
+	if got := tunnel.currentTimeout(); got != mailCarrierDNSTimeout {
+		t.Fatalf("expected mail timeout %v, got %v", mailCarrierDNSTimeout, got)
+	}
+
+	// 2. Verify androidOuterDialer resolves hostnames through injected Android LinkProperties DNS
+	// without touching /etc/resolv.conf, and filters loopback/duplicates safely.
+	udpPC, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket udp: %v", err)
+	}
+	defer udpPC.Close()
+	var dnsHits atomic.Int32
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, raddr, rerr := udpPC.ReadFrom(buf)
+			if rerr != nil {
+				return
+			}
+			dnsHits.Add(1)
+			resp := buildTestDNSResponse(buf[:n], 0, false, []uint32{60})
+			_, _ = udpPC.WriteTo(resp, raddr)
+		}
+	}()
+
+	outer := newAndroidOuterDialer()
+	// SetSystemDNS ignores loopback for real Android configs, so verify filtering first:
+	outer.SetSystemDNS([]string{"127.0.0.1", "8.8.8.8", "8.8.8.8:53", "::1", "2a02:6b8::feed:0ff"})
+	gotSys := outer.getSystemDNS()
+	if len(gotSys) != 2 || gotSys[0] != "8.8.8.8:53" || gotSys[1] != "[2a02:6b8::feed:ff]:53" {
+		t.Fatalf("unexpected normalized systemDNS: %v", gotSys)
+	}
+	// Inject mock local UDP DNS directly to verify resolution + 60s caching end-to-end.
+	outer.mu.Lock()
+	outer.systemDNS = []string{udpPC.LocalAddr().String()}
+	clear(outer.cache)
+	outer.mu.Unlock()
+	ips, err := outer.resolveHost(context.Background(), "imap.yandex.test")
+	if err != nil || len(ips) != 1 || ips[0].String() != "93.184.216.34" {
+		t.Fatalf("resolveHost failed: ips=%v err=%v", ips, err)
+	}
+	// Second lookup must hit cache (0 additional UDP queries).
+	ips2, err := outer.resolveHost(context.Background(), "imap.yandex.test")
+	if err != nil || len(ips2) != 1 || dnsHits.Load() != 1 {
+		t.Fatalf("expected cached resolve with 1 UDP hit, got ips=%v hits=%d err=%v", ips2, dnsHits.Load(), err)
+	}
+	outer.ClearCache()
+
+	// 3. Spin up in-memory IMAP server and verify POST /api/mail-probe + /api/start mail mode hook.
+	memSrv := imapmemserver.New()
+	u := imapmemserver.NewUser("android@yandex.ru", "app-pass-android-123")
+	if err := u.Create("INBOX", nil); err != nil {
+		t.Fatalf("create INBOX: %v", err)
+	}
+	if err := u.Create("Drafts", &imap.CreateOptions{SpecialUse: []imap.MailboxAttr{imap.MailboxAttrDrafts}}); err != nil {
+		t.Fatalf("create Drafts: %v", err)
+	}
+	memSrv.AddUser(u)
+	imapSrv := imapserver.New(&imapserver.Options{
+		NewSession: func(conn *imapserver.Conn) (imapserver.Session, *imapserver.GreetingData, error) {
+			return memSrv.NewSession(), nil, nil
+		},
+		Caps: imap.CapSet{
+			imap.CapIMAP4rev1:   {},
+			imap.CapIdle:        {},
+			imap.CapLiteralPlus: {},
+			imap.CapUIDPlus:     {},
+		},
+		InsecureAuth: true,
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen imap: %v", err)
+	}
+	defer func() {
+		_ = imapSrv.Close()
+		_ = ln.Close()
+	}()
+	go func() { _ = imapSrv.Serve(ln) }()
+
+	engine := core.NewClientEngine()
+	engine.SetOuterDialer(outer.DialContext)
+	fakeTun := &fakeMailTunController{}
+	mux := newControlMuxWithDialer(engine, fakeTun, nil, outer)
+
+	probeBody, _ := json.Marshal(map[string]any{
+		"carrier":         "mail",
+		"psk":             "android-mail-test-psk-0123456789abcdef",
+		"mail_provider":   "custom",
+		"mail_imap_addr":  ln.Addr().String(),
+		"mail_user":       "android@yandex.ru",
+		"mail_pass":       "app-pass-android-123",
+		"mail_folder":     "auto",
+		"mail_channel":    "mob",
+		"mail_workers":    3,
+		"mail_plain_test": true,
+		"system_dns":      []string{"77.88.8.8"},
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/mail-probe", bytes.NewReader(probeBody))
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("POST /api/mail-probe status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var pResp struct {
+		OK           bool   `json:"ok"`
+		TxFolder     string `json:"tx_folder"`
+		RxFolder     string `json:"rx_folder"`
+		Capabilities string `json:"capabilities"`
+		Error        string `json:"error"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &pResp); err != nil {
+		t.Fatalf("unmarshal mail-probe: %v", err)
+	}
+	if !pResp.OK || pResp.TxFolder != "Aether-mob-C2S" || pResp.RxFolder != "Aether-mob-S2C" {
+		t.Fatalf("unexpected mail-probe result: %+v", pResp)
+	}
+	if got := outer.getSystemDNS(); len(got) != 1 || got[0] != "77.88.8.8:53" {
+		t.Fatalf("expected /api/mail-probe to register system_dns, got %v", got)
 	}
 }

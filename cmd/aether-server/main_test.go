@@ -45,6 +45,55 @@ func TestParseShortIDsFlag(t *testing.T) {
 	}
 }
 
+func TestLoadMailAccountsFile(t *testing.T) {
+	if got, err := loadMailAccountsFile("  "); err != nil || got != nil {
+		t.Fatalf("expected nil for empty path, got=%v err=%v", got, err)
+	}
+
+	tmpDir := t.TempDir()
+	arrPath := filepath.Join(tmpDir, "accounts_array.json")
+	arrJSON := `[
+		{"provider":"yandex","user":"a@ya.ru","pass":"p1","folder":"auto","channel":"default","workers":4},
+		{"enabled":false,"provider":"mailru","user":"skip@mail.ru","pass":"p2"},
+		{"provider":"rambler","imap_addr":"imap.rambler.ru:993","user":"b@rambler.ru","pass":"p3","folder":"auto","channel":"alt","proxy":"socks5://127.0.0.1:1080","workers":3,"psk":"custom-psk"},
+		{"provider":"yandex","user":"","pass":""}
+	]`
+	if err := os.WriteFile(arrPath, []byte(arrJSON), 0o600); err != nil {
+		t.Fatalf("write arrPath: %v", err)
+	}
+	got, err := loadMailAccountsFile(arrPath)
+	if err != nil {
+		t.Fatalf("loadMailAccountsFile(array): %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("expected 2 enabled accounts, got %d: %+v", len(got), got)
+	}
+	if got[0].Provider != "yandex" || got[0].Username != "a@ya.ru" || got[0].Password != "p1" || got[0].TxWorkers != 4 {
+		t.Fatalf("unexpected account[0]: %+v", got[0])
+	}
+	if got[1].Provider != "rambler" || got[1].ServerAddr != "imap.rambler.ru:993" || got[1].Username != "b@rambler.ru" || got[1].Channel != "alt" || got[1].ProxyURL != "socks5://127.0.0.1:1080" || got[1].PSK != "custom-psk" {
+		t.Fatalf("unexpected account[1]: %+v", got[1])
+	}
+
+	objPath := filepath.Join(tmpDir, "accounts_obj.json")
+	objJSON := `{"accounts":[{"provider":"rambler","user":"c@rambler.ru","pass":"p4"}]}`
+	if err := os.WriteFile(objPath, []byte(objJSON), 0o600); err != nil {
+		t.Fatalf("write objPath: %v", err)
+	}
+	gotObj, err := loadMailAccountsFile(objPath)
+	if err != nil || len(gotObj) != 1 || gotObj[0].Username != "c@rambler.ru" {
+		t.Fatalf("loadMailAccountsFile(object): got=%+v err=%v", gotObj, err)
+	}
+
+	badPath := filepath.Join(tmpDir, "bad.json")
+	if err := os.WriteFile(badPath, []byte(`{not-json`), 0o600); err != nil {
+		t.Fatalf("write badPath: %v", err)
+	}
+	if _, err := loadMailAccountsFile(badPath); err == nil {
+		t.Fatal("expected error for malformed JSON")
+	}
+}
+
 func startLocalMockDonor(t *testing.T, sni string, targetCertRecLen int) (string, func()) {
 	t.Helper()
 	cert, err := reality.GenerateParityCert(sni, &reality.DonorProfile{

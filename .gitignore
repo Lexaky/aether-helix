@@ -29,6 +29,8 @@ android/app/libs_jni/
 *.pem
 users.json
 aether-users.json
+mail_accounts.json
+aether-config.json
 *.env
 .env
 

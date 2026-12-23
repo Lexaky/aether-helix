@@ -33,6 +33,8 @@ func (e *ClientEngine) optSelfTest(cfg Config, fetchTLS func(func() (io.ReadWrit
 
 func defaultHelixOrder(preferred string) []string {
 	switch preferred {
+	case "mail":
+		return []string{"mail"}
 	case "xhttp":
 		return []string{"xhttp"}
 	case "h2connect":

@@ -282,11 +282,21 @@ func (al *activeLeg) tryEnqueueCtrl(f muxFrame) bool {
 	return true
 }
 
+// isHighLatencyMailCarrier reports whether carrierName is an IMAP drafts carrier,
+// which operates at ~0.5-3s RTT and relies on internal multi-lane parallel APPEND batching.
+func isHighLatencyMailCarrier(name string) bool {
+	return name == "mail" || name == "mail-imap"
+}
+
 func (al *activeLeg) dataQueueFullLocked() bool {
 	if al.txQueue.len() >= maxLegTxQueue {
 		return true
 	}
-	if al.txQueue.len() > 0 && al.txQueueBytes.Load() >= al.bbr.LegQueueCapBytes() {
+	qCap := al.bbr.LegQueueCapBytes()
+	if isHighLatencyMailCarrier(al.carrier) && qCap < 2*1024*1024 {
+		qCap = 2 * 1024 * 1024
+	}
+	if al.txQueue.len() > 0 && al.txQueueBytes.Load() >= qCap {
 		return true
 	}
 	return false
@@ -419,7 +429,7 @@ func (al *activeLeg) tryPopBatch(out []muxFrame) int {
 }
 
 func (al *activeLeg) onBulkPaced(wireBytes int64, nowNs int64) {
-	if wireBytes <= 0 || !al.bbr.BwMeasured() || al.bbr.MinRTTUs() < 15_000 {
+	if wireBytes <= 0 || isHighLatencyMailCarrier(al.carrier) || !al.bbr.BwMeasured() || al.bbr.MinRTTUs() < 15_000 {
 		return
 	}
 	paceBps := al.bbr.PacingBps()

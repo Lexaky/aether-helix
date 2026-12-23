@@ -388,6 +388,23 @@ func (s *Session) checkBulkCapacity() (ready bool, waitDur time.Duration, smallB
 		anyHealthy = true
 		inflight := al.inflightBytes.Load()
 		qBytes := al.txQueueBytes.Load()
+		if isHighLatencyMailCarrier(al.carrier) {
+			// Keep multi-lane IMAP APPEND workers saturated (up to 2 MiB in flight) instead of
+			// throttling to 512 KiB / 1-frame pacing; mail_carrier's bounded txBuf enforces backpressure.
+			const mailBulkFloor int64 = 2 * 1024 * 1024
+			bulkCap := al.bbr.BulkInflightCapBytes()
+			if bulkCap < mailBulkFloor {
+				bulkCap = mailBulkFloor
+			}
+			qCap := al.bbr.LegQueueCapBytes()
+			if qCap < mailBulkFloor {
+				qCap = mailBulkFloor
+			}
+			if inflight > 0 && (inflight >= bulkCap || qBytes >= qCap) {
+				continue
+			}
+			return true, 0, false
+		}
 		if inflight > 0 && (inflight >= al.bbr.BulkInflightCapBytes() || qBytes >= al.bbr.LegQueueCapBytes()) {
 			continue
 		}

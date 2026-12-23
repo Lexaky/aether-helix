@@ -861,7 +861,7 @@ func (s *Session) ephemRotatorLoop() {
 			dynTarget := int(s.dynTargetLegs.Load())
 			now := time.Now()
 			for _, al := range s.legs {
-				if al.retiring.Load() {
+				if al.retiring.Load() || isHighLatencyMailCarrier(al.carrier) {
 					continue
 				}
 				timeUp := !al.rotateAt.IsZero() && now.After(al.rotateAt)
@@ -1136,6 +1136,9 @@ func (s *Session) rtoWatchdogLoop() {
 				}
 				if adaptive > stallThresh {
 					stallThresh = adaptive
+				}
+				if isHighLatencyMailCarrier(al.carrier) && stallThresh < 45*time.Second {
+					stallThresh = 45 * time.Second
 				}
 				stallDur := time.Duration(nowNs - stallSince)
 				if stallDur < stallThresh {

@@ -4,10 +4,12 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.net.ConnectivityManager;
 import android.net.IpPrefix;
+import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
@@ -21,9 +23,11 @@ import android.os.ParcelFileDescriptor;
 import android.os.PowerManager;
 import android.util.Log;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.net.InetAddress;
+import java.util.List;
 
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -52,6 +56,7 @@ public class AetherVpnService extends VpnService {
     private volatile long lastNetworkNotifyMs = 0L;
     private volatile long activeNetworkHandle = 0L;
     private volatile boolean initialNetworkSeen = false;
+    private static volatile Network lastPhysicalNetwork = null;
 
     // CODE-P1-09 & M-16: Serialize ALL connectVpn / disconnectVpn / /api/stop / restore lifecycle transitions
     // strictly on one dedicated executor and guard every async step with a monotonic sessionGen + destroyed flag
@@ -301,11 +306,14 @@ public class AetherVpnService extends VpnService {
             lastError = "";
             AetherTileService.requestRefresh(this);
 
+            JSONObject cfg = new JSONObject(cfgJson);
+            boolean isMailCarrier = AetherConfigStore.CARRIER_MAIL.equalsIgnoreCase(cfg.optString("carrier", "").trim());
+
             try {
                 PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
                 if (pm != null) {
                     wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "aether:connect");
-                    wl.acquire(25_000L);
+                    wl.acquire(isMailCarrier ? 45_000L : 25_000L);
                 }
             } catch (Exception ignored) {}
 
@@ -315,7 +323,6 @@ public class AetherVpnService extends VpnService {
             }
             if (isStaleGen(myGen)) return;
 
-            JSONObject cfg = new JSONObject(cfgJson);
             if (!cfg.has("stealth_profile")) {
                 cfg.put("stealth_profile", AetherConfigStore.getStealthProfile(this));
             }
@@ -334,6 +341,10 @@ public class AetherVpnService extends VpnService {
                     : AetherConfigStore.isUdpRelayEnabled(this);
             cfg.put("udp_relay", udpRelay);
             cfg.put("net_type", detectCurrentUnderlyingNetType());
+            JSONArray sysDns = detectUnderlyingSystemDns(this);
+            if (sysDns.length() > 0) {
+                cfg.put("system_dns", sysDns);
+            }
 
             // Step 1: Close any stale TUN and start the Aether-Helix v8.2.5 engine FIRST over the real
             // underlying Wi-Fi/LTE network so the initial handshake completes BEFORE tun0 captures routes
@@ -341,13 +352,20 @@ public class AetherVpnService extends VpnService {
             closeInterfaceOnly();
             if (isStaleGen(myGen)) return;
 
-            JSONObject status = AetherCoreBridge.httpJson(this, "POST", "/api/start", cfg, 25000);
+            JSONObject status = AetherCoreBridge.httpJson(this, "POST", "/api/start", cfg, isMailCarrier ? 35000 : 25000);
             if (isStaleGen(myGen)) {
                 try { AetherCoreBridge.httpJson(getApplicationContext(), "POST", "/api/stop", new JSONObject(), 2000); } catch (Exception ignored) {}
                 return;
             }
-            String carrier = status.optString("active_carrier", "helix");
-            String host = cfg.optString("host", "");
+            String activeCar = status.optString("active_carrier", "helix");
+            String configuredCar = status.optString("configured_carrier", cfg.optString("carrier", ""));
+            String carrier = AetherConfigStore.CARRIER_MAIL.equalsIgnoreCase(configuredCar) ? "mail" : activeCar;
+            String host = status.optString("server_host", "").trim();
+            if (host.isEmpty()) {
+                host = isMailCarrier
+                        ? AetherConfigStore.defaultMailImapAddr(cfg.optString("mail_provider", AetherConfigStore.MAIL_PROVIDER_YANDEX))
+                        : cfg.optString("host", "").trim();
+            }
 
             // Step 2: Establish Android TUN interface for pure user-space sing-tun gVisor stack.
             // Do NOT set setHttpProxy(127.0.0.1:10809): all HTTP/HTTPS/raw TCP flows uniformly through
@@ -481,12 +499,50 @@ public class AetherVpnService extends VpnService {
         try {
             ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
             if (cm == null) return "unknown";
-            Network active = cm.getActiveNetwork();
+            Network active = lastPhysicalNetwork != null ? lastPhysicalNetwork : cm.getActiveNetwork();
             if (active == null) return "unknown";
             return classifyNetworkCaps(cm.getNetworkCapabilities(active));
         } catch (Exception ignored) {
             return "unknown";
         }
+    }
+
+    /**
+     * Collects DNS server IPs from the active physical Wi-Fi/LTE network so the CGO_ENABLED=0
+     * Go core can resolve outer hostnames (e.g. imap.yandex.ru) without /etc/resolv.conf.
+     */
+    public static JSONArray detectUnderlyingSystemDns(Context ctx) {
+        JSONArray arr = new JSONArray();
+        if (ctx == null) return arr;
+        try {
+            ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(CONNECTIVITY_SERVICE);
+            if (cm == null) return arr;
+            Network target = lastPhysicalNetwork;
+            if (target == null) {
+                Network active = cm.getActiveNetwork();
+                if (active != null) {
+                    NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+                    if (caps == null || caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) {
+                        target = active;
+                    }
+                }
+            }
+            if (target == null) return arr;
+            LinkProperties lp = cm.getLinkProperties(target);
+            if (lp == null) return arr;
+            List<InetAddress> servers = lp.getDnsServers();
+            if (servers == null) return arr;
+            for (InetAddress addr : servers) {
+                if (addr == null || addr.isLoopbackAddress() || addr.isAnyLocalAddress()) continue;
+                String ip = addr.getHostAddress();
+                if (ip != null && !ip.isEmpty()) {
+                    int pct = ip.indexOf('%');
+                    if (pct > 0) ip = ip.substring(0, pct);
+                    arr.put(ip);
+                }
+            }
+        } catch (Exception ignored) {}
+        return arr;
     }
 
     /**
@@ -512,6 +568,7 @@ public class AetherVpnService extends VpnService {
                 @Override
                 public void onAvailable(Network network) {
                     if (network == null || isStaleGen(myGen)) return;
+                    lastPhysicalNetwork = network;
                     long handle = network.getNetworkHandle();
                     long prev = activeNetworkHandle;
                     activeNetworkHandle = handle;
@@ -537,6 +594,9 @@ public class AetherVpnService extends VpnService {
                 public void onLost(Network network) {
                     if (network != null && network.getNetworkHandle() == activeNetworkHandle) {
                         activeNetworkHandle = 0L;
+                        if (lastPhysicalNetwork != null && lastPhysicalNetwork.getNetworkHandle() == network.getNetworkHandle()) {
+                            lastPhysicalNetwork = null;
+                        }
                         Log.i(TAG, "Underlying network lost; reset activeNetworkHandle=0 and waiting for replacement");
                     }
                 }
@@ -572,6 +632,10 @@ public class AetherVpnService extends VpnService {
                 JSONObject body = new JSONObject();
                 body.put("reason", finalReason);
                 body.put("net_type", finalNet);
+                JSONArray sysDns = detectUnderlyingSystemDns(getApplicationContext());
+                if (sysDns.length() > 0) {
+                    body.put("system_dns", sysDns);
+                }
                 AetherCoreBridge.httpJson(getApplicationContext(), "POST", "/api/network-change", body, 2500);
             } catch (Exception ignored) {}
         }, "aether-net-handover").start();

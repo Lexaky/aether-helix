@@ -12,6 +12,7 @@ import (
 
 	"proto-lab/pkg/aether/core"
 	"proto-lab/pkg/aether/diag"
+	"proto-lab/pkg/aether/mail_carrier"
 )
 
 const maxModalPasteRunes = 4096
@@ -48,6 +49,11 @@ type probeDoneMsg struct {
 	report core.ProbeReport
 }
 
+type mailProbeDoneMsg struct {
+	res *mail_carrier.ProbeResult
+	err error
+}
+
 type selfTestDoneMsg struct {
 	results []core.CarrierTestResult
 }
@@ -79,7 +85,7 @@ type settingItem struct {
 var settingsCatalog = []settingItem{
 	{key: "host", label: "Сервер (IP / хост)", kind: fieldText, hint: "IPv4, IPv6 или домен вашего VPS"},
 	{key: "tcp_port", label: "TCP порт", kind: fieldInt, hint: "По умолчанию 443"},
-	{key: "carrier", label: "Носитель (Carrier)", kind: fieldEnum, options: []string{"auto", "helix", "anytls", "huma"}, hint: "auto — Helix v7.6 Direct + Conflux (рекомендуется)"},
+	{key: "carrier", label: "Носитель (Carrier)", kind: fieldEnum, options: []string{"auto", "mail", "helix", "anytls", "huma"}, hint: "auto — Direct Helix | mail — БЕЛЫЕ СПИСКИ (черновики IMAP: Яндекс/Rambler/Mail.ru)"},
 	{key: "stealth", label: "Профиль анти-ML", kind: fieldEnum, options: []string{core.StealthBalanced, core.StealthDAITAMax}, hint: "balanced (~3% bulk, 0% TLS-in-TLS) | daita-max (Maybenot-v2)"},
 	{key: "desync", label: "Desync ClientHello", kind: fieldEnum, options: []string{core.DesyncPresetAuto, core.DesyncPresetTLSRecSoft, core.DesyncPresetTLSRec}, hint: "auto (быстрый torst на RST) | tlsrec_soft (3-4 фрагм.) | tlsrec"},
 	{key: "sni", label: "Outer TLS SNI", kind: fieldText, hint: "Домен-донор (напр. en.wikipedia.org)"},
@@ -94,6 +100,13 @@ var settingsCatalog = []settingItem{
 	{key: "psk", label: "Pre-Shared Key (PSK)", kind: fieldSecret, hint: "Секретный ключ сервера (скрыт в списке)"},
 	{key: "socks_addr", label: "Локальный SOCKS5", kind: fieldText, hint: "По умолчанию 127.0.0.1:10808"},
 	{key: "http_addr", label: "Локальный HTTP Proxy", kind: fieldText, hint: "По умолчанию 127.0.0.1:10809"},
+	{key: "mail_provider", label: "БС-Почта: провайдер", kind: fieldEnum, options: []string{mail_carrier.ProviderYandex, mail_carrier.ProviderRambler, mail_carrier.ProviderMailRu, mail_carrier.ProviderCustom}, hint: "yandex (прямо с VPS 58ms, бесплатно) | rambler | mailru (Mail Space) | custom"},
+	{key: "mail_imap", label: "БС-Почта: IMAP сервер", kind: fieldText, hint: "Пусто = авто по провайдеру (imap.yandex.ru:993 / imap.rambler.ru:993)"},
+	{key: "mail_user", label: "БС-Почта: логин (email)", kind: fieldText, hint: "Полный адрес почтового ящика (одинаковый на ПК и на сервере)"},
+	{key: "mail_pass", label: "БС-Почта: пароль прил.", kind: fieldSecret, hint: "Пароль приложения IMAP (скрыт в UI/логах; не основной пароль!)"},
+	{key: "mail_folder", label: "БС-Почта: папка чернов.", kind: fieldText, hint: "auto (2 папки Aether-C2S/S2C, без эха IDLE) или Drafts"},
+	{key: "mail_channel", label: "БС-Почта: канал (тег)", kind: fieldText, hint: "Неймспейс канала в ящике (по умолчанию default, одинаковый с сервером)"},
+	{key: "mail_workers", label: "БС-Почта: паралл. потоки", kind: fieldEnum, options: []string{"0", "1", "2", "3", "4", "5", "6"}, hint: "Число параллельных IMAP-соединений для отправки (авто = 3 на ПК + 4 на сервере)"},
 }
 
 var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
@@ -144,6 +157,7 @@ type tuiModel struct {
 	settingScroll  int
 	diagScroll     int
 	selfTestResult []core.CarrierTestResult
+	lastMailProbe  *mail_carrier.ProbeResult
 	lastBundlePath string
 
 	// Async busy & notice banner
@@ -254,6 +268,10 @@ func normalizeHotkey(s string) string {
 		return "k"
 	case "м":
 		return "v"
+	case "ц":
+		return "w"
+	case "ь":
+		return "m"
 	default:
 		return s
 	}
@@ -301,6 +319,19 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			tcpTxt = fmt.Sprintf("OK (%.0f ms)", p.TCPRTTMs)
 		}
 		m.setNotice(fmt.Sprintf("Self-Probe: TCP/Reality %s → %s", tcpTxt, strings.ToUpper(p.Recommended)), !p.TCPProbeOK)
+		return m, nil
+
+	case mailProbeDoneMsg:
+		m.busyLabel = ""
+		m.lastMailProbe = msg.res
+		m.refreshSnapshot()
+		if msg.err != nil {
+			m.setNotice("Тест почты FAIL: "+msg.err.Error(), true)
+			return m, nil
+		}
+		r := msg.res
+		m.setNotice(fmt.Sprintf("Почта OK (%s): вход %.0fms, черновик RTT %.0fms, IDLE=%v, LITERAL+=%v",
+			r.ServerAddr, r.ConnectMs, r.DraftRTTMs, r.HasIdle, r.HasLiteralP), false)
 		return m, nil
 
 	case selfTestDoneMsg:
@@ -496,7 +527,7 @@ func (m tuiModel) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if len(msg.Runes) > 0 {
 			clean := make([]rune, 0, minInt(len(msg.Runes), maxModalPasteRunes))
 			for _, r := range msg.Runes {
-				if r != '\r' && r != '\n' {
+				if isAllowedModalRune(r) {
 					clean = append(clean, r)
 					if len(clean) >= maxModalPasteRunes {
 						break
@@ -510,7 +541,16 @@ func (m tuiModel) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// sanitizeAndCapPaste strips CR/LF and caps pasted clipboard text to maxRunes (4096)
+// isAllowedModalRune rejects ASCII control characters (including Windows console NUL \x00,
+// CR, LF, DEL) and Unicode BOM \uFEFF so pasted credentials/URIs never carry invisible junk.
+func isAllowedModalRune(r rune) bool {
+	if r < 0x20 || r == 0x7f || r == '\uFEFF' {
+		return false
+	}
+	return true
+}
+
+// sanitizeAndCapPaste strips CR/LF/NUL/control chars/BOM and caps pasted clipboard text to maxRunes (4096)
 // so multi-MB clipboard contents cannot freeze Bubble Tea rendering (M-14 / Code-F-07).
 func sanitizeAndCapPaste(raw string, maxRunes int) ([]rune, bool) {
 	if maxRunes <= 0 || raw == "" {
@@ -518,7 +558,7 @@ func sanitizeAndCapPaste(raw string, maxRunes int) ([]rune, bool) {
 	}
 	out := make([]rune, 0, minInt(len(raw), maxRunes))
 	for _, r := range raw {
-		if r == '\r' || r == '\n' {
+		if !isAllowedModalRune(r) {
 			continue
 		}
 		if len(out) >= maxRunes {
@@ -612,6 +652,10 @@ func (m tuiModel) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m.triggerToggleSplit()
 		case "u":
 			return m.triggerToggleUDP()
+		case "w":
+			return m.triggerToggleWhitelistMail()
+		case "m":
+			return m.triggerMailProbe()
 		}
 	}
 
@@ -681,6 +725,8 @@ func (m tuiModel) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				}
 			case "a":
 				return m.triggerReconnectApply()
+			case "m":
+				return m.triggerMailProbe()
 			}
 		}
 
@@ -858,6 +904,63 @@ func (m tuiModel) triggerToggleUDP() (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m tuiModel) triggerToggleWhitelistMail() (tea.Model, tea.Cmd) {
+	if m.busyLabel != "" {
+		return m, nil
+	}
+	c := m.app.Config()
+	if c.Carrier == core.CarrierMail {
+		c.Carrier = core.CarrierAuto
+	} else {
+		c.Carrier = core.CarrierMail
+		if strings.TrimSpace(c.MailProvider) == "" {
+			c.MailProvider = mail_carrier.ProviderYandex
+		}
+	}
+	if err := m.app.saveConfig(c); err != nil {
+		m.setNotice("Ошибка сохранения конфига: "+err.Error(), true)
+		return m, nil
+	}
+	m.refreshSnapshot()
+	if c.Carrier == core.CarrierMail && (strings.TrimSpace(c.MailUser) == "" || strings.TrimSpace(c.MailPass) == "") {
+		m.setNotice("Режим БС-Почта (черновики) выбран — задайте email и пароль приложения в [2] Настройки", false)
+		return m, nil
+	}
+	if m.status.Running {
+		return m.triggerReconnectApply()
+	}
+	if c.Carrier == core.CarrierMail {
+		m.setNotice(fmt.Sprintf("Режим Белых Списков (Mail Drafts) → ON (%s)", c.EffectiveMailIMAPAddr()), false)
+	} else {
+		m.setNotice("Режим Белых Списков (Mail Drafts) → OFF (Direct Auto)", false)
+	}
+	return m, nil
+}
+
+func (m tuiModel) triggerMailProbe() (tea.Model, tea.Cmd) {
+	if m.busyLabel != "" {
+		return m, nil
+	}
+	c := m.app.Config()
+	if strings.TrimSpace(c.MailUser) == "" || strings.TrimSpace(c.MailPass) == "" {
+		m.setNotice("Задайте «БС-Почта: логин» и «БС-Почта: пароль прил.» в [2] Настройки", true)
+		return m, nil
+	}
+	app := m.app
+	appCtx := app.Context()
+	m.busyLabel = fmt.Sprintf("Тест почты IMAP + черновик (%s)...", c.EffectiveMailIMAPAddr())
+	return m, func() tea.Msg {
+		if appCtx.Err() != nil {
+			return actionDoneMsg{notice: "Тест почты отменён"}
+		}
+		res, err := app.ProbeMail()
+		if appCtx.Err() != nil {
+			return actionDoneMsg{notice: "Тест почты отменён"}
+		}
+		return mailProbeDoneMsg{res: res, err: err}
+	}
+}
+
 func (m tuiModel) triggerSelfProbe() (tea.Model, tea.Cmd) {
 	if m.busyLabel != "" {
 		return m, nil
@@ -942,6 +1045,18 @@ func (m *tuiModel) cycleCurrentSetting(delta int) {
 		c.StealthProfile = cycleOption(item.options, core.NormalizeStealthProfile(c.StealthProfile), delta)
 	case "desync":
 		c.DesyncMode = cycleOption(item.options, core.NormalizeDesyncMode(c.DesyncMode), delta)
+	case "mail_provider":
+		prevDef := mail_carrier.DefaultServerAddr(c.MailProvider)
+		nextProv := cycleOption(item.options, mail_carrier.NormalizeProvider(c.MailProvider), delta)
+		c.MailProvider = nextProv
+		if strings.TrimSpace(c.MailIMAPAddr) == "" || strings.EqualFold(strings.TrimSpace(c.MailIMAPAddr), prevDef) {
+			c.MailIMAPAddr = mail_carrier.DefaultServerAddr(nextProv)
+		}
+	case "mail_workers":
+		nextStr := cycleOption(item.options, strconv.Itoa(c.MailWorkers), delta)
+		if n, err := strconv.Atoi(nextStr); err == nil && n >= 0 && n <= 6 {
+			c.MailWorkers = n
+		}
 	default:
 		return
 	}
@@ -1042,6 +1157,24 @@ func (m *tuiModel) applyTextField(key, val string) error {
 			val = "127.0.0.1:10809"
 		}
 		c.HTTPAddr = val
+	case "mail_imap":
+		c.MailIMAPAddr = val
+	case "mail_user":
+		c.MailUser = val
+	case "mail_pass":
+		if val != "" {
+			c.MailPass = val
+		}
+	case "mail_folder":
+		if val == "" {
+			val = "auto"
+		}
+		c.MailFolder = val
+	case "mail_channel":
+		if val == "" {
+			val = "default"
+		}
+		c.MailChannel = val
 	}
 	return m.app.saveConfig(c)
 }
@@ -1071,6 +1204,22 @@ func (m tuiModel) rawSettingValue(key string) string {
 		return c.SocksAddr
 	case "http_addr":
 		return c.HTTPAddr
+	case "mail_imap":
+		return c.MailIMAPAddr
+	case "mail_user":
+		return c.MailUser
+	case "mail_pass":
+		return c.MailPass
+	case "mail_folder":
+		if c.MailFolder == "" {
+			return "auto"
+		}
+		return c.MailFolder
+	case "mail_channel":
+		if c.MailChannel == "" {
+			return "default"
+		}
+		return c.MailChannel
 	default:
 		return ""
 	}
@@ -1100,6 +1249,25 @@ func (m tuiModel) displaySettingValue(item settingItem) string {
 			return lipgloss.NewStyle().Foreground(colErr).Render("(не задан)")
 		}
 		return lipgloss.NewStyle().Foreground(colOK).Render(fmt.Sprintf("•••••••••••• (%d симв., сохранён)", len(c.PSK)))
+	case "mail_provider":
+		prov := mail_carrier.NormalizeProvider(c.MailProvider)
+		return lipgloss.NewStyle().Foreground(colAccent).Bold(true).Render(fmt.Sprintf("%s (%s)", strings.ToUpper(prov), c.EffectiveMailIMAPAddr()))
+	case "mail_pass":
+		if c.MailPass == "" {
+			return lipgloss.NewStyle().Foreground(colWarn).Render("(не задан — пароль приложения)")
+		}
+		return lipgloss.NewStyle().Foreground(colOK).Render(fmt.Sprintf("•••••••••••• (%d симв., сохранён)", len(c.MailPass)))
+	case "mail_imap":
+		v := strings.TrimSpace(c.MailIMAPAddr)
+		if v == "" {
+			return lipgloss.NewStyle().Foreground(colDim).Render("авто (" + c.EffectiveMailIMAPAddr() + ")")
+		}
+		return lipgloss.NewStyle().Foreground(colText).Render(v)
+	case "mail_workers":
+		if c.MailWorkers <= 0 {
+			return lipgloss.NewStyle().Foreground(colAccent).Bold(true).Render("авто (3 потока TX, до 384 KiB)")
+		}
+		return lipgloss.NewStyle().Foreground(colAccent).Bold(true).Render(fmt.Sprintf("%d паралл. потоков TX", c.MailWorkers))
 	default:
 		v := m.rawSettingValue(item.key)
 		if v == "" {
@@ -1246,6 +1414,8 @@ func (m tuiModel) renderHeader(w int) string {
 	rightTop := ""
 	if m.status.Running {
 		rightTop = lipgloss.NewStyle().Foreground(colMuted).Render("Up " + fmtUptime(m.status.UptimeSec))
+	} else if m.cfg.Carrier == core.CarrierMail {
+		rightTop = lipgloss.NewStyle().Foreground(colAccent).Bold(true).Render("БС-ПОЧТА · " + m.cfg.EffectiveMailIMAPAddr())
 	} else if m.cfg.ServerHost != "" {
 		rightTop = lipgloss.NewStyle().Foreground(colDim).Render(fmt.Sprintf("%s:%d", m.cfg.ServerHost, m.cfg.TCPPort))
 	}
@@ -1335,14 +1505,34 @@ func (m tuiModel) renderOverview(w, h int) string {
 	}
 
 	serverDisp := "(не задан — [i] Импорт aether://)"
-	if strings.TrimSpace(m.cfg.ServerHost) != "" {
+	if m.cfg.Carrier == core.CarrierMail {
+		acct := m.cfg.MailUser
+		if strings.TrimSpace(acct) == "" {
+			acct = "задайте email в [2] Настройки"
+		}
+		serverDisp = fmt.Sprintf("IMAP %s (%s)", m.cfg.EffectiveMailIMAPAddr(), acct)
+	} else if strings.TrimSpace(m.cfg.ServerHost) != "" {
 		serverDisp = fmt.Sprintf("%s:%d", m.cfg.ServerHost, m.cfg.TCPPort)
+	}
+
+	sniLabel := "SNI:     "
+	sniVal := m.cfg.SNI
+	if m.cfg.Carrier == core.CarrierMail {
+		sniLabel = "Почта:   "
+		folder := m.cfg.MailFolder
+		if strings.TrimSpace(folder) == "" {
+			folder = "auto (C2S/S2C)"
+		}
+		sniVal = fmt.Sprintf("%s · папка=%s · канал=%s",
+			strings.ToUpper(mail_carrier.NormalizeProvider(m.cfg.MailProvider)),
+			folder,
+			m.cfg.MailCarrierConfig().Channel)
 	}
 
 	leftLines := []string{
 		lipgloss.NewStyle().Foreground(colAccent).Bold(true).Render("ПОДКЛЮЧЕНИЕ И ТРАФИК"),
 		fmt.Sprintf("%s %s", kStyle.Render("Сервер:  "), vStyle.Render(serverDisp)),
-		fmt.Sprintf("%s %s", kStyle.Render("SNI:     "), vStyle.Render(m.cfg.SNI)),
+		fmt.Sprintf("%s %s", kStyle.Render(sniLabel), vStyle.Render(sniVal)),
 		fmt.Sprintf("%s %s", kStyle.Render("Helix:   "), accStyle.Render(fmt.Sprintf("Legs:%d  0-RTT:%d  Rot:%d  HO:%d  SPQR:%d",
 			m.status.HelixLegs, m.status.HelixZeroRTT, m.status.HelixRotations, m.status.HelixHandovers, m.status.HelixSPQREpochs))),
 		fmt.Sprintf("%s %s  %s", kStyle.Render("RX (↓):  "),
@@ -1366,13 +1556,14 @@ func (m tuiModel) renderOverview(w, h int) string {
 	pxTxt := boolPill(m.sysProxyOn, "ON (WinINET)", "OFF [p]")
 	spTxt := boolPill(m.cfg.SplitTunnel, "ON (РФ / банки / LAN)", "OFF [s]")
 	udpTxt := boolPill(m.cfg.UDPRelay, "ON (SOCKS5 + TUN)", "OFF [u]")
+	mailTxt := boolPill(m.cfg.Carrier == core.CarrierMail, "ON ("+strings.ToUpper(mail_carrier.NormalizeProvider(m.cfg.MailProvider))+") [w]", "OFF [w]")
 
 	rightLines := []string{
 		lipgloss.NewStyle().Foreground(colAccent).Bold(true).Render("РЕЖИМЫ И ЛОКАЛЬНЫЕ ПОРТЫ"),
 		fmt.Sprintf("%s %s", kStyle.Render("SOCKS5:  "), vStyle.Render(m.cfg.SocksAddr+" (TCP+UDP)")),
 		fmt.Sprintf("%s %s", kStyle.Render("HTTP:    "), vStyle.Render(m.cfg.HTTPAddr)),
-		fmt.Sprintf("%s %s", kStyle.Render("Win TUN: "), tunTxt),
-		fmt.Sprintf("%s %s", kStyle.Render("Proxy:   "), pxTxt),
+		fmt.Sprintf("%s %s", kStyle.Render("БС-Почта:"), mailTxt),
+		fmt.Sprintf("%s %s  %s %s", kStyle.Render("Win TUN: "), tunTxt, kStyle.Render("Proxy:"), pxTxt),
 		fmt.Sprintf("%s %s", kStyle.Render("Split:   "), spTxt),
 		fmt.Sprintf("%s %s  %s %s", kStyle.Render("UDP:     "), udpTxt, kStyle.Render("Desync:"), lipgloss.NewStyle().Foreground(colWarn).Render(desyncLbl)),
 	}
@@ -1553,6 +1744,16 @@ func (m tuiModel) renderDiag(w, h int) string {
 		lines = append(lines, lipgloss.NewStyle().Foreground(colText).Render(
 			fmt.Sprintf("Self-Probe: TCP/Reality=%s | Рекомендован=%s | %s", tcp, strings.ToUpper(p.Recommended), p.CheckedAt)))
 	}
+	if mp := m.lastMailProbe; mp != nil {
+		if mp.OK {
+			lines = append(lines, lipgloss.NewStyle().Foreground(colOK).Render(
+				fmt.Sprintf("БС-Почта Probe: OK (%s) | Вход=%.0fms | Черновик RTT=%.0fms | TX=%s RX=%s | %s",
+					mp.ServerAddr, mp.ConnectMs, mp.DraftRTTMs, mp.TxFolder, mp.RxFolder, mp.Capabilities)))
+		} else {
+			lines = append(lines, lipgloss.NewStyle().Foreground(colErr).Render(
+				fmt.Sprintf("БС-Почта Probe: FAIL (%s) | %s", mp.ServerAddr, truncRunes(mp.Error, w-36))))
+		}
+	}
 	if m.lastBundlePath != "" {
 		lines = append(lines, lipgloss.NewStyle().Foreground(colOK).Render("Последний бандл: "+truncRunes(m.lastBundlePath, w-24)))
 	}
@@ -1603,7 +1804,7 @@ func (m tuiModel) renderDiag(w, h int) string {
 	lines = append(lines, lipgloss.NewStyle().Foreground(colMuted).Render(
 		fmt.Sprintf("%-8s %-10s %-11s %-7s %-11s %-8s %-17s %s",
 			"CARRIER", "SESS ok/f", "STRM ok/f", "RATE", "p50/p95ms", "TTFB", "TX / RX", "ПОСЛ. ОШИБКА")))
-	order := []string{"helix", "direct", "anytls", "huma", "obscura", "masque", "proxy"}
+	order := []string{"helix", "mail", "direct", "anytls", "huma", "obscura", "masque", "proxy"}
 	anyRow := false
 	for _, k := range order {
 		cm, ok := m.diagSnap.Carriers[k]
@@ -1744,15 +1945,15 @@ func (m tuiModel) renderFooter(w int) string {
 	case m.modal != modalNone:
 		keys = "[Enter] Принять  [Ctrl+V] Вставить из буфера  [Ctrl+U] Очистить  [Esc] Отмена"
 	case m.tab == tabSettings:
-		keys = "[↑/↓] Поле  [Enter/Space] Изменить  [a] Применить  [i] Импорт URI  [e] Копир. URI  [1-3] Вкладки  [q] Выход"
+		keys = "[↑/↓] Поле  [Enter/Space] Изменить  [a] Применить  [m] Тест почты  [i] Импорт  [e] Копир. URI  [1-3] Вкладки  [q] Выход"
 	case m.tab == tabDiag:
-		keys = "[r] Self-Probe  [x] Стресс-тест  [b] Бандл  [d] Сброс  [c] Подкл/Откл  [t] TUN  [p] Proxy  [q] Выход"
+		keys = "[r] Self-Probe  [m] Тест почты  [x] Стресс-тест  [b] Бандл  [d] Сброс  [w] БС-Почта  [c] Подкл  [q] Выход"
 	default:
 		connLbl := "[Enter/c] Подключить"
 		if m.status.Running {
 			connLbl = "[Enter/c] Отключить"
 		}
-		keys = connLbl + "  [t] Win TUN  [p] Win Proxy  [s] Split  [u] UDP  [i] Импорт  [e] Копир. URI  [r] Probe  [q] Выход"
+		keys = connLbl + "  [w] БС-Почта  [m] Тест почты  [t] TUN  [p] Proxy  [s] Split  [u] UDP  [i] Импорт  [q] Выход"
 	}
 	return lipgloss.NewStyle().
 		Foreground(colMuted).

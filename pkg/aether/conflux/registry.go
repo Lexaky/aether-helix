@@ -304,6 +304,7 @@ func (r *ServerRegistry) gcLoop() {
 
 func (r *ServerRegistry) verifyAndAttachSession(
 	sid [16]byte,
+	carrierName string,
 	hasAuth bool,
 	attachNonce [attachNonceLen]byte,
 	attachTag [attachTagLen]byte,
@@ -399,7 +400,22 @@ func (r *ServerRegistry) verifyAndAttachSession(
 	if sessPSK == "" {
 		sessPSK = r.psk
 	}
-	sess = newSession(sid, true, sessPSK, r.opts, r.cfg, nil)
+	sessCfg := r.cfg
+	if isHighLatencyMailCarrier(carrierName) {
+		// Whitelist IMAP Drafts legs have ~0.5-3s RTT and internal parallel APPEND batching:
+		// disable 2s StallBreaker false kills, decoy Maybenot cover drafts, and tight RTOs.
+		sessCfg.EnableMaybenot = false
+		sessCfg.EnableSplitPath = false
+		sessCfg.EnableCrossPathRLNC = false
+		sessCfg.EnableSTORM = false
+		sessCfg.RTOMin = 3 * time.Second
+		sessCfg.PongTimeout = 45 * time.Second
+		sessCfg.StallTimeout = 45 * time.Second
+		if sessCfg.StreamReceiveWindow < 4*1024*1024 {
+			sessCfg.StreamReceiveWindow = 4 * 1024 * 1024
+		}
+	}
+	sess = newSession(sid, true, sessPSK, r.opts, sessCfg, nil)
 	sess.userID = uid
 	sess.hasUser = hasUser
 	sess.onClose = func() {
@@ -473,7 +489,7 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 		if !ok {
 			return nil, nil
 		}
-		sess, exists, aerr := r.verifyAndAttachSession(sid, hasAuth, attachNonce, attachTag, legCB, authUID, hasAuthUser, effectivePSK)
+		sess, exists, aerr := r.verifyAndAttachSession(sid, carrierName, hasAuth, attachNonce, attachTag, legCB, authUID, hasAuthUser, effectivePSK)
 		if aerr != nil {
 			if errors.Is(aerr, ErrSessionExpired) {
 				foldedExpired = true
@@ -521,6 +537,10 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 		return ErrSessionExpired
 	}
 
+	initRTTUs := int64(50_000)
+	if isHighLatencyMailCarrier(carrierName) {
+		initRTTUs = 600_000
+	}
 	if isZeroRTT {
 		r.mu.Lock()
 		sess, exists := r.sessions[resumedSID]
@@ -542,7 +562,7 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 		// AUD-15: NO immediate SendPrekeys burst on 0-RTT leg attach! Prekeys trickle lazily after >2.5-5s in txLegLoop.
 		sess.ZeroRTTResumes.Add(1)
 		r.startAcceptPumpOnce(sess)
-		legDone := sess.registerLeg(hs, carrierName, true, 0, false, 50_000)
+		legDone := sess.registerLeg(hs, carrierName, true, 0, false, initRTTUs)
 		<-legDone
 		return nil
 	}
@@ -578,15 +598,19 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 		}
 		// M-22: Use atomic acceptStarted so concurrent folded-attach legs NEVER drop or double-start AcceptStream!
 		r.startAcceptPumpOnce(sess)
-		legDone := sess.registerLeg(hs, carrierName, false, foldedLastRx, false, 50_000)
+		legDone := sess.registerLeg(hs, carrierName, false, foldedLastRx, false, initRTTUs)
 		<-legDone
 		return nil
 	}
 
-	// Fallback wire path: read opAttachV2 (0xA3) or legacy opAttach (0xA1) under strict 10s read deadline (M-22)!
+	// Fallback wire path: read opAttachV2 (0xA3) or legacy opAttach (0xA1) under strict read deadline (M-22)!
+	attachTimeout := legacyAttachReadTimeout
+	if isHighLatencyMailCarrier(carrierName) && attachTimeout < 30*time.Second {
+		attachTimeout = 30 * time.Second
+	}
 	dlConn, hasDL := raw.(interface{ SetReadDeadline(time.Time) error })
 	if hasDL {
-		_ = dlConn.SetReadDeadline(time.Now().Add(legacyAttachReadTimeout))
+		_ = dlConn.SetReadDeadline(time.Now().Add(attachTimeout))
 	}
 	clearAttachDeadline := func() {
 		if hasDL {
@@ -669,7 +693,7 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 	if len(wireCB) == 0 {
 		wireCB = legCB
 	}
-	sess, _, aerr := r.verifyAndAttachSession(sid, hasAuth, attachNonce, attachTag, wireCB, authUID, hasAuthUser, effectivePSK)
+	sess, _, aerr := r.verifyAndAttachSession(sid, carrierName, hasAuth, attachNonce, attachTag, wireCB, authUID, hasAuthUser, effectivePSK)
 	if aerr != nil {
 		if errors.Is(aerr, ErrSessionExpired) {
 			_, _ = hs.Write([]byte{opAttachExpired})
@@ -740,7 +764,7 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 	// AUD-15: Removed immediate burst of 4 unmorphed SendPrekeys on connect!
 	// Server legs emit 1 prekey lazily inside regular morphed cmdDATA traffic strictly after >2.5-5s prefix.
 
-	legDone := sess.registerLeg(hs, carrierName, false, cliLastRx, false, 50_000)
+	legDone := sess.registerLeg(hs, carrierName, false, cliLastRx, false, initRTTUs)
 	<-legDone
 	return nil
 }
