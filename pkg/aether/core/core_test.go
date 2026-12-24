@@ -820,10 +820,10 @@ func TestStallBreakerEscalatesDesyncAndWorksEndToEnd(t *testing.T) {
 	}
 	// v8.2.5 IP-curtain / mobile whitelist guard: 3rd rapid curtain (past 3s parallel debounce)
 	// must hold current SNI instead of burning the entire pool during an IP-level block!
-	eng.lastDesyncEscalateUnix.Store(time.Now().Unix() - 5)
-	eng.desyncMu.Lock()
-	eng.lastIPCurtainRotateUnix = time.Now().Unix() - 5
-	eng.desyncMu.Unlock()
+	eng.DialPolicy().mu.Lock()
+	eng.DialPolicy().lastDesyncEscalate = time.Now().Add(-5 * time.Second)
+	eng.DialPolicy().lastIPCurtainRotate = time.Now().Add(-5 * time.Second)
+	eng.DialPolicy().mu.Unlock()
 	eng.handleStallEscalation(3, "direct", 350000, 1530, 3674, true)
 	if eng.Status().StallEscalations != 2 {
 		t.Fatalf("expected IP-curtain throttle to hold StallEscalations=2, got %d", eng.Status().StallEscalations)

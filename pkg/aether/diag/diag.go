@@ -261,21 +261,58 @@ func percentile(vals []float64, p float64) float64 {
 }
 
 var (
-	reSecretKV  = regexp.MustCompile(`(?i)\b(psk|sec|secret|token|password|mail_pass|key)=([^\s&;,]+)`)
-	reAetherURI = regexp.MustCompile(`aether://[^\s"']+`)
-	reHex64     = regexp.MustCompile(`\b[0-9a-fA-F]{64}\b`)
+	reSecretKV     = regexp.MustCompile(`(?i)\b(psk|exit_psk|sec|secret|token|password|pass|mail_pass|seed|identity_seed|key)=([^\s&;,"']+)`)
+	reSecretJSON   = regexp.MustCompile(`(?i)"(psk|exit_psk|secret|token|password|pass|mail_pass|seed|identity_seed|server_seed|authorization)"\s*:\s*"([^"]*)"`)
+	reBearerToken  = regexp.MustCompile(`(?i)\bBearer\s+([^\s"';,]+)`)
+	reAetherURI    = regexp.MustCompile(`aether(?:-pool)?://[^\s"']+`)
+	reHex64        = regexp.MustCompile(`\b[0-9a-fA-F]{64}\b`)
 )
 
-// RedactSecrets masks PSKs, per-user secrets, aether:// URIs, and 256-bit hex secrets
-// before persisting diagnostic events or exporting bundles.
+// RedactSecrets masks PSKs, per-user secrets, mailbox passwords, Bearer tokens, identity seeds,
+// aether:// / aether-pool:// URIs, and 256-bit hex secrets before persisting events or exporting bundles (§4.7).
 func RedactSecrets(s string) string {
 	if s == "" {
 		return s
 	}
 	s = reAetherURI.ReplaceAllString(s, "aether://<redacted>")
+	s = reBearerToken.ReplaceAllString(s, "Bearer <redacted>")
+	s = reSecretJSON.ReplaceAllString(s, `"${1}":"<redacted>"`)
 	s = reSecretKV.ReplaceAllString(s, "${1}=<redacted>")
 	s = reHex64.ReplaceAllString(s, "<redacted-hex64>")
 	return s
+}
+
+func isSensitiveKey(k string) bool {
+	kl := strings.ToLower(strings.TrimSpace(k))
+	for _, needle := range []string{"psk", "secret", "token", "password", "mail_pass", "seed", "bearer", "authorization", "auth_header", "privkey", "private_key"} {
+		if strings.Contains(kl, needle) {
+			return true
+		}
+	}
+	return kl == "uri" || kl == "pass" || kl == "key"
+}
+
+func redactAnyValue(v any) any {
+	switch tv := v.(type) {
+	case string:
+		return RedactSecrets(tv)
+	case map[string]any:
+		return redactDetailMap(tv)
+	case []string:
+		out := make([]string, len(tv))
+		for i, item := range tv {
+			out[i] = RedactSecrets(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(tv))
+		for i, item := range tv {
+			out[i] = redactAnyValue(item)
+		}
+		return out
+	default:
+		return v
+	}
 }
 
 func redactDetailMap(in map[string]any) map[string]any {
@@ -284,16 +321,11 @@ func redactDetailMap(in map[string]any) map[string]any {
 	}
 	out := make(map[string]any, len(in))
 	for k, v := range in {
-		kl := strings.ToLower(k)
-		if strings.Contains(kl, "psk") || strings.Contains(kl, "secret") || strings.Contains(kl, "token") || strings.Contains(kl, "password") || strings.Contains(kl, "mail_pass") || kl == "uri" {
+		if isSensitiveKey(k) {
 			out[k] = "<redacted>"
 			continue
 		}
-		if sv, ok := v.(string); ok {
-			out[k] = RedactSecrets(sv)
-		} else {
-			out[k] = v
-		}
+		out[k] = redactAnyValue(v)
 	}
 	return out
 }

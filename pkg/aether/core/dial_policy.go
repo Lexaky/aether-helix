@@ -1,0 +1,742 @@
+package core
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"strings"
+	"sync"
+	"time"
+
+	"lukechampine.com/blake3"
+	"proto-lab/pkg/aether/reality"
+)
+
+// =============================================================================
+// DialPolicy — Single-Mutex Dial State Machine & Local Salted Per-Network Memory
+// (IMPROVEMENT_PLAN §2.4, §2.5, §2.6)
+//
+// Consolidates Reality SNI rotation, failure cooldowns, fragmentation suppression,
+// OuterPQ fallback, attempt-ID strike deduplication, and local salted per-network
+// working-profile memory behind one mutex with an injectable clock so all transitions
+// can be tested deterministically without sleeping.
+// =============================================================================
+
+const (
+	defaultNetworkProfileTTL  = 24 * time.Hour
+	defaultMaxNetworkProfiles = 32
+)
+
+// DialEventKind identifies a dial/stall/network transition fed into DialPolicy.Observe.
+type DialEventKind string
+
+const (
+	DialEventDialSuccess     DialEventKind = "dial_success"
+	DialEventDialTimeout     DialEventKind = "dial_timeout"
+	DialEventClientHelloRST  DialEventKind = "client_hello_rst"
+	DialEventEarlyCurtain    DialEventKind = "early_curtain"
+	DialEventCongestionStall DialEventKind = "congestion_stall"
+	DialEventNetworkChanged  DialEventKind = "network_changed"
+)
+
+// DialEvent describes a single observation for DialPolicy.Observe.
+type DialEvent struct {
+	Kind            DialEventKind
+	AttemptID       uint64
+	Phase           reality.DialPhase
+	SNI             string
+	DesyncMode      string
+	BaseDesyncMode  string
+	OuterPQ         bool // true if OuterPQ was enabled on this dial (i.e. !DisableOuterPQ)
+	ConfigOuterPQ   bool // cfg.OuterPQ configured baseline
+	Carrier         string
+	Candidates      []string
+	NetworkIdentity string // Raw local interface/gateway/SSID identity; hashed locally with salt, never exported
+	AckedBytes      int64
+	RxBytes         int64
+	Curtain         bool
+}
+
+// DialDecision summarizes the state transition chosen by DialPolicy.Observe.
+type DialDecision struct {
+	Changed           bool
+	IgnoreForSNI      bool
+	NextSNI           string
+	NextDesyncMode    string
+	NextDesyncLevel   int32
+	ForceClassicPQ    bool
+	FragSuppressed    bool
+	RotatedSNI        bool
+	RevertedFrag      bool
+	TriggeredPQFall   bool
+	ThrottledBurn     bool
+	BurstCount        int
+	RestoredNetwork   bool
+	SameNetworkFlap   bool
+	Reason            string
+}
+
+// NetworkProfile remembers the last known working dial combination for one local network (§2.5).
+// Keyed strictly by a local salted BLAKE3 hash; NEVER serialized into URIs or diagnostic exports.
+type NetworkProfile struct {
+	WorkingSNI            string
+	DesyncMode            string
+	OuterPQ               bool
+	Carrier               string
+	SuppressFragmentation bool
+	ForceClassicOuterPQ   bool
+	UpdatedAt             time.Time
+	ExpiresAt             time.Time
+}
+
+// DialPolicy owns all adaptive Reality dial/desync/SNI/OuterPQ state under a single mutex
+// with an injectable clock (`now`).
+type DialPolicy struct {
+	mu  sync.Mutex
+	now func() time.Time
+
+	netSalt        [32]byte
+	currentNetKey  string
+	netProfiles    map[string]NetworkProfile
+	preferredSNI   string // Restored working SNI for current network (if present in candidates)
+	preferredMode  string
+
+	desyncLevel             int32
+	baseDesyncLevel         int32
+	activeSNIIdx            int32
+	sniCooldown             map[string]time.Time
+	forceClassicOuterPQ     bool
+	pqTimeoutStreak         int32
+	desyncTimeoutStreak     int32
+	lastPQStrikeAttempt     uint64
+	lastDesyncStrikeAttempt uint64
+	fragSuppressedOnNet     bool
+	fragSuppressedUntil     time.Time // Back-compat / fallback expiry when no named network is bound
+	lastDesyncEscalate      time.Time
+	lastStallSNIRotate      time.Time
+	curtainBurstStart       time.Time
+	curtainBurstCount       int
+	lastIPCurtainRotate     time.Time
+	stallEscalations        int64
+	nextAttemptID           uint64
+}
+
+// NewDialPolicy constructs a DialPolicy with an injectable clock (defaults to time.Now).
+func NewDialPolicy(nowFn func() time.Time) *DialPolicy {
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	p := &DialPolicy{
+		now:         nowFn,
+		netProfiles: make(map[string]NetworkProfile, 8),
+		sniCooldown: make(map[string]time.Time, 8),
+	}
+	_, _ = rand.Read(p.netSalt[:])
+	return p
+}
+
+// NetworkKey returns the local salted BLAKE3-128 hex key for a raw local network identity.
+// Never contains plaintext SSID/gateway/interface strings.
+func (p *DialPolicy) NetworkKey(rawIdentity string) string {
+	norm := strings.ToLower(strings.TrimSpace(rawIdentity))
+	if norm == "" {
+		return ""
+	}
+	h := blake3.New(32, p.netSalt[:])
+	_, _ = h.Write([]byte("helix-local-net-profile-v828:"))
+	_, _ = h.Write([]byte(norm))
+	sum := h.Sum(nil)
+	return hex.EncodeToString(sum[:16])
+}
+
+// NextAttemptID allocates a monotonically increasing attempt ID for Happy Eyeballs leg deduplication (§2.3).
+func (p *DialPolicy) NextAttemptID() uint64 {
+	p.mu.Lock()
+	p.nextAttemptID++
+	id := p.nextAttemptID
+	p.mu.Unlock()
+	return id
+}
+
+// ResetForStart initializes transient dial state for a new engine Start while retaining
+// local per-network working profiles learned earlier in this process.
+func (p *DialPolicy) ResetForStart(baseDesyncMode string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.baseDesyncLevel = initialDesyncLevel(baseDesyncMode)
+	p.desyncLevel = p.baseDesyncLevel
+	p.activeSNIIdx = 0
+	p.sniCooldown = make(map[string]time.Time, 8)
+	p.forceClassicOuterPQ = false
+	p.pqTimeoutStreak = 0
+	p.desyncTimeoutStreak = 0
+	p.lastPQStrikeAttempt = 0
+	p.lastDesyncStrikeAttempt = 0
+	p.fragSuppressedOnNet = false
+	p.fragSuppressedUntil = time.Time{}
+	p.lastDesyncEscalate = time.Time{}
+	p.lastStallSNIRotate = time.Time{}
+	p.curtainBurstStart = time.Time{}
+	p.curtainBurstCount = 0
+	p.lastIPCurtainRotate = time.Time{}
+	p.preferredSNI = ""
+	p.preferredMode = ""
+	// If a current network is already known and has a live profile, restore it immediately.
+	if p.currentNetKey != "" {
+		p.restoreProfileLocked(p.currentNetKey, p.now())
+	}
+}
+
+// ResetCurtainCounters clears only transient burst counters (used during same-network handover).
+func (p *DialPolicy) ResetCurtainCounters() {
+	p.mu.Lock()
+	p.curtainBurstStart = time.Time{}
+	p.curtainBurstCount = 0
+	p.lastIPCurtainRotate = time.Time{}
+	p.lastStallSNIRotate = time.Time{}
+	p.mu.Unlock()
+}
+
+// CurrentDesyncMode returns the active Reality ClientHello desync preset.
+func (p *DialPolicy) CurrentDesyncMode(cfgDesyncMode string) string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.desyncModeLocked(cfgDesyncMode)
+}
+
+func (p *DialPolicy) desyncModeLocked(cfgDesyncMode string) string {
+	switch p.desyncLevel {
+	case 0:
+		return reality.DesyncNone
+	case 1:
+		return reality.DesyncTLSRecSoft
+	case 2:
+		return reality.DesyncTLSRec
+	default:
+		if NormalizeDesyncMode(cfgDesyncMode) == DesyncPresetTLSRecSoft {
+			return reality.DesyncTLSRecSoft
+		}
+		return reality.DesyncTLSRec
+	}
+}
+
+// DesyncLevel returns the current numeric desync level.
+func (p *DialPolicy) DesyncLevel() int32 {
+	p.mu.Lock()
+	v := p.desyncLevel
+	p.mu.Unlock()
+	return v
+}
+
+// ForceClassicOuterPQ reports whether OuterPQ has fallen back to 1-segment classical X25519.
+func (p *DialPolicy) ForceClassicOuterPQ() bool {
+	p.mu.Lock()
+	v := p.forceClassicOuterPQ
+	p.mu.Unlock()
+	return v
+}
+
+// IsFragSuppressed reports whether auto-fragmentation is currently suppressed on this network.
+func (p *DialPolicy) IsFragSuppressed(baseDesyncMode string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.isFragSuppressedLocked(baseDesyncMode, p.now())
+}
+
+func (p *DialPolicy) isFragSuppressedLocked(baseDesyncMode string, now time.Time) bool {
+	if initialDesyncLevel(baseDesyncMode) != 0 {
+		return false
+	}
+	if p.fragSuppressedOnNet {
+		// On a known network, suppression persists until the network changes or 24h profile expiry (§2.5).
+		if p.fragSuppressedUntil.IsZero() || now.Before(p.fragSuppressedUntil) {
+			return true
+		}
+		p.fragSuppressedOnNet = false
+		return false
+	}
+	return !p.fragSuppressedUntil.IsZero() && now.Before(p.fragSuppressedUntil)
+}
+
+// CooledSNICount returns the number of SNIs currently in active failure cooldown.
+func (p *DialPolicy) CooledSNICount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := p.now()
+	n := 0
+	for _, until := range p.sniCooldown {
+		if now.Before(until) {
+			n++
+		}
+	}
+	return n
+}
+
+// StallEscalations returns the total escalation counter for status/telemetry display.
+func (p *DialPolicy) StallEscalations() int64 {
+	p.mu.Lock()
+	v := p.stallEscalations
+	p.mu.Unlock()
+	return v
+}
+
+// CurrentSNI selects the active SNI from candidates, respecting per-network remembered
+// working SNI, active rotation index, and active failure cooldowns.
+func (p *DialPolicy) CurrentSNI(candidates []string, fallbackSNI string) string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.currentSNILocked(candidates, fallbackSNI, p.now())
+}
+
+func (p *DialPolicy) currentSNILocked(candidates []string, fallbackSNI string, now time.Time) string {
+	if len(candidates) <= 1 {
+		if len(candidates) == 1 {
+			return candidates[0]
+		}
+		return fallbackSNI
+	}
+	// If we have a remembered working SNI for this network and haven't rotated off it yet, start from it (§2.5).
+	if p.activeSNIIdx == 0 && p.preferredSNI != "" {
+		if !now.Before(p.sniCooldown[strings.ToLower(p.preferredSNI)]) {
+			for _, c := range candidates {
+				if strings.EqualFold(c, p.preferredSNI) {
+					return c
+				}
+			}
+		}
+	}
+	if p.desyncLevel < 3 && p.activeSNIIdx == 0 {
+		if !now.Before(p.sniCooldown[strings.ToLower(candidates[0])]) {
+			return candidates[0]
+		}
+	}
+	rawIdx := int(p.activeSNIIdx)
+	if rawIdx < 0 {
+		rawIdx = -rawIdx
+	}
+	start := rawIdx % len(candidates)
+	if len(p.sniCooldown) > 0 {
+		for off := 0; off < len(candidates); off++ {
+			cand := candidates[(start+off)%len(candidates)]
+			if !now.Before(p.sniCooldown[strings.ToLower(cand)]) {
+				return cand
+			}
+		}
+	}
+	return candidates[start]
+}
+
+// RememberedProfile returns a copy of the cached local profile for rawIdentity, if active.
+func (p *DialPolicy) RememberedProfile(rawIdentity string) (NetworkProfile, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	k := p.NetworkKey(rawIdentity)
+	if k == "" {
+		return NetworkProfile{}, false
+	}
+	prof, ok := p.netProfiles[k]
+	if !ok || p.now().After(prof.ExpiresAt) {
+		return NetworkProfile{}, false
+	}
+	return prof, true
+}
+
+func (p *DialPolicy) markSNICooldownLocked(sni string, now time.Time, d time.Duration) {
+	key := strings.ToLower(strings.TrimSpace(sni))
+	if key == "" {
+		return
+	}
+	if p.sniCooldown == nil {
+		p.sniCooldown = make(map[string]time.Time, 8)
+	}
+	p.sniCooldown[key] = now.Add(d)
+}
+
+func (p *DialPolicy) saveProfileLocked(now time.Time, workingSNI, desyncMode, carrier string, outerPQ bool) {
+	if p.currentNetKey == "" {
+		return
+	}
+	if len(p.netProfiles) >= defaultMaxNetworkProfiles {
+		// Evict expired or oldest entry to keep bounded memory.
+		var oldestKey string
+		var oldestTime time.Time
+		for k, v := range p.netProfiles {
+			if now.After(v.ExpiresAt) {
+				delete(p.netProfiles, k)
+				continue
+			}
+			if oldestKey == "" || v.UpdatedAt.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = v.UpdatedAt
+			}
+		}
+		if len(p.netProfiles) >= defaultMaxNetworkProfiles && oldestKey != "" {
+			delete(p.netProfiles, oldestKey)
+		}
+	}
+	prev := p.netProfiles[p.currentNetKey]
+	if workingSNI == "" {
+		workingSNI = prev.WorkingSNI
+	}
+	if carrier == "" {
+		carrier = prev.Carrier
+	}
+	p.netProfiles[p.currentNetKey] = NetworkProfile{
+		WorkingSNI:            workingSNI,
+		DesyncMode:            desyncMode,
+		OuterPQ:               outerPQ,
+		Carrier:               carrier,
+		SuppressFragmentation: p.fragSuppressedOnNet,
+		ForceClassicOuterPQ:   p.forceClassicOuterPQ,
+		UpdatedAt:             now,
+		ExpiresAt:             now.Add(defaultNetworkProfileTTL),
+	}
+}
+
+func (p *DialPolicy) restoreProfileLocked(netKey string, now time.Time) bool {
+	if netKey == "" {
+		return false
+	}
+	prof, ok := p.netProfiles[netKey]
+	if !ok || now.After(prof.ExpiresAt) {
+		if ok {
+			delete(p.netProfiles, netKey)
+		}
+		return false
+	}
+	p.preferredSNI = prof.WorkingSNI
+	p.preferredMode = prof.DesyncMode
+	p.fragSuppressedOnNet = prof.SuppressFragmentation
+	if prof.SuppressFragmentation {
+		p.fragSuppressedUntil = prof.ExpiresAt
+		p.desyncLevel = 0
+	} else {
+		p.desyncLevel = initialDesyncLevel(prof.DesyncMode)
+	}
+	p.forceClassicOuterPQ = prof.ForceClassicOuterPQ
+	return true
+}
+
+// Observe processes one dial/stall/network event under a single lock and returns the resulting Decision.
+func (p *DialPolicy) Observe(ev DialEvent) DialDecision {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := p.now()
+
+	switch ev.Kind {
+	case DialEventNetworkChanged:
+		newKey := p.NetworkKey(ev.NetworkIdentity)
+		// §2.4: Same-network route flap on Windows (identical salted network key) MUST NOT
+		// wipe learned working state (WorkingSNI, fragmentation suppression, OuterPQ choice).
+		if newKey != "" && newKey == p.currentNetKey {
+			p.curtainBurstStart = time.Time{}
+			p.curtainBurstCount = 0
+			p.lastIPCurtainRotate = time.Time{}
+			p.lastStallSNIRotate = time.Time{}
+			return DialDecision{
+				SameNetworkFlap: true,
+				NextSNI:         p.currentSNILocked(ev.Candidates, ev.SNI, now),
+				NextDesyncMode:  p.desyncModeLocked(ev.BaseDesyncMode),
+				NextDesyncLevel: p.desyncLevel,
+				ForceClassicPQ:  p.forceClassicOuterPQ,
+				FragSuppressed:  p.isFragSuppressedLocked(ev.BaseDesyncMode, now),
+				Reason:          "same_network_flap_preserved",
+			}
+		}
+		// Persist current network's learned state before switching away.
+		if p.currentNetKey != "" && (p.preferredSNI != "" || p.fragSuppressedOnNet || p.forceClassicOuterPQ) {
+			p.saveProfileLocked(now, p.preferredSNI, p.desyncModeLocked(ev.BaseDesyncMode), ev.Carrier, !p.forceClassicOuterPQ)
+		}
+		// Full transient reset for the new network.
+		p.baseDesyncLevel = initialDesyncLevel(ev.BaseDesyncMode)
+		p.desyncLevel = p.baseDesyncLevel
+		p.activeSNIIdx = 0
+		p.sniCooldown = make(map[string]time.Time, 8)
+		p.forceClassicOuterPQ = false
+		p.pqTimeoutStreak = 0
+		p.desyncTimeoutStreak = 0
+		p.lastPQStrikeAttempt = 0
+		p.lastDesyncStrikeAttempt = 0
+		p.fragSuppressedOnNet = false
+		p.fragSuppressedUntil = time.Time{}
+		p.lastDesyncEscalate = time.Time{}
+		p.lastStallSNIRotate = time.Time{}
+		p.curtainBurstStart = time.Time{}
+		p.curtainBurstCount = 0
+		p.lastIPCurtainRotate = time.Time{}
+		p.preferredSNI = ""
+		p.preferredMode = ""
+		p.currentNetKey = newKey
+
+		restored := p.restoreProfileLocked(newKey, now)
+		return DialDecision{
+			Changed:         true,
+			RestoredNetwork: restored,
+			NextSNI:         p.currentSNILocked(ev.Candidates, ev.SNI, now),
+			NextDesyncMode:  p.desyncModeLocked(ev.BaseDesyncMode),
+			NextDesyncLevel: p.desyncLevel,
+			ForceClassicPQ:  p.forceClassicOuterPQ,
+			FragSuppressed:  p.isFragSuppressedLocked(ev.BaseDesyncMode, now),
+			Reason:          map[bool]string{true: "network_profile_restored", false: "network_changed_reset"}[restored],
+		}
+
+	case DialEventDialSuccess:
+		p.pqTimeoutStreak = 0
+		p.desyncTimeoutStreak = 0
+		p.lastPQStrikeAttempt = 0
+		p.lastDesyncStrikeAttempt = 0
+		if ev.SNI != "" {
+			p.preferredSNI = ev.SNI
+		}
+		base := initialDesyncLevel(ev.BaseDesyncMode)
+		decayed := false
+		if p.desyncLevel > base && !p.lastDesyncEscalate.IsZero() && now.Sub(p.lastDesyncEscalate) >= 10*time.Minute {
+			p.desyncLevel--
+			p.lastDesyncEscalate = now
+			decayed = true
+		}
+		mode := p.desyncModeLocked(ev.BaseDesyncMode)
+		p.preferredMode = mode
+		if p.currentNetKey != "" {
+			p.saveProfileLocked(now, ev.SNI, mode, ev.Carrier, ev.OuterPQ)
+		}
+		return DialDecision{
+			Changed:         decayed,
+			NextSNI:         p.currentSNILocked(ev.Candidates, ev.SNI, now),
+			NextDesyncMode:  mode,
+			NextDesyncLevel: p.desyncLevel,
+			ForceClassicPQ:  p.forceClassicOuterPQ,
+			FragSuppressed:  p.isFragSuppressedLocked(ev.BaseDesyncMode, now),
+			Reason:          "dial_success",
+		}
+
+	case DialEventDialTimeout:
+		// §2.2: Never blame SNI, desync, or OuterPQ when TCP connect itself failed before ClientHello!
+		if ev.Phase == reality.DialPhaseTCPConnect {
+			return DialDecision{
+				IgnoreForSNI:    true,
+				NextSNI:         p.currentSNILocked(ev.Candidates, ev.SNI, now),
+				NextDesyncMode:  p.desyncModeLocked(ev.BaseDesyncMode),
+				NextDesyncLevel: p.desyncLevel,
+				ForceClassicPQ:  p.forceClassicOuterPQ,
+				FragSuppressed:  p.isFragSuppressedLocked(ev.BaseDesyncMode, now),
+				Reason:          "tcp_connect_unreachable",
+			}
+		}
+
+		dec := DialDecision{Reason: "clienthello_timeout"}
+
+		// 1. Rotate past timed-out SNI (only if failedSNI still matches active SNI).
+		if len(ev.Candidates) > 1 {
+			curSNI := p.currentSNILocked(ev.Candidates, ev.SNI, now)
+			if ev.SNI == "" || strings.EqualFold(curSNI, ev.SNI) {
+				if ev.SNI != "" {
+					p.markSNICooldownLocked(ev.SNI, now, 5*time.Minute)
+					if strings.EqualFold(p.preferredSNI, ev.SNI) {
+						p.preferredSNI = ""
+					}
+				}
+				p.activeSNIIdx++
+				nextIdx := int(p.activeSNIIdx) % len(ev.Candidates)
+				if nextIdx < 0 {
+					nextIdx = -nextIdx
+				}
+				for off := 0; off < len(ev.Candidates); off++ {
+					tryIdx := (nextIdx + off) % len(ev.Candidates)
+					if !now.Before(p.sniCooldown[strings.ToLower(ev.Candidates[tryIdx])]) {
+						p.activeSNIIdx = int32(tryIdx)
+						break
+					}
+				}
+				p.stallEscalations++
+				dec.RotatedSNI = true
+				dec.Changed = true
+			}
+		}
+
+		// 2. Fragmentation Death-Spiral Breaker (§2.3 attempt-dedup + §2.5 per-network persistence).
+		if ev.DesyncMode != reality.DesyncNone && initialDesyncLevel(ev.BaseDesyncMode) == 0 {
+			if ev.AttemptID == 0 || p.lastDesyncStrikeAttempt != ev.AttemptID {
+				p.lastDesyncStrikeAttempt = ev.AttemptID
+				p.desyncTimeoutStreak++
+				if p.desyncTimeoutStreak >= 2 {
+					wasLevel := p.desyncLevel
+					p.desyncLevel = 0
+					p.desyncTimeoutStreak = 0
+					p.fragSuppressedOnNet = true
+					p.fragSuppressedUntil = now.Add(defaultNetworkProfileTTL)
+					p.sniCooldown = make(map[string]time.Time, 8)
+					if p.currentNetKey != "" {
+						p.saveProfileLocked(now, "", reality.DesyncNone, ev.Carrier, !p.forceClassicOuterPQ)
+					}
+					if wasLevel > 0 {
+						dec.RevertedFrag = true
+						dec.Changed = true
+						dec.Reason = "fragmentation_reverted_single_seg"
+					}
+				}
+			}
+		}
+
+		// 3. Opt-in OuterPQ 2-strike classical fallback (§2.3 attempt-dedup).
+		if ev.OuterPQ {
+			if ev.AttemptID == 0 || p.lastPQStrikeAttempt != ev.AttemptID {
+				p.lastPQStrikeAttempt = ev.AttemptID
+				p.pqTimeoutStreak++
+				if p.pqTimeoutStreak >= 2 || len(ev.Candidates) <= 1 {
+					if !p.forceClassicOuterPQ {
+						p.forceClassicOuterPQ = true
+						p.sniCooldown = make(map[string]time.Time, 8)
+						if p.currentNetKey != "" {
+							p.saveProfileLocked(now, "", p.desyncModeLocked(ev.BaseDesyncMode), ev.Carrier, false)
+						}
+						dec.TriggeredPQFall = true
+						dec.Changed = true
+					}
+				}
+			}
+		}
+
+		dec.NextSNI = p.currentSNILocked(ev.Candidates, ev.SNI, now)
+		dec.NextDesyncMode = p.desyncModeLocked(ev.BaseDesyncMode)
+		dec.NextDesyncLevel = p.desyncLevel
+		dec.ForceClassicPQ = p.forceClassicOuterPQ
+		dec.FragSuppressed = p.isFragSuppressedLocked(ev.BaseDesyncMode, now)
+		return dec
+
+	case DialEventClientHelloRST:
+		if ev.Phase == reality.DialPhaseTCPConnect {
+			return DialDecision{
+				IgnoreForSNI:    true,
+				NextSNI:         p.currentSNILocked(ev.Candidates, ev.SNI, now),
+				NextDesyncMode:  p.desyncModeLocked(ev.BaseDesyncMode),
+				NextDesyncLevel: p.desyncLevel,
+				ForceClassicPQ:  p.forceClassicOuterPQ,
+				FragSuppressed:  p.isFragSuppressedLocked(ev.BaseDesyncMode, now),
+				Reason:          "tcp_connect_refused",
+			}
+		}
+		prevSNI := p.currentSNILocked(ev.Candidates, ev.SNI, now)
+		p.stallEscalations++
+		p.lastDesyncEscalate = now
+		suppressed := p.isFragSuppressedLocked(ev.BaseDesyncMode, now)
+		dec := DialDecision{Changed: true, Reason: "torst_escalate"}
+		if suppressed {
+			p.desyncLevel = 0
+			p.markSNICooldownLocked(prevSNI, now, 2*time.Minute)
+			p.activeSNIIdx++
+			dec.RotatedSNI = true
+			dec.Reason = "torst_suppressed_rotate_sni"
+		} else {
+			switch {
+			case p.desyncLevel <= 0:
+				p.desyncLevel = 1
+			case p.desyncLevel == 1:
+				p.desyncLevel = 2
+			default:
+				p.desyncLevel = 3
+				p.markSNICooldownLocked(prevSNI, now, 2*time.Minute)
+				p.activeSNIIdx++
+				dec.RotatedSNI = true
+			}
+		}
+		dec.NextSNI = p.currentSNILocked(ev.Candidates, ev.SNI, now)
+		dec.NextDesyncMode = p.desyncModeLocked(ev.BaseDesyncMode)
+		dec.NextDesyncLevel = p.desyncLevel
+		dec.ForceClassicPQ = p.forceClassicOuterPQ
+		dec.FragSuppressed = suppressed
+		return dec
+
+	case DialEventEarlyCurtain, DialEventCongestionStall:
+		const (
+			maxCurtainAckedBytes int64 = 64 * 1024
+			maxCurtainRxBytes    int64 = 128 * 1024
+		)
+		prevSNI := p.currentSNILocked(ev.Candidates, ev.SNI, now)
+		if ev.Kind == DialEventCongestionStall || !ev.Curtain || ev.AckedBytes > maxCurtainAckedBytes || ev.RxBytes > maxCurtainRxBytes {
+			return DialDecision{
+				NextSNI:         prevSNI,
+				NextDesyncMode:  p.desyncModeLocked(ev.BaseDesyncMode),
+				NextDesyncLevel: p.desyncLevel,
+				ForceClassicPQ:  p.forceClassicOuterPQ,
+				FragSuppressed:  p.isFragSuppressedLocked(ev.BaseDesyncMode, now),
+				Reason:          "congestion_stall_no_escalation",
+			}
+		}
+		suppressed := p.isFragSuppressedLocked(ev.BaseDesyncMode, now)
+		willRotateSNI := suppressed || p.desyncLevel >= 2
+
+		// §2.1: 3-second debounce applies whenever this event would rotate SNI (including during suppression!).
+		if willRotateSNI && !p.lastStallSNIRotate.IsZero() && now.Sub(p.lastDesyncEscalate) < 3*time.Second {
+			return DialDecision{
+				ThrottledBurn:   true,
+				NextSNI:         prevSNI,
+				NextDesyncMode:  p.desyncModeLocked(ev.BaseDesyncMode),
+				NextDesyncLevel: p.desyncLevel,
+				ForceClassicPQ:  p.forceClassicOuterPQ,
+				FragSuppressed:  suppressed,
+				Reason:          "sni_burn_debounce_3s",
+			}
+		}
+		if p.curtainBurstStart.IsZero() || now.Sub(p.curtainBurstStart) > 45*time.Second {
+			p.curtainBurstStart = now
+			p.curtainBurstCount = 1
+		} else {
+			p.curtainBurstCount++
+		}
+		burst := p.curtainBurstCount
+
+		// §2.1: 30-second IP-curtain throttle applies whenever willRotateSNI && burst >= 3.
+		if willRotateSNI && burst >= 3 && !p.lastIPCurtainRotate.IsZero() && now.Sub(p.lastIPCurtainRotate) < 30*time.Second {
+			return DialDecision{
+				ThrottledBurn:   true,
+				BurstCount:      burst,
+				NextSNI:         prevSNI,
+				NextDesyncMode:  p.desyncModeLocked(ev.BaseDesyncMode),
+				NextDesyncLevel: p.desyncLevel,
+				ForceClassicPQ:  p.forceClassicOuterPQ,
+				FragSuppressed:  suppressed,
+				Reason:          "ip_curtain_throttle_30s",
+			}
+		}
+
+		p.stallEscalations++
+		p.lastDesyncEscalate = now
+		dec := DialDecision{Changed: true, BurstCount: burst, Reason: "early_curtain_escalate"}
+		if suppressed {
+			p.desyncLevel = 0
+			p.markSNICooldownLocked(prevSNI, now, 2*time.Minute)
+			p.activeSNIIdx++
+			p.lastStallSNIRotate = now
+			if burst >= 2 {
+				p.lastIPCurtainRotate = now
+			}
+			dec.RotatedSNI = true
+			dec.Reason = "early_curtain_suppressed_rotate_sni"
+		} else if p.desyncLevel < 2 {
+			p.desyncLevel = 2
+		} else {
+			p.desyncLevel = 3
+			p.markSNICooldownLocked(prevSNI, now, 2*time.Minute)
+			p.activeSNIIdx++
+			p.lastStallSNIRotate = now
+			if burst >= 2 {
+				p.lastIPCurtainRotate = now
+			}
+			dec.RotatedSNI = true
+		}
+		dec.NextSNI = p.currentSNILocked(ev.Candidates, ev.SNI, now)
+		dec.NextDesyncMode = p.desyncModeLocked(ev.BaseDesyncMode)
+		dec.NextDesyncLevel = p.desyncLevel
+		dec.ForceClassicPQ = p.forceClassicOuterPQ
+		dec.FragSuppressed = suppressed
+		return dec
+	}
+
+	return DialDecision{
+		NextSNI:         p.currentSNILocked(ev.Candidates, ev.SNI, now),
+		NextDesyncMode:  p.desyncModeLocked(ev.BaseDesyncMode),
+		NextDesyncLevel: p.desyncLevel,
+		ForceClassicPQ:  p.forceClassicOuterPQ,
+		FragSuppressed:  p.isFragSuppressedLocked(ev.BaseDesyncMode, now),
+	}
+}

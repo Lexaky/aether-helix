@@ -77,10 +77,12 @@ func TestV811ManifestAltSNIsAndCooldownAndDesyncDecay(t *testing.T) {
 	}
 
 	// Escalate desyncLevel to 3, then simulate >10 min clean operation -> decays to 2!
-	eng.desyncLevel.Store(3)
-	eng.lastDesyncEscalateUnix.Store(time.Now().Unix() - 700)
+	eng.DialPolicy().mu.Lock()
+	eng.DialPolicy().desyncLevel = 3
+	eng.DialPolicy().lastDesyncEscalate = time.Now().Add(-700 * time.Second)
+	eng.DialPolicy().mu.Unlock()
 	eng.onHealthyRealityDial(cfg)
-	if got := eng.desyncLevel.Load(); got != 2 {
+	if got := eng.DialPolicy().DesyncLevel(); got != 2 {
 		t.Fatalf("expected desyncLevel decay 3 -> 2 after 10min clean dial, got %d", got)
 	}
 

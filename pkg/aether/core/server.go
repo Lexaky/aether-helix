@@ -76,6 +76,7 @@ type ServerConfig struct {
 	RequireExplicitServerKey  bool               // Strict server static key enforcement (default true when seed is present)
 	AllowPSKServerKeyFallback bool               // Opt-in test-only escape hatch allowing PSK-derived server key fallback
 	SNI                      string             // Certificate CommonName/SAN (defaults to RealityDonor host)
+	AllowedSNIs              []string           // Optional additional SNIs permitted for authenticated Reality handshakes
 	RealityDonor             string             // Real TLS 1.3 donor host:port for unauthenticated probers
 	DonorAuto                bool               // Enable automatic nearby TLS 1.3+H2 donor selection
 	DonorCandidates          []string           // Optional rotating candidate donor hosts (default: curated 0x1301 ParityCompatible pool)
@@ -1211,6 +1212,7 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 		ParityRefreshInterval: cfg.DonorRotationInterval,
 		SkipInitialProbe:      skipInitialProbe,
 		SigningKeyRSA:         rsaSigner,
+		AllowedSNIs:           cfg.AllowedSNIs,
 		WrapWireConn:          wrapWireFn,
 		OnDonorEvent:          onDonorEvFn,
 	})

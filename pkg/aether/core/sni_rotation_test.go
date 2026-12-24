@@ -264,13 +264,10 @@ func TestFragmentedClientHelloTimeoutAutoRevertsToSingleSegment(t *testing.T) {
 	if eng.CurrentDesyncMode() != reality.DesyncNone {
 		t.Fatalf("expected 2 consecutive fragmented timeouts to revert to DesyncNone, got %q", eng.CurrentDesyncMode())
 	}
-	if eng.desyncSuppressedUntil.Load() <= time.Now().Unix() {
-		t.Fatal("expected desyncSuppressedUntil to be active after fragmentation timeout revert")
+	if !eng.DialPolicy().IsFragSuppressed(cfg.DesyncMode) {
+		t.Fatal("expected fragmentation suppression to be active after fragmentation timeout revert")
 	}
-	eng.desyncMu.Lock()
-	cooldownCount := len(eng.sniCooldown)
-	eng.desyncMu.Unlock()
-	if cooldownCount != 0 {
+	if cooldownCount := eng.DialPolicy().CooledSNICount(); cooldownCount != 0 {
 		t.Fatalf("expected poisoned SNI cooldowns to be cleared on fragmentation revert, got %d", cooldownCount)
 	}
 
@@ -290,11 +287,13 @@ func TestFragmentedClientHelloTimeoutAutoRevertsToSingleSegment(t *testing.T) {
 	}
 
 	// 4. NotifyNetworkChange (Wi-Fi <-> LTE roaming) must clear suppression, desyncLevel, and OuterPQ fallback.
-	eng.forceClassicOuterPQ.Store(true)
+	eng.DialPolicy().mu.Lock()
+	eng.DialPolicy().forceClassicOuterPQ = true
+	eng.DialPolicy().mu.Unlock()
 	eng.NotifyNetworkChange()
-	if eng.desyncSuppressedUntil.Load() != 0 || eng.forceClassicOuterPQ.Load() || eng.CurrentDesyncMode() != reality.DesyncNone {
-		t.Fatalf("NotifyNetworkChange did not reset state cleanly: supp=%d classic=%v mode=%q",
-			eng.desyncSuppressedUntil.Load(), eng.forceClassicOuterPQ.Load(), eng.CurrentDesyncMode())
+	if eng.DialPolicy().IsFragSuppressed(cfg.DesyncMode) || eng.DialPolicy().ForceClassicOuterPQ() || eng.CurrentDesyncMode() != reality.DesyncNone {
+		t.Fatalf("NotifyNetworkChange did not reset state cleanly: supp=%v classic=%v mode=%q",
+			eng.DialPolicy().IsFragSuppressed(cfg.DesyncMode), eng.DialPolicy().ForceClassicOuterPQ(), eng.CurrentDesyncMode())
 	}
 }
 
@@ -314,17 +313,17 @@ func TestDialStateMachineRegressions(t *testing.T) {
 		eng.mu.Lock()
 		eng.cfg = cfg
 		eng.mu.Unlock()
-		// Enter fragmentation suppression (desyncLevel=0, suppressed for 10m).
-		eng.desyncLevel.Store(0)
-		eng.desyncSuppressedUntil.Store(time.Now().Add(10 * time.Minute).Unix())
+		// Enter fragmentation suppression (desyncLevel=0, suppressed on network).
+		eng.DialPolicy().mu.Lock()
+		eng.DialPolicy().desyncLevel = 0
+		eng.DialPolicy().fragSuppressedOnNet = true
+		eng.DialPolicy().fragSuppressedUntil = time.Now().Add(10 * time.Minute)
+		eng.DialPolicy().mu.Unlock()
 
 		for i := 1; i <= 6; i++ {
 			eng.handleStallEscalation(uint64(i), "direct", 24000, 4096, 8192, true)
 		}
-		eng.desyncMu.Lock()
-		cooled := len(eng.sniCooldown)
-		eng.desyncMu.Unlock()
-		if cooled > 1 {
+		if cooled := eng.DialPolicy().CooledSNICount(); cooled > 1 {
 			t.Fatalf("§2.1 regression: 6 rapid curtains during fragmentation suppression cooled %d SNIs (want <= 1)", cooled)
 		}
 		if eng.CurrentDesyncMode() != reality.DesyncNone {
@@ -332,19 +331,18 @@ func TestDialStateMachineRegressions(t *testing.T) {
 		}
 
 		// Also verify 30s IP-curtain throttle holds pool during suppression even past the 3s debounce!
-		eng.lastDesyncEscalateUnix.Store(time.Now().Unix() - 5)
+		eng.DialPolicy().mu.Lock()
+		eng.DialPolicy().lastDesyncEscalate = time.Now().Add(-5 * time.Second)
+		eng.DialPolicy().mu.Unlock()
 		eng.handleStallEscalation(7, "direct", 24000, 4096, 8192, true) // 2nd rotation -> arms 30s IP-curtain guard
-		eng.desyncMu.Lock()
-		cooledBeforeThrottle := len(eng.sniCooldown)
-		eng.desyncMu.Unlock()
+		cooledBeforeThrottle := eng.DialPolicy().CooledSNICount()
 		for i := 8; i <= 11; i++ {
-			eng.lastDesyncEscalateUnix.Store(time.Now().Unix() - 5)
+			eng.DialPolicy().mu.Lock()
+			eng.DialPolicy().lastDesyncEscalate = time.Now().Add(-5 * time.Second)
+			eng.DialPolicy().mu.Unlock()
 			eng.handleStallEscalation(uint64(i), "direct", 24000, 4096, 8192, true)
 		}
-		eng.desyncMu.Lock()
-		cooledAfterThrottle := len(eng.sniCooldown)
-		eng.desyncMu.Unlock()
-		if cooledAfterThrottle != cooledBeforeThrottle {
+		if cooledAfterThrottle := eng.DialPolicy().CooledSNICount(); cooledAfterThrottle != cooledBeforeThrottle {
 			t.Fatalf("§2.1 IP-curtain throttle failed during suppression: cooled grew %d -> %d", cooledBeforeThrottle, cooledAfterThrottle)
 		}
 	})
@@ -375,7 +373,7 @@ func TestDialStateMachineRegressions(t *testing.T) {
 		if got := eng.currentDialSNI(cfg); got != "en.wikipedia.org" {
 			t.Fatalf("§2.2 regression: TCP connect timeout rotated SNI to %q", got)
 		}
-		if eng.forceClassicOuterPQ.Load() {
+		if eng.DialPolicy().ForceClassicOuterPQ() {
 			t.Fatal("§2.2 regression: TCP connect timeout disabled OuterPQ")
 		}
 		if eng.CurrentDesyncMode() != reality.DesyncNone {
@@ -392,7 +390,9 @@ func TestDialStateMachineRegressions(t *testing.T) {
 		eng.mu.Lock()
 		eng.cfg = cfg
 		eng.mu.Unlock()
-		eng.desyncLevel.Store(1) // tlsrec_soft
+		eng.DialPolicy().mu.Lock()
+		eng.DialPolicy().desyncLevel = 1 // tlsrec_soft
+		eng.DialPolicy().mu.Unlock()
 
 		attempt1 := withDialAttemptID(context.Background(), 42)
 		rOpts := reality.DialOptions{DesyncMode: reality.DesyncTLSRecSoft, DisableOuterPQ: false}
@@ -401,23 +401,27 @@ func TestDialStateMachineRegressions(t *testing.T) {
 		// Two parallel legs (direct + h2connect) failing inside attempt #42 MUST count as at most 1 strike!
 		eng.onRealityDialTimeout(attempt1, cfg, "en.wikipedia.org", rOpts, chTimeout)
 		eng.onRealityDialTimeout(attempt1, cfg, "en.wikipedia.org", rOpts, chTimeout)
-		if eng.pqTimeoutStreak.Load() != 1 {
-			t.Fatalf("§2.3 regression: parallel legs in 1 attempt set pqTimeoutStreak=%d (want 1)", eng.pqTimeoutStreak.Load())
+		eng.DialPolicy().mu.Lock()
+		pqS := eng.DialPolicy().pqTimeoutStreak
+		dsS := eng.DialPolicy().desyncTimeoutStreak
+		eng.DialPolicy().mu.Unlock()
+		if pqS != 1 {
+			t.Fatalf("§2.3 regression: parallel legs in 1 attempt set pqTimeoutStreak=%d (want 1)", pqS)
 		}
-		if eng.desyncTimeoutStreak.Load() != 1 {
-			t.Fatalf("§2.3 regression: parallel legs in 1 attempt set desyncTimeoutStreak=%d (want 1)", eng.desyncTimeoutStreak.Load())
+		if dsS != 1 {
+			t.Fatalf("§2.3 regression: parallel legs in 1 attempt set desyncTimeoutStreak=%d (want 1)", dsS)
 		}
-		if eng.forceClassicOuterPQ.Load() || eng.CurrentDesyncMode() != reality.DesyncTLSRecSoft {
+		if eng.DialPolicy().ForceClassicOuterPQ() || eng.CurrentDesyncMode() != reality.DesyncTLSRecSoft {
 			t.Fatalf("§2.3 regression: single failed attempt triggered 2-strike fallback (classic=%v mode=%q)",
-				eng.forceClassicOuterPQ.Load(), eng.CurrentDesyncMode())
+				eng.DialPolicy().ForceClassicOuterPQ(), eng.CurrentDesyncMode())
 		}
 
 		// A genuinely distinct second attempt (#43) DOES reach 2 strikes and triggers both fallbacks!
 		attempt2 := withDialAttemptID(context.Background(), 43)
 		eng.onRealityDialTimeout(attempt2, cfg, "github.com", rOpts, chTimeout)
-		if !eng.forceClassicOuterPQ.Load() || eng.CurrentDesyncMode() != reality.DesyncNone {
+		if !eng.DialPolicy().ForceClassicOuterPQ() || eng.CurrentDesyncMode() != reality.DesyncNone {
 			t.Fatalf("expected 2nd distinct attempt to trigger fallback (classic=%v mode=%q)",
-				eng.forceClassicOuterPQ.Load(), eng.CurrentDesyncMode())
+				eng.DialPolicy().ForceClassicOuterPQ(), eng.CurrentDesyncMode())
 		}
 	})
 }

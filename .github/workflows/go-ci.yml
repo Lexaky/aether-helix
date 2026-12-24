@@ -58,6 +58,7 @@ jobs:
           go test -run=^$ -fuzz=FuzzParseClientHello -fuzztime=5s ./pkg/aether/reality
           go test -run=^$ -fuzz=FuzzVerifySessionID -fuzztime=5s ./pkg/aether/reality
           go test -run=^$ -fuzz=FuzzTelemetryTLSParser -fuzztime=5s ./pkg/aether/telemetry
+          go test -run=^$ -fuzz=FuzzRedactSecrets -fuzztime=5s ./pkg/aether/diag
 
   r8-parity:
     name: R8 TLSident Parity Matrix & Static JA4T Gate

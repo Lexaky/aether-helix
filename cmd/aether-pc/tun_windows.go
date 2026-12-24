@@ -418,13 +418,28 @@ func (m *tunManager) Start(cfg core.Config) error {
 		if di != nil && strings.EqualFold(di.Name, winTunName) {
 			return
 		}
+		var netID string
 		if di != nil && di.Index > 0 {
 			if st := m.physIf.Load(); st != nil {
 				st.remember(di.Name, di.Index)
 			}
+			// §2.4 + §2.5: Build local physical-network identity (interface + IPv4 subnet prefix)
+			// so same-network route flaps preserve learned DialPolicy state while genuine network
+			// switches reset/restore salted per-network working profiles.
+			var pfx string
+			for _, a := range di.Addresses {
+				if a.Addr().Is4() && !a.Addr().IsLoopback() {
+					pfx = a.Masked().String()
+					break
+				}
+			}
+			netID = fmt.Sprintf("win:%s#%d|%s", di.Name, di.Index, pfx)
 		}
 		m.ResetNetwork()
 		if m.engine != nil {
+			if netID != "" {
+				m.engine.NotifyNetworkIdentity(netID)
+			}
 			m.engine.TriggerNetworkHandover()
 		}
 	})
