@@ -120,58 +120,48 @@ event ServerAuthedCert(G, nonce).
 
 (* =============================================================================
  * MANDATORY 7 SECURITY QUERIES (Report 15 §5.1 / Master Roadmap §3.4 / PQLint)
+ * Grouped into shared-saturation query blocks so ProVerif 2.05 reuses the Horn
+ * clause base across all non-injective lemmas while verifying every query
+ * independently and emitting an individual RESULT line per lemma.
  * ============================================================================= *)
 
-(* Lemma 1: secrecy(k_c2s) with pq in {0,1} and QuantumBreak() event (M-06 / OC-03). *)
-query mode: mode_t, pq: pq_flag, k: key;
-    event(SessionC2SKey(mode, pq, k)) && attacker(k) ==>
+(* Block 1 — Non-injective confidentiality, downgrade-impossibility, FS, PCS, KCI & Reality origin auth:
+ *   Lemma 1: secrecy(k_c2s) with pq in {0,1} and QuantumBreak() event (M-06 / OC-03)
+ *   Lemma 1b: (mode = mode_hlc9 && pq = pq_false) is UNREACHABLE in v7.6 (M-06)
+ *   Lemma 3: Forward Secrecy after phase-1 RevealPSK /\ RevealSkS (with public AEAD nonces)
+ *   Lemma 4: KCI resistance with pinned spub
+ *   Lemma 5: Post-Compromise Security after epoch-1 state leak (SPQR v2, public AEAD nonce)
+ *   Lemma 7: Reality AuthedCert origin authenticity bound to ClientHello key_share + spub (M-01) *)
+query mode: mode_t, pq: pq_flag, k: key, th: bitstring, kc: key, ks: key, cb: bitstring, ks_pub: G, ch_rand: nonce;
+    (event(SessionC2SKey(mode, pq, k)) && attacker(k) ==>
         (event(RevealPSK()) && event(RevealSkS())) ||
-        (event(QuantumBreak()) && event(RevealPSK()) && mode = mode_hlc9 && pq = pq_false).
-
-(* Explicit proof that (mode = mode_hlc9 && pq = pq_false) is UNREACHABLE in v7.6 (M-06)! *)
-query th: bitstring, kc: key, ks: key, cb: bitstring;
-    event(ServerAcceptHS(mode_hlc9, pq_false, th, kc, ks, cb)) ==> false.
-
-(* Lemma 2: Injective agreement Client <-> Server on (th, k_c2s, k_s2c, cb). *)
-query mode: mode_t, pq: pq_flag, th: bitstring, kc: key, ks: key, cb: bitstring;
-    inj-event(ClientConfirmHS(mode, pq, th, kc, ks, cb)) ==>
-        inj-event(ServerAcceptHS(mode, pq, th, kc, ks, cb))
-        || event(RevealSkS())
-        || event(QuantumBreak()).
-
-query mode: mode_t, pq: pq_flag, th: bitstring, kc: key, ks: key, cb: bitstring;
-    inj-event(ServerCompleteHS(mode, pq, th, kc, ks, cb)) ==>
-        inj-event(ClientConfirmHS(mode, pq, th, kc, ks, cb))
-        || event(RevealPSK())
-        || event(RevealSkS()).
-
-(* Lemma 3: Forward Secrecy after RevealPSK /\ RevealSkS (modeled via phase 1 compromise). *)
-query attacker(payload_secret_fs).
-
-(* Lemma 4: KCI resistance with pinned spub. *)
-query mode: mode_t, pq: pq_flag, th: bitstring, kc: key, ks: key, cb: bitstring;
-    event(ClientConfirmHS(mode, pq, th, kc, ks, cb)) ==>
+        (event(QuantumBreak()) && event(RevealPSK()) && mode = mode_hlc9 && pq = pq_false));
+    (event(ServerAcceptHS(mode_hlc9, pq_false, th, kc, ks, cb)) ==> false);
+    attacker(payload_secret_fs);
+    (event(ClientConfirmHS(mode, pq, th, kc, ks, cb)) ==>
         event(ServerAcceptHS(mode, pq, th, kc, ks, cb))
         || event(RevealSkS())
-        || event(QuantumBreak()).
-
-(* Lemma 5: Post-Compromise Security (SPQR v2). *)
-query attacker(payload_secret_ep2).
-
-(* Lemma 6: Conflux attachTag authenticity (M-19 / OC-04). *)
-query sess_id: sid_t, n: nonce, cb: bitstring;
-    inj-event(ServerAttachLeg(sess_id, n, cb)) ==>
-        inj-event(ClientCreateLeg(sess_id, n, cb))
-        || (event(RevealPSK()) && event(RevealSkS())).
-
-(* Lemma 7: Reality AuthedCert bound to ClientHello key_share derived with spub (M-01).
- * Replay resistance for 1-flight ClientHello is enforced by listener replayCache; this proves
- * cryptographic origin authenticity of the ECDH-bound SessionID. *)
-query ks_pub: G, ch_rand: nonce;
-    event(ServerAuthedCert(ks_pub, ch_rand)) ==>
+        || event(QuantumBreak()));
+    attacker(payload_secret_ep2);
+    (event(ServerAuthedCert(ks_pub, ch_rand)) ==>
         event(ClientRealityHello(ks_pub, ch_rand))
         || event(RevealSkS())
-        || event(QuantumBreak()).
+        || event(QuantumBreak())).
+
+(* Block 2 — Injective agreement (Lemma 2: Client <-> Server on (th, k_c2s, k_s2c, cb);
+ * Lemma 6: Conflux attachTag authenticity M-19 / OC-04). *)
+query mode: mode_t, pq: pq_flag, th: bitstring, kc: key, ks: key, cb: bitstring, sess_id: sid_t, n: nonce;
+    (inj-event(ClientConfirmHS(mode, pq, th, kc, ks, cb)) ==>
+        inj-event(ServerAcceptHS(mode, pq, th, kc, ks, cb))
+        || event(RevealSkS())
+        || event(QuantumBreak()));
+    (inj-event(ServerCompleteHS(mode, pq, th, kc, ks, cb)) ==>
+        inj-event(ClientConfirmHS(mode, pq, th, kc, ks, cb))
+        || event(RevealPSK())
+        || event(RevealSkS()));
+    (inj-event(ServerAttachLeg(sess_id, n, cb)) ==>
+        inj-event(ClientCreateLeg(sess_id, n, cb))
+        || (event(RevealPSK()) && event(RevealSkS()))).
 
 (* =============================================================================
  * PROTOCOL PROCESSES
