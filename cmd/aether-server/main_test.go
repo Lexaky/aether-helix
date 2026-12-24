@@ -14,6 +14,7 @@ import (
 
 	"proto-lab/pkg/aether/core"
 	"proto-lab/pkg/aether/reality"
+	"proto-lab/pkg/aether/users"
 )
 
 func TestParseDonorPoolFlag(t *testing.T) {
@@ -218,6 +219,75 @@ func TestServerDonorPoolRotationPreservesPersistentKeysAndCertPin(t *testing.T) 
 	}
 	_, _ = io.WriteString(c, "")
 	_ = c.Close()
+}
+
+func TestBuildCLIUserURIR7SubsetAndPrivatePool(t *testing.T) {
+	tmpDir := t.TempDir()
+	idKey := filepath.Join(tmpDir, "server_identity.key")
+	recA := users.Record{ID: "1122334455667788", Label: "alice", Secret: "deadbeefcafebabe0123456789abcdef0123456789abcdef", Enabled: true}
+	recB := users.Record{ID: "aabbccddeeff0011", Label: "bob", Secret: "cafebabedeadbeef0123456789abcdef0123456789abcdef", Enabled: true}
+
+	// 1. Default 28-donor pool: CLI user add/uri MUST emit strictly k=8 SNIs (never all 28!).
+	uriA, err := buildCLIUserURI(recA, "203.0.113.5", 443, "", "", 0, idKey, "")
+	if err != nil {
+		t.Fatalf("buildCLIUserURI(alice): %v", err)
+	}
+	uriB, err := buildCLIUserURI(recB, "203.0.113.5", 443, "", "", 0, idKey, "")
+	if err != nil {
+		t.Fatalf("buildCLIUserURI(bob): %v", err)
+	}
+	cfgA, err := core.ParseURI(uriA)
+	if err != nil {
+		t.Fatalf("ParseURI(alice): %v", err)
+	}
+	cfgB, err := core.ParseURI(uriB)
+	if err != nil {
+		t.Fatalf("ParseURI(bob): %v", err)
+	}
+	if got := 1 + len(cfgA.AltSNIs); got != reality.DefaultUserSNISubsetSize {
+		t.Fatalf("§4.1 regression: CLI user URI emitted %d SNIs (want strictly %d)", got, reality.DefaultUserSNISubsetSize)
+	}
+	if got := 1 + len(cfgB.AltSNIs); got != reality.DefaultUserSNISubsetSize {
+		t.Fatalf("§4.1 regression: CLI user B URI emitted %d SNIs (want strictly %d)", got, reality.DefaultUserSNISubsetSize)
+	}
+	if cfgA.SNI == cfgB.SNI && reflect.DeepEqual(cfgA.AltSNIs, cfgB.AltSNIs) {
+		t.Fatalf("distinct users received identical R7 SNI subset: %s %v", cfgA.SNI, cfgA.AltSNIs)
+	}
+
+	// 2. Private -donor-pool: MUST emit strictly from private pool (0 default donors leaked).
+	privPool := "p1.priv.test,p2.priv.test,p3.priv.test,p4.priv.test,p5.priv.test,p6.priv.test,p7.priv.test,p8.priv.test,p9.priv.test,p10.priv.test,p11.priv.test,p12.priv.test"
+	privURI, err := buildCLIUserURI(recA, "203.0.113.5", 443, "", privPool, 1, idKey, "")
+	if err != nil {
+		t.Fatalf("buildCLIUserURI(private): %v", err)
+	}
+	privCfg, err := core.ParseURI(privURI)
+	if err != nil {
+		t.Fatalf("ParseURI(private): %v", err)
+	}
+	if got := 1 + len(privCfg.AltSNIs); got != reality.DefaultUserSNISubsetSize {
+		t.Fatalf("private pool URI emitted %d SNIs (want %d)", got, reality.DefaultUserSNISubsetSize)
+	}
+	allPriv := append([]string{privCfg.SNI}, privCfg.AltSNIs...)
+	for _, s := range allPriv {
+		if len(s) < len(".priv.test") || s[len(s)-len(".priv.test"):] != ".priv.test" {
+			t.Fatalf("private pool URI leaked non-private SNI %q", s)
+		}
+	}
+}
+
+func TestShouldPrintStartupLegacyURI(t *testing.T) {
+	if shouldPrintStartupLegacyURI(false, false) {
+		t.Fatal("§4.4: startup URI MUST be disabled by default")
+	}
+	if shouldPrintStartupLegacyURI(false, true) {
+		t.Fatal("§4.4: startup URI MUST be disabled when -disable-legacy-psk is set")
+	}
+	if shouldPrintStartupLegacyURI(true, true) {
+		t.Fatal("§4.4: startup URI MUST NOT print when -disable-legacy-psk is set even with -print-uri")
+	}
+	if !shouldPrintStartupLegacyURI(true, false) {
+		t.Fatal("§4.4: startup URI MUST print when -print-uri is explicitly set and legacy PSK is enabled")
+	}
 }
 
 func itoaPort(p int) string {

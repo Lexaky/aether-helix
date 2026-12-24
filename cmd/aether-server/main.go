@@ -74,6 +74,46 @@ func defaultUsersFilePath() string {
 	return "/etc/aether/users.json"
 }
 
+// buildCLIUserURI builds a per-user R7 Block-A-Mole `aether://` URI using the shared
+// core.BuildUserURI helper so CLI and server emit identical k-anonymous SNI subsets (§4.1).
+func buildCLIUserURI(rec users.Record, publicIP string, tcpPort int, primarySNI, donorPoolRaw string, epoch uint64, identityKey, serverSeed string) (string, error) {
+	var seed []byte
+	if serverSeed != "" {
+		var err error
+		seed, err = core.DecodeKey32(serverSeed)
+		if err != nil {
+			return "", fmt.Errorf("invalid -server-seed: %w", err)
+		}
+	}
+	pool := parseDonorPoolFlag(donorPoolRaw)
+	if len(pool) == 0 {
+		pool = reality.DefaultDonors
+	}
+	pinSNI := strings.TrimSpace(primarySNI)
+	if pinSNI == "" {
+		pinSNI = "github.com"
+	}
+	spub, pin, err := core.LoadServerIdentityPins(identityKey, seed, pinSNI)
+	if err != nil {
+		return "", fmt.Errorf("load server pins: %w", err)
+	}
+	return core.BuildUserURI(rec, core.UserURIOptions{
+		PublicHost:      publicIP,
+		TCPPort:         tcpPort,
+		PrimarySNI:      primarySNI,
+		DonorPool:       pool,
+		Epoch:           epoch,
+		ServerStaticPub: spub,
+		ServerCertPin:   pin,
+	}), nil
+}
+
+// shouldPrintStartupLegacyURI reports whether the server should print a legacy single-PSK URI
+// to stdout at startup (§4.4: disabled by default, requires -print-uri, never with -disable-legacy-psk).
+func shouldPrintStartupLegacyURI(printURI, disableLegacyPSK bool) bool {
+	return printURI && !disableLegacyPSK
+}
+
 func runUserCLI(args []string) {
 	if len(args) == 0 {
 		fmt.Println("Usage: aether-server user <add|revoke|enable|delete|list|uri> [flags]")
@@ -85,7 +125,9 @@ func runUserCLI(args []string) {
 	name := fs.String("name", "", "User label (or 16-hex ID for revoke/enable/delete/uri)")
 	publicIP := fs.String("public-ip", "", "Public IP/host for generated aether:// URI")
 	tcpPort := fs.Int("tcp-port", core.DefaultTCPPort, "Server TCP port")
-	sni := fs.String("sni", "", "Primary Reality SNI (defaults to github.com)")
+	sni := fs.String("sni", "", "Optional explicit primary Reality SNI (for small/single-donor pools)")
+	donorPool := fs.String("donor-pool", "", "Optional comma-separated private Reality donor SNI pool (defaults to built-in 28-donor pool; emits only user's k=8 R7 subset)")
+	epoch := fs.Uint64("epoch", 0, "Optional R7 Block-A-Mole SNI subset rotation epoch")
 	identityKey := fs.String("identity-key", defaultIdentityKeyPath(), "Server identity key path for spub/certpin derivation")
 	serverSeed := fs.String("server-seed", "", "Optional explicit 32-byte server seed")
 	expiresHours := fs.Int("expires-hours", 0, "Optional expiry in hours from now (0 = never)")
@@ -102,37 +144,11 @@ func runUserCLI(args []string) {
 		if *publicIP == "" {
 			return
 		}
-		var seed []byte
-		if *serverSeed != "" {
-			seed, err = core.DecodeKey32(*serverSeed)
-			if err != nil {
-				log.Fatalf("invalid -server-seed: %v", err)
-			}
+		uri, uerr := buildCLIUserURI(rec, *publicIP, *tcpPort, *sni, *donorPool, *epoch, *identityKey, *serverSeed)
+		if uerr != nil {
+			log.Fatalf("build user URI: %v", uerr)
 		}
-		effSNI := strings.TrimSpace(*sni)
-		if effSNI == "" {
-			effSNI = "github.com"
-		}
-		spub, pin, perr := core.LoadServerIdentityPins(*identityKey, seed, effSNI)
-		if perr != nil {
-			log.Fatalf("load server pins: %v", perr)
-		}
-		cliCfg := core.DefaultConfig(*publicIP, rec.Secret)
-		cliCfg.Name = "Aether (" + rec.Label + ")"
-		cliCfg.TCPPort = *tcpPort
-		cliCfg.ShortID = rec.ID
-		cliCfg.MultiUserAuth = true
-		cliCfg.SNI = effSNI
-		cliCfg.QUICSNI = effSNI
-		for _, d := range reality.DefaultDonors {
-			h := strings.Split(d, ":")[0]
-			if !strings.EqualFold(h, effSNI) {
-				cliCfg.AltSNIs = append(cliCfg.AltSNIs, h)
-			}
-		}
-		cliCfg.ServerStaticPub = spub
-		cliCfg.ServerCertPin = pin
-		fmt.Println("URI:", cliCfg.ToURI())
+		fmt.Println("URI:", uri)
 	}
 
 	switch sub {
@@ -329,6 +345,7 @@ func main() {
 	mailWorkers := flag.Int("mail-workers", mailWorkersDef, "Parallel IMAP TX APPEND lanes for Mail Drafts (0 = auto 4 lanes, range 1..6; or AETHER_MAIL_WORKERS)")
 	mailAccountsFile := flag.String("mail-accounts-file", os.Getenv("AETHER_MAIL_ACCOUNTS_FILE"), "Optional JSON file listing multiple simultaneous Mail Drafts mailboxes (e.g. /etc/aether/mail_accounts.json)")
 	psk := flag.String("psk", "", "Pre-shared key (auto-generated if empty)")
+	printURI := flag.Bool("print-uri", false, "Explicitly print legacy single-PSK client aether:// URI to stdout at startup (disabled by default; ignored when -disable-legacy-psk is set)")
 	usersFile := flag.String("users-file", "", "Optional path to users.json for v8.0 O(1) per-user accounts + hot-reload")
 	disableLegacyPSK := flag.Bool("disable-legacy-psk", false, "Reject legacy single-PSK connections when -users-file has users")
 	identityKey := flag.String("identity-key", defaultIdentityKeyPath(), "Path to persistent 32-byte server static X25519 seed (mode 0600)")
@@ -453,7 +470,7 @@ func main() {
 		b := make([]byte, 24)
 		_, _ = rand.Read(b)
 		*psk = hex.EncodeToString(b)
-		log.Printf("[Aether] Auto-generated PSK: %s", *psk)
+		log.Printf("[Aether] Auto-generated ephemeral 192-bit PSK (redacted from logs; pass -print-uri to emit legacy URI or use 'aether-server user add')")
 	}
 
 	var explicitSeed []byte
@@ -513,22 +530,29 @@ func main() {
 	}
 	defer srv.Close()
 
-	// Print ready-to-paste client URI for Windows & Android with spub & certpin!
-	cliCfg := core.DefaultConfig(*publicIP, *psk)
-	cliCfg.TCPPort = *tcpPort
-	cliCfg.SNI = srv.EffectiveSNI()
-	cliCfg.QUICSNI = srv.EffectiveSNI()
-	cliCfg.AltSNIs = srv.AllowedAltSNIs()
-	cliCfg.ServerStaticPub = srv.ServerStaticPubB64()
-	cliCfg.ServerCertPin = srv.CertPinB64()
-	cliCfg.StealthProfile = core.NormalizeStealthProfile(*stealthProfile)
-	cliCfg.DonorAuto = *donorAuto
-	cliCfg.VideoFPSPkt = *videoPPF
+	// §4.4 Never write client credentials / URIs to stdout or systemd journal unless explicitly opted in
+	// via -print-uri AND legacy single-PSK auth is still enabled.
+	if shouldPrintStartupLegacyURI(*printURI, *disableLegacyPSK) {
+		cliCfg := core.DefaultConfig(*publicIP, *psk)
+		cliCfg.TCPPort = *tcpPort
+		cliCfg.SNI = srv.EffectiveSNI()
+		cliCfg.QUICSNI = srv.EffectiveSNI()
+		cliCfg.AltSNIs = srv.AllowedAltSNIs()
+		cliCfg.ServerStaticPub = srv.ServerStaticPubB64()
+		cliCfg.ServerCertPin = srv.CertPinB64()
+		cliCfg.StealthProfile = core.NormalizeStealthProfile(*stealthProfile)
+		cliCfg.DonorAuto = *donorAuto
+		cliCfg.VideoFPSPkt = *videoPPF
 
-	fmt.Println("==================================================================")
-	fmt.Println("AETHER-HELIX v8.2.7 CLIENT CONFIG URI (paste into Windows PC or Android App):")
-	fmt.Println(cliCfg.ToURI())
-	fmt.Println("==================================================================")
+		fmt.Println("==================================================================")
+		fmt.Println("AETHER-HELIX CLIENT CONFIG URI (legacy single-PSK, printed via -print-uri):")
+		fmt.Println(cliCfg.ToURI())
+		fmt.Println("==================================================================")
+	} else if *printURI && *disableLegacyPSK {
+		log.Printf("[Aether] -print-uri ignored because -disable-legacy-psk is enabled; use 'aether-server user uri -name <USER> -public-ip %s' for per-user URIs", *publicIP)
+	} else {
+		log.Printf("[Aether] Startup credential logging suppressed by default (spub=%s certpin=%s; pass -print-uri or use 'aether-server user uri')", srv.ServerStaticPubB64(), srv.CertPinB64())
+	}
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)

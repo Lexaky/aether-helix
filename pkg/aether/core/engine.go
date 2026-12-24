@@ -464,7 +464,7 @@ func (e *ClientEngine) dialSNICandidates(cfg Config) []string {
 	for _, malt := range manifestSNIs {
 		addSNI(malt)
 	}
-	if len(cfg.AltSNIs) == 0 && len(manifestSNIs) == 0 && cfg.SNI != "" {
+	if !cfg.MultiUserAuth && len(cfg.AltSNIs) == 0 && len(manifestSNIs) == 0 && cfg.SNI != "" {
 		primaryLow := strings.ToLower(strings.TrimSpace(cfg.SNI))
 		inDefaultPool := false
 		defaultHosts := make([]string, 0, len(reality.DefaultDonors))
@@ -490,12 +490,18 @@ func (e *ClientEngine) dialSNICandidates(cfg Config) []string {
 			if fm := e.getFailoverManager(); fm != nil {
 				epoch = fm.ManifestEpoch()
 			}
-			// Stage 5 (R7 Block-A-Mole): When the server advertises a multi-SNI pool (AltSNIs or
-			// SignedServerStatement manifest), order the full pool by deterministic (userID, epoch)
-			// k-anonymous subset. On single-donor configs (empty AltSNIs & manifest), keep explicit
-			// cfg.SNI at index 0 so single-SNI servers never reject it with fallback_sni, while still
-			// permuting the fallback tail per-user.
-			if len(cfg.AltSNIs) > 0 || len(manifestSNIs) > 0 {
+			// Stage 5 (R7 Block-A-Mole, IMPROVEMENT_PLAN §4.1):
+			// Enforce strict k-anonymous subset containment for multi-user URIs!
+			// Never append the full remaining pool behind the user's k-subset; instead,
+			// restrict active candidates to DeriveUserSNISubset(pool, uid, epoch, k=8)
+			// and rotate fresh subsets solely via SignedServerStatement epoch updates.
+			if cfg.MultiUserAuth {
+				if len(manifestSNIs) > 0 {
+					candidates = reality.DeriveUserSNISubset(candidates, uid, epoch, reality.DefaultUserSNISubsetSize)
+				} else if len(candidates) > reality.DefaultUserSNISubsetSize {
+					candidates = reality.DeriveUserSNISubset(candidates, uid, epoch, reality.DefaultUserSNISubsetSize)
+				}
+			} else if len(cfg.AltSNIs) > 0 || len(manifestSNIs) > 0 {
 				candidates = reality.OrderUserSNIsWithFallback(candidates, uid, epoch, reality.DefaultUserSNISubsetSize)
 			} else if len(candidates) > 2 {
 				tail := reality.OrderUserSNIsWithFallback(candidates[1:], uid, epoch, reality.DefaultUserSNISubsetSize)

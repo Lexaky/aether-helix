@@ -433,11 +433,30 @@ func (s *Server) AllowedAltSNIsForUser(userID [8]byte, epoch uint64) []string {
 	return reality.DeriveUserSNISubset(pool, userID, epoch, reality.DefaultUserSNISubsetSize)
 }
 
-// BuildUserURI generates a personal ready-to-paste v8.0 O(1) multi-user `aether://` URI for rec.
-// When the server has a multi-donor pool (>= 8 SNIs), assigns a deterministic Block-A-Mole (R7)
-// k-anonymous per-user/per-epoch SNI subset so compromising 1 user reveals only 8/28 of the pool.
-func (s *Server) BuildUserURI(rec users.Record) string {
-	host := strings.TrimSpace(s.cfg.PublicIP)
+// UserURIOptions configures shared R7 Block-A-Mole per-user URI construction used by
+// BOTH the live Server.BuildUserURI() and the offline `aether-server user add/uri` CLI (§4.1).
+type UserURIOptions struct {
+	PublicHost      string
+	TCPPort         int
+	QUICPort        int
+	RTCPort         int
+	PrimarySNI      string
+	DonorPool       []string // Full donor pool; when > MinUserSNISubsetSize, strictly emits the user's k-subset
+	Epoch           uint64   // R7 rotation epoch (0 for initial offline URI, or live SignedManifestEpoch)
+	SubsetSize      int      // Optional override (0 = reality.DefaultUserSNISubsetSize = 8)
+	ServerStaticPub string
+	ServerCertPin   string
+	StealthProfile  string
+	DonorAuto       bool
+	VideoFPSPkt     int
+}
+
+// BuildUserClientConfig builds a personal v8.0+ O(1) multi-user client Config with strict R7
+// Block-A-Mole k-anonymous SNI subset containment (§4.1): when the pool has more than
+// reality.MinUserSNISubsetSize (8) SNIs, ONLY the user's deterministic (uid, epoch) k-subset
+// is placed in SNI + AltSNIs (never the entire pool).
+func BuildUserClientConfig(rec users.Record, opts UserURIOptions) Config {
+	host := strings.TrimSpace(opts.PublicHost)
 	if host == "" {
 		host = "127.0.0.1"
 	}
@@ -445,30 +464,93 @@ func (s *Server) BuildUserURI(rec users.Record) string {
 	if rec.Label != "" {
 		cliCfg.Name = "Aether (" + rec.Label + ")"
 	}
-	cliCfg.TCPPort = s.cfg.TCPPort
-	cliCfg.QUICPort = s.cfg.QUICPort
-	cliCfg.RTCPort = s.cfg.RTCPort
+	if opts.TCPPort > 0 {
+		cliCfg.TCPPort = opts.TCPPort
+	}
+	if opts.QUICPort > 0 {
+		cliCfg.QUICPort = opts.QUICPort
+	}
+	if opts.RTCPort > 0 {
+		cliCfg.RTCPort = opts.RTCPort
+	}
 	cliCfg.ShortID = rec.ID
 	cliCfg.MultiUserAuth = true
-	cliCfg.SNI = s.EffectiveSNI()
-	cliCfg.QUICSNI = s.EffectiveSNI()
-	if uid, err := ParseShortID(rec.ID); err == nil && uid != ([8]byte{}) {
-		if sub := s.AllowedAltSNIsForUser(uid, s.SignedManifestEpoch()); len(sub) > 0 {
+
+	effSNI := strings.TrimSpace(opts.PrimarySNI)
+	if effSNI == "" {
+		effSNI = defaultSNIFromDonor()
+	}
+	cliCfg.SNI = effSNI
+	cliCfg.QUICSNI = effSNI
+
+	pool := reality.NormalizeSNIPool(opts.DonorPool)
+	subsetSize := opts.SubsetSize
+	if subsetSize <= 0 {
+		subsetSize = reality.DefaultUserSNISubsetSize
+	}
+	if uid, err := ParseShortID(rec.ID); err == nil && uid != ([8]byte{}) && len(pool) > reality.MinUserSNISubsetSize {
+		sub := reality.DeriveUserSNISubset(pool, uid, opts.Epoch, subsetSize)
+		if len(sub) > 0 {
 			cliCfg.SNI = sub[0]
 			cliCfg.QUICSNI = sub[0]
-			cliCfg.AltSNIs = sub[1:]
-		} else {
-			cliCfg.AltSNIs = s.AllowedAltSNIs()
+			if len(sub) > 1 {
+				cliCfg.AltSNIs = append([]string(nil), sub[1:]...)
+			}
 		}
-	} else {
-		cliCfg.AltSNIs = s.AllowedAltSNIs()
+	} else if len(pool) > 0 {
+		primary := effSNI
+		if strings.TrimSpace(opts.PrimarySNI) == "" {
+			primary = pool[0]
+		}
+		cliCfg.SNI = primary
+		cliCfg.QUICSNI = primary
+		for _, h := range pool {
+			if !strings.EqualFold(h, primary) {
+				cliCfg.AltSNIs = append(cliCfg.AltSNIs, h)
+			}
+		}
 	}
-	cliCfg.ServerStaticPub = s.ServerStaticPubB64()
-	cliCfg.ServerCertPin = s.CertPinB64()
-	cliCfg.StealthProfile = NormalizeStealthProfile(s.cfg.StealthProfile)
-	cliCfg.DonorAuto = s.cfg.DonorAuto
-	cliCfg.VideoFPSPkt = s.cfg.VideoFPSPkt
-	return cliCfg.ToURI()
+
+	cliCfg.ServerStaticPub = strings.TrimSpace(opts.ServerStaticPub)
+	cliCfg.ServerCertPin = strings.TrimSpace(opts.ServerCertPin)
+	if opts.StealthProfile != "" {
+		cliCfg.StealthProfile = NormalizeStealthProfile(opts.StealthProfile)
+	}
+	cliCfg.DonorAuto = opts.DonorAuto
+	if opts.VideoFPSPkt > 0 {
+		cliCfg.VideoFPSPkt = opts.VideoFPSPkt
+	}
+	return cliCfg
+}
+
+// BuildUserURI encodes BuildUserClientConfig into a portable `aether://` URI.
+func BuildUserURI(rec users.Record, opts UserURIOptions) string {
+	return BuildUserClientConfig(rec, opts).ToURI()
+}
+
+// BuildUserURI generates a personal ready-to-paste v8.0 O(1) multi-user `aether://` URI for rec.
+// Shares BuildUserClientConfig with the CLI so compromising 1 user reveals only their R7 k-subset.
+func (s *Server) BuildUserURI(rec users.Record) string {
+	alt := s.AllowedAltSNIs()
+	pool := make([]string, 0, 1+len(alt))
+	if eff := strings.TrimSpace(s.EffectiveSNI()); eff != "" {
+		pool = append(pool, eff)
+	}
+	pool = append(pool, alt...)
+	return BuildUserURI(rec, UserURIOptions{
+		PublicHost:      s.cfg.PublicIP,
+		TCPPort:         s.cfg.TCPPort,
+		QUICPort:        s.cfg.QUICPort,
+		RTCPort:         s.cfg.RTCPort,
+		PrimarySNI:      s.EffectiveSNI(),
+		DonorPool:       pool,
+		Epoch:           s.SignedManifestEpoch(),
+		ServerStaticPub: s.ServerStaticPubB64(),
+		ServerCertPin:   s.CertPinB64(),
+		StealthProfile:  s.cfg.StealthProfile,
+		DonorAuto:       s.cfg.DonorAuto,
+		VideoFPSPkt:     s.cfg.VideoFPSPkt,
+	})
 }
 
 // LoadServerIdentityPins reads (or creates) the server's persistent static X25519 public key and TLS SPKI certpin

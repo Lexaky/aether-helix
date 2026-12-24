@@ -118,17 +118,32 @@ func TestWhitelistMailDraftsE2EZeroPlaintext(t *testing.T) {
 		HTTPAddr:             "127.0.0.1:0",
 	}
 
-	// Verify URI round-trip preserves Mail fields cleanly.
+	// §4.3 Verify ShareableConfig URI round-trip strips MailPass and test-only MailInsecurePlainTCP by default,
+	// while explicit URIEncodeOptions{IncludeMailPass: true} preserves MailPass and still strips MailInsecurePlainTCP.
 	uri := cfg.ToURI()
 	parsed, err := ParseURI(uri)
 	if err != nil {
 		t.Fatalf("ParseURI(mail): %v", err)
 	}
-	if parsed.Carrier != CarrierMail || parsed.MailIMAPAddr != imapAddr || parsed.MailUser != "tunnel@yandex.ru" || parsed.MailPass != "app-secret-pass-99" {
+	if parsed.Carrier != CarrierMail || parsed.MailIMAPAddr != imapAddr || parsed.MailUser != "tunnel@yandex.ru" {
 		t.Fatalf("parsed mail config mismatch: %+v", parsed)
 	}
+	if parsed.MailPass != "" {
+		t.Fatalf("default ToURI() must strip MailPass, got %q", parsed.MailPass)
+	}
+	if parsed.MailInsecurePlainTCP {
+		t.Fatalf("ToURI() must strip test-only MailInsecurePlainTCP flag")
+	}
 	if strings.Contains(uri, "app-secret-pass-99") {
-		t.Fatalf("URI query leaked raw mail password")
+		t.Fatalf("URI leaked raw mail password")
+	}
+	optInURI := cfg.ToURIWithOptions(URIEncodeOptions{IncludeMailPass: true})
+	optInParsed, err := ParseURI(optInURI)
+	if err != nil {
+		t.Fatalf("ParseURI(mail opt-in): %v", err)
+	}
+	if optInParsed.MailPass != "app-secret-pass-99" || optInParsed.MailInsecurePlainTCP {
+		t.Fatalf("opt-in MailPass round-trip mismatch: pass=%q plain=%v", optInParsed.MailPass, optInParsed.MailInsecurePlainTCP)
 	}
 
 	eng := NewClientEngine()

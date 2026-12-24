@@ -209,11 +209,175 @@ func DefaultConfig(host, psk string) Config {
 	}
 }
 
+// ErrTestOnlyConfigRejected is returned by ParseURI when an imported URI or JSON contains
+// test-only transport-weakening switches (xhttp_insecure_test or mail_plain_test).
+var ErrTestOnlyConfigRejected = errors.New("test-only insecure config flag rejected in URI/JSON import")
+
+// URIEncodeOptions controls optional sensitive fields when encoding a Config to an aether:// URI.
+type URIEncodeOptions struct {
+	// IncludeMailPass opts in to embedding MailPass inside the encoded URI payload.
+	// Disabled by default so shared links never leak mailbox app passwords (§4.3).
+	IncludeMailPass bool
+}
+
+// ShareableEndpointConfig is the explicit allowlist of EndpointConfig fields permitted in shared URIs.
+// Test-only switches (XHTTPInsecureSkipVerify) are intentionally omitted (§4.3).
+type ShareableEndpointConfig struct {
+	Name            string      `json:"name,omitempty"`
+	Tier            string      `json:"tier,omitempty"`
+	Priority        int         `json:"priority,omitempty"`
+	ServerHost      string      `json:"host"`
+	TCPPort         int         `json:"tcp_port,omitempty"`
+	UDPPort         int         `json:"udp_port,omitempty"`
+	PSK             string      `json:"psk,omitempty"`
+	ShortID         string      `json:"short_id,omitempty"`
+	MultiUserAuth   bool        `json:"user_auth,omitempty"`
+	ServerStaticPub string      `json:"server_static_pub,omitempty"`
+	ServerCertPin   string      `json:"cert_pin,omitempty"`
+	ExitStaticPub   string      `json:"exit_static_pub,omitempty"`
+	ExitPSK         string      `json:"exit_psk,omitempty"`
+	SNI             string      `json:"sni,omitempty"`
+	AltSNIs         []string    `json:"alt_snis,omitempty"`
+	Carrier         CarrierMode `json:"carrier,omitempty"`
+	XHTTPPath       string      `json:"xhttp_path,omitempty"`
+	XHTTPDownHost   string      `json:"xhttp_down_host,omitempty"`
+	XHTTPDialIP     string      `json:"xhttp_dial_ip,omitempty"`
+}
+
+// ShareableConfig is the explicit allowlist of Config fields serialized by ToURI / ToURIWithOptions (§4.3).
+// Test-only switches (XHTTPInsecureSkipVerify, MailInsecurePlainTCP) are NEVER serialized, and MailPass
+// is excluded by default unless explicitly confirmed via URIEncodeOptions{IncludeMailPass: true}.
+type ShareableConfig struct {
+	Name              string                    `json:"name"`
+	ServerHost        string                    `json:"host"`
+	TCPPort           int                       `json:"tcp_port"`
+	QUICPort          int                       `json:"quic_port"`
+	RTCPort           int                       `json:"rtc_port"`
+	PSK               string                    `json:"psk"`
+	ServerStaticPub   string                    `json:"server_static_pub,omitempty"`
+	ServerCertPin     string                    `json:"cert_pin,omitempty"`
+	ShortID           string                    `json:"short_id,omitempty"`
+	MultiUserAuth     bool                      `json:"user_auth,omitempty"`
+	SNI               string                    `json:"sni"`
+	QUICSNI           string                    `json:"quic_sni"`
+	AltSNIs           []string                  `json:"alt_snis,omitempty"`
+	DonorAuto         bool                      `json:"donor_auto,omitempty"`
+	StealthProfile    string                    `json:"stealth_profile,omitempty"`
+	DesyncMode        string                    `json:"desync_mode,omitempty"`
+	OuterPQ           bool                      `json:"outer_pq,omitempty"`
+	Carrier           CarrierMode               `json:"carrier"`
+	SocksAddr         string                    `json:"socks_addr"`
+	HTTPAddr          string                    `json:"http_addr"`
+	UDPRelay          bool                      `json:"udp_relay"`
+	UDPFastPath       bool                      `json:"udp_fast_path,omitempty"`
+	UDPSidecarPort    int                       `json:"udp_sidecar_port,omitempty"`
+	UDPBulkPacingMbps int                       `json:"udp_bulk_mbps,omitempty"`
+	XHTTPPath         string                    `json:"xhttp_path,omitempty"`
+	XHTTPDownHost     string                    `json:"xhttp_down_host,omitempty"`
+	XHTTPDialIP       string                    `json:"xhttp_dial_ip,omitempty"`
+	MailProvider      string                    `json:"mail_provider,omitempty"`
+	MailIMAPAddr      string                    `json:"mail_imap_addr,omitempty"`
+	MailUser          string                    `json:"mail_user,omitempty"`
+	MailPass          string                    `json:"mail_pass,omitempty"`
+	MailFolder        string                    `json:"mail_folder,omitempty"`
+	MailChannel       string                    `json:"mail_channel,omitempty"`
+	MailWorkers       int                       `json:"mail_workers,omitempty"`
+	Endpoints         []ShareableEndpointConfig `json:"endpoints,omitempty"`
+	ExitStaticPub     string                    `json:"exit_static_pub,omitempty"`
+	ExitPSK           string                    `json:"exit_psk,omitempty"`
+	SplitTunnel       bool                      `json:"split_tunnel,omitempty"`
+	DirectDomains     []string                  `json:"direct_domains,omitempty"`
+	ProxyDomains      []string                  `json:"proxy_domains,omitempty"`
+	WATMPath          string                    `json:"watm_path,omitempty"`
+	VideoFPSPkt       int                       `json:"video_ppf,omitempty"`
+}
+
+func (c Config) toShareable(opts URIEncodeOptions) ShareableConfig {
+	sc := ShareableConfig{
+		Name:              c.Name,
+		ServerHost:        c.ServerHost,
+		TCPPort:           c.TCPPort,
+		QUICPort:          c.QUICPort,
+		RTCPort:           c.RTCPort,
+		PSK:               c.PSK,
+		ServerStaticPub:   c.ServerStaticPub,
+		ServerCertPin:     c.ServerCertPin,
+		ShortID:           c.ShortID,
+		MultiUserAuth:     c.MultiUserAuth,
+		SNI:               c.SNI,
+		QUICSNI:           c.QUICSNI,
+		AltSNIs:           c.AltSNIs,
+		DonorAuto:         c.DonorAuto,
+		StealthProfile:    NormalizeStealthProfile(c.StealthProfile),
+		DesyncMode:        NormalizeDesyncMode(c.DesyncMode),
+		OuterPQ:           c.OuterPQ,
+		Carrier:           c.Carrier,
+		SocksAddr:         c.SocksAddr,
+		HTTPAddr:          c.HTTPAddr,
+		UDPRelay:          c.UDPRelay,
+		UDPFastPath:       c.UDPFastPath,
+		UDPSidecarPort:    c.UDPSidecarPort,
+		UDPBulkPacingMbps: c.UDPBulkPacingMbps,
+		XHTTPPath:         c.XHTTPPath,
+		XHTTPDownHost:     c.XHTTPDownHost,
+		XHTTPDialIP:       c.XHTTPDialIP,
+		MailProvider:      c.MailProvider,
+		MailIMAPAddr:      c.MailIMAPAddr,
+		MailUser:          c.MailUser,
+		MailFolder:        c.MailFolder,
+		MailChannel:       c.MailChannel,
+		MailWorkers:       c.MailWorkers,
+		ExitStaticPub:     c.ExitStaticPub,
+		ExitPSK:           c.ExitPSK,
+		SplitTunnel:       c.SplitTunnel,
+		DirectDomains:     c.DirectDomains,
+		ProxyDomains:      c.ProxyDomains,
+		WATMPath:          c.WATMPath,
+		VideoFPSPkt:       c.VideoFPSPkt,
+	}
+	if opts.IncludeMailPass {
+		sc.MailPass = c.MailPass
+	}
+	if len(c.Endpoints) > 0 {
+		sc.Endpoints = make([]ShareableEndpointConfig, 0, len(c.Endpoints))
+		for _, ep := range c.Endpoints {
+			sc.Endpoints = append(sc.Endpoints, ShareableEndpointConfig{
+				Name:            ep.Name,
+				Tier:            ep.Tier,
+				Priority:        ep.Priority,
+				ServerHost:      ep.ServerHost,
+				TCPPort:         ep.TCPPort,
+				UDPPort:         ep.UDPPort,
+				PSK:             ep.PSK,
+				ShortID:         ep.ShortID,
+				MultiUserAuth:   ep.MultiUserAuth,
+				ServerStaticPub: ep.ServerStaticPub,
+				ServerCertPin:   ep.ServerCertPin,
+				ExitStaticPub:   ep.ExitStaticPub,
+				ExitPSK:         ep.ExitPSK,
+				SNI:             ep.SNI,
+				AltSNIs:         ep.AltSNIs,
+				Carrier:         ep.Carrier,
+				XHTTPPath:       ep.XHTTPPath,
+				XHTTPDownHost:   ep.XHTTPDownHost,
+				XHTTPDialIP:     ep.XHTTPDialIP,
+			})
+		}
+	}
+	return sc
+}
+
 // ToURI encodes Config into a portable `aether://<base64url>[?spub=...&certpin=...&stealth=...]` shareable link.
+// Strips MailPass and test-only transport flags via ShareableConfig allowlist (§4.3).
 func (c Config) ToURI() string {
+	return c.ToURIWithOptions(URIEncodeOptions{})
+}
+
+// ToURIWithOptions encodes Config using ShareableConfig, optionally embedding MailPass when explicitly confirmed.
+func (c Config) ToURIWithOptions(opts URIEncodeOptions) string {
 	c.StealthProfile = NormalizeStealthProfile(c.StealthProfile)
 	c.DesyncMode = NormalizeDesyncMode(c.DesyncMode)
-	b, _ := json.Marshal(c)
+	b, _ := json.Marshal(c.toShareable(opts))
 	out := "aether://" + base64.RawURLEncoding.EncodeToString(b)
 	q := url.Values{}
 	if strings.TrimSpace(c.ServerStaticPub) != "" {
@@ -607,6 +771,26 @@ func ParseURI(raw string) (Config, error) {
 	} else {
 		if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
 			return Config{}, fmt.Errorf("invalid config json: %w", err)
+		}
+	}
+
+	// §4.3 Fail-closed rejection of test-only transport-weakening switches in URI/JSON imports.
+	if cfg.XHTTPInsecureSkipVerify {
+		return Config{}, fmt.Errorf("%w: xhttp_insecure_test is forbidden in imported configs", ErrTestOnlyConfigRejected)
+	}
+	if cfg.MailInsecurePlainTCP {
+		return Config{}, fmt.Errorf("%w: mail_plain_test is forbidden in imported configs", ErrTestOnlyConfigRejected)
+	}
+	for i, ep := range cfg.Endpoints {
+		if ep.XHTTPInsecureSkipVerify {
+			return Config{}, fmt.Errorf("%w: endpoints[%d].xhttp_insecure_test is forbidden in imported configs", ErrTestOnlyConfigRejected, i)
+		}
+	}
+	if len(query) > 0 {
+		for _, badParam := range []string{"xhttp_insecure_test", "mail_plain_test"} {
+			if v := strings.TrimSpace(query.Get(badParam)); v != "" && v != "0" && !strings.EqualFold(v, "false") {
+				return Config{}, fmt.Errorf("%w: query parameter %s is forbidden", ErrTestOnlyConfigRejected, badParam)
+			}
 		}
 	}
 

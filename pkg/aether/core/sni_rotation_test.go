@@ -2,11 +2,13 @@ package core
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"testing"
 	"time"
 
 	"proto-lab/pkg/aether/reality"
+	"proto-lab/pkg/aether/users"
 )
 
 func TestSNITimeoutAutoRotationAndLegacyDefaultPoolFallback(t *testing.T) {
@@ -99,57 +101,140 @@ func TestR7BlockAMolePerUserSNISubsetAndEpochRotation(t *testing.T) {
 	cfgA.ShortID = "1122334455667788"
 	cfgA.MultiUserAuth = true
 
-	// 1. Single-donor config (empty AltSNIs & manifest): MUST preserve explicit cfg.SNI at [0]
-	//    while still permuting the fallback tail per-user.
+	// 1. Single-donor multi-user config (empty AltSNIs & manifest): MUST NOT auto-expand
+	//    the public 28-donor DefaultDonors pool behind a multi-user config (§4.1).
 	singleA := engA.dialSNICandidates(cfgA)
-	if len(singleA) < 20 || singleA[0] != "github.com" {
-		t.Fatalf("single-donor multi-user config must keep cfg.SNI at [0], got %v", singleA[:min(3, len(singleA))])
+	if len(singleA) != 1 || singleA[0] != "github.com" {
+		t.Fatalf("single-donor multi-user config must keep strictly [github.com], got %v", singleA)
 	}
 
-	// 2. Multi-donor pool (AltSNIs populated from server/manifest): full per-user/per-epoch Block-A-Mole ordering.
-	cfgA.AltSNIs = reality.NormalizeSNIPool(reality.DefaultDonors)
-	engB := NewClientEngine()
-	cfgB := cfgA
-	cfgB.ShortID = "aabbccddeeff0011"
+	// 2. Multi-donor pool via BuildUserURI -> ParseURI -> dialSNICandidates (§4.1):
+	//    Each user's URI and client candidate list MUST contain strictly their k=8 R7 subset (never all 28!).
+	recA := users.Record{ID: "1122334455667788", Label: "alice", Secret: "deadbeefcafebabe0123456789abcdef0123456789abcdef", Enabled: true}
+	recB := users.Record{ID: "aabbccddeeff0011", Label: "bob", Secret: "cafebabedeadbeef0123456789abcdef0123456789abcdef", Enabled: true}
+	opts := UserURIOptions{
+		PublicHost: "127.0.0.1",
+		TCPPort:    443,
+		DonorPool:  reality.DefaultDonors,
+		Epoch:      0,
+	}
+	uriA := BuildUserURI(recA, opts)
+	uriB := BuildUserURI(recB, opts)
+	parsedA, err := ParseURI(uriA)
+	if err != nil {
+		t.Fatalf("ParseURI(uriA): %v", err)
+	}
+	parsedB, err := ParseURI(uriB)
+	if err != nil {
+		t.Fatalf("ParseURI(uriB): %v", err)
+	}
+	if totalA := 1 + len(parsedA.AltSNIs); totalA != reality.DefaultUserSNISubsetSize {
+		t.Fatalf("§4.1 regression: user A URI emitted %d SNIs (want strictly %d)", totalA, reality.DefaultUserSNISubsetSize)
+	}
+	if totalB := 1 + len(parsedB.AltSNIs); totalB != reality.DefaultUserSNISubsetSize {
+		t.Fatalf("§4.1 regression: user B URI emitted %d SNIs (want strictly %d)", totalB, reality.DefaultUserSNISubsetSize)
+	}
 
-	candsA := engA.dialSNICandidates(cfgA)
-	candsB := engB.dialSNICandidates(cfgB)
-	if len(candsA) < 20 || len(candsA) != len(candsB) {
-		t.Fatalf("expected full fallback pool (>=20 SNIs) for both users, got A=%d B=%d", len(candsA), len(candsB))
+	engB := NewClientEngine()
+	candsA := engA.dialSNICandidates(parsedA)
+	candsB := engB.dialSNICandidates(parsedB)
+	if len(candsA) != reality.DefaultUserSNISubsetSize || len(candsB) != reality.DefaultUserSNISubsetSize {
+		t.Fatalf("§4.1 regression: dialSNICandidates must stay strictly bounded to k=%d, got A=%d B=%d",
+			reality.DefaultUserSNISubsetSize, len(candsA), len(candsB))
 	}
 	samePrefix := true
-	for i := 0; i < 8; i++ {
+	for i := range candsA {
 		if candsA[i] != candsB[i] {
 			samePrefix = false
 			break
 		}
 	}
 	if samePrefix {
-		t.Fatalf("R7 Block-A-Mole: distinct users received identical primary 8-SNI subset: %v", candsA[:8])
+		t.Fatalf("R7 Block-A-Mole: distinct users received identical 8-SNI subset: %v", candsA)
 	}
-	if got := engA.currentDialSNI(cfgA); got != candsA[0] {
+	if got := engA.currentDialSNI(parsedA); got != candsA[0] {
 		t.Fatalf("expected currentDialSNI to use user A's epoch primary %q, got %q", candsA[0], got)
 	}
 
-	// Advancing manifest epoch rotates user A's SNI order deterministically.
-	fm := NewFailoverManager(cfgA)
+	// 3. Advancing SignedServerStatement manifest epoch rotates user A's k=8 subset deterministically
+	//    without ever expanding past k=8.
+	fm := NewFailoverManager(parsedA)
 	fm.mu.Lock()
 	fm.manifestEpoch = 2
+	fm.manifestAltSNIs = reality.NormalizeSNIPool(reality.DefaultDonors)
 	fm.mu.Unlock()
 	engA.failoverMgr.Store(fm)
-	candsAEp2 := engA.dialSNICandidates(cfgA)
+	candsAEp2 := engA.dialSNICandidates(parsedA)
+	if len(candsAEp2) != reality.DefaultUserSNISubsetSize {
+		t.Fatalf("§4.1 manifest epoch rotation must stay strictly k=%d, got %d", reality.DefaultUserSNISubsetSize, len(candsAEp2))
+	}
 	sameEp := true
-	for i := 0; i < 8; i++ {
+	for i := range candsA {
 		if candsA[i] != candsAEp2[i] {
 			sameEp = false
 			break
 		}
 	}
 	if sameEp {
-		t.Fatalf("R7 epoch rotation 0->2 did not rotate user A's SNI subset: %v", candsAEp2[:8])
+		t.Fatalf("R7 epoch rotation 0->2 did not rotate user A's SNI subset: %v", candsAEp2)
 	}
-	t.Logf("PASS R7 Core wiring: userA ep0=%v -> ep2=%v vs userB ep0=%v (full fallback=%d SNIs)",
-		candsA[:3], candsAEp2[:3], candsB[:3], len(candsA))
+
+	// 4. End-to-end R7 Block-A-Mole simulation using REAL BuildUserURI + ParseURI + dialSNICandidates
+	//    across 200 users against a 28-donor private pool (§4.1 item 3).
+	privatePool := make([]string, 28)
+	for i := range privatePool {
+		privatePool[i] = fmt.Sprintf("donor-%02d.private.example:443", i+1)
+	}
+	const nUsers = 200
+	userLists := make([][]string, nUsers)
+	for i := 0; i < nUsers; i++ {
+		rec := users.Record{
+			ID:      fmt.Sprintf("a37e00000000%04x", i+1),
+			Label:   fmt.Sprintf("u%d", i),
+			Secret:  fmt.Sprintf("secret-%04d-0123456789abcdef0123456789abcdef", i),
+			Enabled: true,
+		}
+		u := BuildUserURI(rec, UserURIOptions{
+			PublicHost: "203.0.113.10",
+			TCPPort:    443,
+			DonorPool:  privatePool,
+			Epoch:      1,
+		})
+		pc, perr := ParseURI(u)
+		if perr != nil {
+			t.Fatalf("sim ParseURI user %d: %v", i, perr)
+		}
+		eng := NewClientEngine()
+		list := eng.dialSNICandidates(pc)
+		if len(list) != reality.DefaultUserSNISubsetSize {
+			t.Fatalf("sim user %d got %d candidates (want %d)", i, len(list), reality.DefaultUserSNISubsetSize)
+		}
+		userLists[i] = list
+	}
+	// Compromise user 0: censor blocks EVERY SNI present in user 0's real URI & dial candidate list.
+	blocked := make(map[string]bool, len(userLists[0]))
+	for _, s := range userLists[0] {
+		blocked[s] = true
+	}
+	if len(blocked) != reality.DefaultUserSNISubsetSize {
+		t.Fatalf("1 compromised user exposed %d SNIs (want %d)", len(blocked), reality.DefaultUserSNISubsetSize)
+	}
+	surviving := 0
+	for i := 1; i < nUsers; i++ {
+		for _, s := range userLists[i] {
+			if !blocked[s] {
+				surviving++
+				break
+			}
+		}
+	}
+	survivalPct := 100.0 * float64(surviving) / float64(nUsers-1)
+	if survivalPct < 100.0 {
+		t.Fatalf("real URI+client R7 simulation: m=1 survival=%.1f%% (want 100%%)", survivalPct)
+	}
+	t.Logf("PASS R7 real BuildUserURI+ParseURI+dialSNICandidates sim (N=%d, pool=%d, k=%d): m=1 exposed=%d/%d (%.1f%%), honest_survival=%.1f%%",
+		nUsers, len(privatePool), reality.DefaultUserSNISubsetSize, len(blocked), len(privatePool),
+		100.0*float64(len(blocked))/float64(len(privatePool)), survivalPct)
 }
 
 func TestFragmentedClientHelloTimeoutAutoRevertsToSingleSegment(t *testing.T) {
