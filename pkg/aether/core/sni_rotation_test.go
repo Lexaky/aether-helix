@@ -151,3 +151,64 @@ func TestR7BlockAMolePerUserSNISubsetAndEpochRotation(t *testing.T) {
 	t.Logf("PASS R7 Core wiring: userA ep0=%v -> ep2=%v vs userB ep0=%v (full fallback=%d SNIs)",
 		candsA[:3], candsAEp2[:3], candsB[:3], len(candsA))
 }
+
+func TestFragmentedClientHelloTimeoutAutoRevertsToSingleSegment(t *testing.T) {
+	eng := NewClientEngine()
+	cfg := DefaultConfig("127.0.0.1", "deadbeefcafebabe0123456789abcdef0123456789abcdef")
+	cfg.SNI = "en.wikipedia.org"
+	cfg.AltSNIs = []string{"github.com", "www.figma.com", "www.kubernetes.io"}
+	eng.mu.Lock()
+	eng.cfg = cfg
+	eng.mu.Unlock()
+
+	// 1. Simulate torst EOF -> desyncLevel=1 (tlsrec_soft, 3-4 TCP segments).
+	eng.handleFastTorstEscalation(context.DeadlineExceeded)
+	if eng.CurrentDesyncMode() != reality.DesyncTLSRecSoft {
+		t.Fatalf("expected tlsrec_soft after first torst, got %q", eng.CurrentDesyncMode())
+	}
+
+	// 2. Two consecutive dial timeouts while fragmented (TSPU drops trailing segments)
+	//    MUST immediately revert desyncLevel -> 0 (DesyncNone), clear poisoned SNI cooldowns,
+	//    and suppress re-fragmentation!
+	rOpts := reality.DialOptions{DesyncMode: reality.DesyncTLSRecSoft, DisableOuterPQ: true}
+	eng.onRealityDialTimeout(cfg, "en.wikipedia.org", rOpts, context.DeadlineExceeded)
+	if eng.CurrentDesyncMode() != reality.DesyncTLSRecSoft {
+		t.Fatalf("expected single timeout to stay on tlsrec_soft before 2-strike revert, got %q", eng.CurrentDesyncMode())
+	}
+	eng.onRealityDialTimeout(cfg, "github.com", rOpts, context.DeadlineExceeded)
+	if eng.CurrentDesyncMode() != reality.DesyncNone {
+		t.Fatalf("expected 2 consecutive fragmented timeouts to revert to DesyncNone, got %q", eng.CurrentDesyncMode())
+	}
+	if eng.desyncSuppressedUntil.Load() <= time.Now().Unix() {
+		t.Fatal("expected desyncSuppressedUntil to be active after fragmentation timeout revert")
+	}
+	eng.desyncMu.Lock()
+	cooldownCount := len(eng.sniCooldown)
+	eng.desyncMu.Unlock()
+	if cooldownCount != 0 {
+		t.Fatalf("expected poisoned SNI cooldowns to be cleared on fragmentation revert, got %d", cooldownCount)
+	}
+
+	// 3. Subsequent torst / StallBreaker while fragmentation is suppressed MUST stay on 1-segment
+	//    DesyncNone and rotate SNI directly instead of re-entering the fragmentation death spiral!
+	beforeSNI := eng.currentDialSNI(cfg)
+	eng.handleFastTorstEscalation(context.DeadlineExceeded)
+	if eng.CurrentDesyncMode() != reality.DesyncNone {
+		t.Fatalf("torst while suppressed must stay on DesyncNone, got %q", eng.CurrentDesyncMode())
+	}
+	if afterSNI := eng.currentDialSNI(cfg); afterSNI == beforeSNI {
+		t.Fatalf("torst while suppressed must rotate SNI past %q", beforeSNI)
+	}
+	eng.handleStallEscalation(7, "direct", 24000, 4096, 8192, true)
+	if eng.CurrentDesyncMode() != reality.DesyncNone {
+		t.Fatalf("StallBreaker while suppressed must stay on DesyncNone, got %q", eng.CurrentDesyncMode())
+	}
+
+	// 4. NotifyNetworkChange (Wi-Fi <-> LTE roaming) must clear suppression, desyncLevel, and OuterPQ fallback.
+	eng.forceClassicOuterPQ.Store(true)
+	eng.NotifyNetworkChange()
+	if eng.desyncSuppressedUntil.Load() != 0 || eng.forceClassicOuterPQ.Load() || eng.CurrentDesyncMode() != reality.DesyncNone {
+		t.Fatalf("NotifyNetworkChange did not reset state cleanly: supp=%d classic=%v mode=%q",
+			eng.desyncSuppressedUntil.Load(), eng.forceClassicOuterPQ.Load(), eng.CurrentDesyncMode())
+	}
+}

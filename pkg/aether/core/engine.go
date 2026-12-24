@@ -143,6 +143,8 @@ type ClientEngine struct {
 	udpAttachActive        atomic.Bool
 	forceClassicOuterPQ    atomic.Bool
 	pqTimeoutStreak        atomic.Int32
+	desyncTimeoutStreak    atomic.Int32
+	desyncSuppressedUntil  atomic.Int64
 	lastConnectErr         string
 
 	// Telemetry
@@ -534,6 +536,7 @@ func (e *ClientEngine) markSNICooldownLocked(sni string, d time.Duration) {
 
 func (e *ClientEngine) onHealthyRealityDial(cfg Config) {
 	e.pqTimeoutStreak.Store(0)
+	e.desyncTimeoutStreak.Store(0)
 	base := initialDesyncLevel(cfg.DesyncMode)
 	cur := e.desyncLevel.Load()
 	if cur <= base {
@@ -661,6 +664,18 @@ func (e *ClientEngine) handleFastTorstEscalation(dialErr error) {
 	e.desyncMu.Lock()
 	e.stallEscalations.Add(1)
 	e.lastDesyncEscalateUnix.Store(time.Now().Unix())
+	// v8.2.7: If this ISP/TSPU recently dropped fragmented ClientHellos, keep 1-segment DesyncNone
+	// and rotate SNI directly instead of re-entering a fragmentation death spiral.
+	if initialDesyncLevel(cfg.DesyncMode) == 0 && time.Now().Unix() < e.desyncSuppressedUntil.Load() {
+		e.desyncLevel.Store(0)
+		e.markSNICooldownLocked(prevSNI, 2*time.Minute)
+		e.activeSNIIdx.Add(1)
+		e.desyncMu.Unlock()
+		nextSNI := e.currentDialSNI(cfg)
+		e.Logf("Fast torst (fragmentation suppressed): ClientHello RST/EOF -> keeping 1-segment DesyncNone, rotating SNI %s -> %s (err=%v)",
+			prevSNI, nextSNI, dialErr)
+		return
+	}
 	prev := e.desyncLevel.Load()
 	var next int32
 	switch {
@@ -826,7 +841,17 @@ func (e *ClientEngine) handleStallEscalation(legID uint64, carrier string, txByt
 	e.stallEscalations.Add(1)
 	e.lastDesyncEscalateUnix.Store(nowSec)
 	var next int32
-	if prev < 2 {
+	// v8.2.7: When fragmentation is suppressed (ISP drops multi-segment ClientHellos), rotate SNI
+	// while keeping clean 1-segment ClientHellos (desyncLevel=0) instead of re-fragmenting.
+	if initialDesyncLevel(cfg.DesyncMode) == 0 && nowSec < e.desyncSuppressedUntil.Load() {
+		next = 0
+		e.desyncLevel.Store(0)
+		e.markSNICooldownLocked(prevSNI, 2*time.Minute)
+		e.activeSNIIdx.Add(1)
+		if burstCount >= 3 {
+			e.lastIPCurtainRotateUnix = nowSec
+		}
+	} else if prev < 2 {
 		next = 2
 		e.desyncLevel.Store(2)
 	} else {
@@ -974,7 +999,7 @@ func (e *ClientEngine) Status() EngineStatus {
 	}
 
 	return EngineStatus{
-		Version:           "8.2.6",
+		Version:           "8.2.7",
 		LastConnectErr:    lastConnErr,
 		Running:           running,
 		ActiveCarrier:     ac,
@@ -1204,6 +1229,11 @@ func (e *ClientEngine) Start(cfg Config) error {
 	e.activeSNIIdx.Store(0)
 	e.forceClassicOuterPQ.Store(false)
 	e.pqTimeoutStreak.Store(0)
+	e.desyncTimeoutStreak.Store(0)
+	e.desyncSuppressedUntil.Store(0)
+	e.desyncMu.Lock()
+	e.sniCooldown = nil
+	e.desyncMu.Unlock()
 	e.udpRelayEnabled.Store(cfg.UDPRelay)
 
 	e.mu.Lock()
@@ -1464,6 +1494,72 @@ func (e *ClientEngine) stopLocked() {
 	}
 }
 
+func (e *ClientEngine) onRealityDialTimeout(cfg Config, sni string, rOpts reality.DialOptions, dialErr error) {
+	// Always rotate past a timed-out/blackholed SNI first.
+	e.handleSNITimeoutRotation(sni, dialErr)
+
+	// v8.2.7 Fragmentation Death-Spiral Breaker: RU ISP TSPU middleboxes drop trailing TCP
+	// segments of fragmented ClientHellos (observed as incomplete peeked_bytes on VPS). If 2
+	// consecutive dials time out while auto-desync is active (desyncLevel > 0), revert to clean
+	// 1-segment DesyncNone immediately, clear cooldowns on SNIs that failed only while fragmented,
+	// and suppress auto-fragmentation for 10 minutes on this network.
+	if rOpts.DesyncMode != reality.DesyncNone && initialDesyncLevel(cfg.DesyncMode) == 0 {
+		streak := e.desyncTimeoutStreak.Add(1)
+		if streak >= 2 {
+			e.desyncMu.Lock()
+			wasLevel := e.desyncLevel.Swap(0)
+			e.desyncTimeoutStreak.Store(0)
+			e.desyncSuppressedUntil.Store(time.Now().Add(10 * time.Minute).Unix())
+			e.sniCooldown = nil
+			e.desyncMu.Unlock()
+			if wasLevel > 0 {
+				e.Logf("Fragmented ClientHello (%s) timed out %dx (possible TSPU multi-segment drop) -> reverting to 1-segment DesyncNone and suppressing fragmentation for 10m",
+					rOpts.DesyncMode, streak)
+				if e.Diag != nil {
+					e.Diag.Record(diag.Event{
+						Level:   "warn",
+						Carrier: "helix",
+						Kind:    "desync_fallback_single_seg",
+						Error:   dialErr.Error(),
+						Detail: map[string]any{
+							"prev_desync_mode":  rOpts.DesyncMode,
+							"prev_desync_level": wasLevel,
+							"timeout_streak":    streak,
+							"sni":               sni,
+						},
+					})
+				}
+			}
+		}
+	}
+
+	// If opt-in OuterPQ (2-segment ~1750B ClientHello) is enabled and times out twice (or on a
+	// single-SNI server), fall back to 1-segment Chrome X25519 while keeping inner HLX9 ML-KEM-768.
+	if !rOpts.DisableOuterPQ {
+		streak := e.pqTimeoutStreak.Add(1)
+		if streak >= 2 || len(e.dialSNICandidates(cfg)) <= 1 {
+			if e.forceClassicOuterPQ.CompareAndSwap(false, true) {
+				e.desyncMu.Lock()
+				e.sniCooldown = nil
+				e.desyncMu.Unlock()
+				e.Logf("Outer PQ ClientHello timed out %dx (%v); switching to 1-segment Chrome X25519 + inner HLX9 ML-KEM-768", streak, dialErr)
+				if col := e.getTelemetry(); col != nil {
+					pq := false
+					col.RecordEvent(telemetry.DPIEvent{
+						Kind:       "pq_fallback_classical",
+						Carrier:    "helix",
+						SNI:        sni,
+						DesyncMode: rOpts.DesyncMode,
+						OuterPQ:    &pq,
+						ErrClass:   diag.ClassifyError(dialErr),
+						Error:      dialErr.Error(),
+					})
+				}
+			}
+		}
+	}
+}
+
 func (e *ClientEngine) dialRealityConn(ctx context.Context, cfg Config, addr, sni string, direct bool) (net.Conn, error) {
 	rOpts, err := e.buildRealityDialOptions(cfg)
 	if err != nil {
@@ -1476,29 +1572,7 @@ func (e *ClientEngine) dialRealityConn(ctx context.Context, cfg Config, addr, sn
 		if ctx.Err() == nil && reality.IsClientHelloRSTOrEOF(err) {
 			e.handleFastTorstEscalation(err)
 		} else if isDialTimeoutErr(err) {
-			// Always rotate past a timed-out/blackholed SNI first so a single blocked SNI never
-			// stalls retries or permanently disables OuterPQ across the entire healthy SNI pool!
-			e.handleSNITimeoutRotation(sni, err)
-			if !rOpts.DisableOuterPQ {
-				streak := e.pqTimeoutStreak.Add(1)
-				if streak >= 2 || len(e.dialSNICandidates(cfg)) <= 1 {
-					if e.forceClassicOuterPQ.CompareAndSwap(false, true) {
-						e.Logf("Outer PQ ClientHello timed out %dx (%v); switching to 1-segment Chrome X25519 + inner HLX9 ML-KEM-768", streak, err)
-						if col := e.getTelemetry(); col != nil {
-							pq := false
-							col.RecordEvent(telemetry.DPIEvent{
-								Kind:       "pq_fallback_classical",
-								Carrier:    "helix",
-								SNI:        sni,
-								DesyncMode: rOpts.DesyncMode,
-								OuterPQ:    &pq,
-								ErrClass:   diag.ClassifyError(err),
-								Error:      err.Error(),
-							})
-						}
-					}
-				}
-			}
+			e.onRealityDialTimeout(cfg, sni, rOpts, err)
 		}
 	}
 	return conn, err
@@ -1553,9 +1627,11 @@ func (e *ClientEngine) dialSingleHelixCarrier(ctx context.Context, cfg Config, c
 		if derr != nil {
 			if ctx.Err() == nil && reality.IsClientHelloRSTOrEOF(derr) {
 				e.handleFastTorstEscalation(derr)
-			} else if isDialTimeoutErr(derr) && rOpts.DisableOuterPQ {
-				e.handleSNITimeoutRotation(sni, derr)
+			} else if isDialTimeoutErr(derr) {
+				e.onRealityDialTimeout(cfg, sni, rOpts, derr)
 			}
+		} else {
+			e.onHealthyRealityDial(cfg)
 		}
 		return conn, derr
 	}
@@ -1819,6 +1895,10 @@ func (e *ClientEngine) NotifyNetworkChange() {
 	e.desyncMu.Lock()
 	e.desyncLevel.Store(initialDesyncLevel(cfg.DesyncMode))
 	e.activeSNIIdx.Store(0)
+	e.forceClassicOuterPQ.Store(false)
+	e.pqTimeoutStreak.Store(0)
+	e.desyncTimeoutStreak.Store(0)
+	e.desyncSuppressedUntil.Store(0)
 	e.curtainBurstCount = 0
 	e.curtainBurstStartUnix = 0
 	e.lastIPCurtainRotateUnix = 0

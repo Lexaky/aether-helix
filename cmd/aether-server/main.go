@@ -64,10 +64,7 @@ func defaultIdentityKeyPath() string {
 }
 
 func defaultTelemetryDir() string {
-	if runtime.GOOS == "windows" {
-		return ""
-	}
-	return "/var/log/aether/telemetry"
+	return ""
 }
 
 func defaultUsersFilePath() string {
@@ -350,8 +347,8 @@ func main() {
 	upstreamCertPin := flag.String("upstream-certpin", "", "Bridge mode only (ZTB v2): foreign Exit server SHA-256 certpin")
 	bridgeJitterMs := flag.Int("bridge-jitter-ms", 8, "Bridge mode only: max MUFFLER cross-hop decorrelation jitter in ms (-1 to disable)")
 	videoPPF := flag.Int("video-ppf", 5, "Obscura-FEC packets per 33ms video frame (5 = ~135 KB/s)")
-	diagLog := flag.String("diag-log", "/var/log/aether/server_diag.jsonl", "Rotating JSONL diagnostics log path (empty to disable)")
-	telemetryDir := flag.String("telemetry-dir", defaultTelemetryDir(), "Stage-3 R0 rotating JSONL field telemetry directory (empty to disable)")
+	diagLog := flag.String("diag-log", "", "Optional rotating JSONL diagnostics log path (empty = disabled by default)")
+	telemetryDir := flag.String("telemetry-dir", defaultTelemetryDir(), "Optional Stage-3 R0 rotating JSONL field telemetry directory (empty = disabled by default)")
 	analyzeFile := flag.String("analyze", "", "Offline analyzer mode: parse a server/client JSONL log file and print diagnostic summary")
 	flag.Parse()
 
@@ -529,7 +526,7 @@ func main() {
 	cliCfg.VideoFPSPkt = *videoPPF
 
 	fmt.Println("==================================================================")
-	fmt.Println("AETHER-HELIX v8.2.6 CLIENT CONFIG URI (paste into Windows PC or Android App):")
+	fmt.Println("AETHER-HELIX v8.2.7 CLIENT CONFIG URI (paste into Windows PC or Android App):")
 	fmt.Println(cliCfg.ToURI())
 	fmt.Println("==================================================================")
 

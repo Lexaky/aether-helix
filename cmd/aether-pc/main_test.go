@@ -122,7 +122,7 @@ func TestTUIModelNavigationRenderingAndSettings(t *testing.T) {
 			next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(tabKey)})
 			m = next.(tuiModel)
 			view := m.View()
-			if !strings.Contains(view, "AETHER-HELIX v8.2.6") {
+			if !strings.Contains(view, "AETHER-HELIX v8.2.7") {
 				t.Fatalf("tab %s missing title header", tabKey)
 			}
 			if strings.Contains(view, "super-secret-psk-value-do-not-leak") {

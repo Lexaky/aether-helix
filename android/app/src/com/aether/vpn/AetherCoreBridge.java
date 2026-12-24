@@ -177,7 +177,6 @@ public final class AetherCoreBridge {
             String apiSock = getApiSockPath(ctx);
             String tunSock = getTunSockPath(ctx);
             String cronetSock = getCronetSockPath(ctx);
-            String telemetryDir = getTelemetryDirPath(ctx);
 
             // Start native Android 14+ Cronet bridge inside :vpn before core connects.
             if (CronetCarrier.isNativeCronetAvailable()) {
@@ -189,8 +188,7 @@ public final class AetherCoreBridge {
                     bin,
                     "-api-sock", apiSock,
                     "-tun-sock", tunSock,
-                    "-cronet-sock", cronetSock,
-                    "-telemetry-dir", telemetryDir
+                    "-cronet-sock", cronetSock
             );
             pb.environment().put("AETHER_API_TOKEN", token);
             pb.environment().put("GOMEMLIMIT", "48MiB");

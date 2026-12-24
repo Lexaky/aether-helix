@@ -165,7 +165,7 @@ type SpecTestVectors struct {
 func computeSpecTestVectors(t *testing.T) SpecTestVectors {
 	t.Helper()
 	var v SpecTestVectors
-	v.SpecVersion = "Aether-Helix-v8.2.6"
+	v.SpecVersion = "Aether-Helix-v8.2.7"
 
 	// 1. PSK derivation
 	const pskStr = "aether-helix-spec-vector-psk-2026"

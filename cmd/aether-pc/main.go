@@ -461,14 +461,15 @@ func (a *AppState) Shutdown() {
 func main() {
 	uriFlag := flag.String("uri", "", "Импортировать aether:// URI и сразу подключиться")
 	cfgFile := flag.String("config", "", "Путь к aether-config.json (по умолчанию рядом с exe)")
-	telemetryDirFlag := flag.String("telemetry-dir", "auto", "Папка R0-сборщика полевых трасс ('auto' = <dir>/telemetry, 'off' = выкл)")
+	telemetryDirFlag := flag.String("telemetry-dir", "off", "Папка R0-сборщика полевых трасс ('off' = выкл по умолчанию, 'auto' = <dir>/telemetry)")
+	diagLogFlag := flag.String("diag-log", "", "Опциональный JSONL-файл диагностики на диске (пусто = только в памяти, без записи на диск)")
 	autoConnect := flag.Bool("connect", false, "Автоматически подключиться при старте")
 	enableTun := flag.Bool("tun", false, "Включить Windows L3 TUN при старте (требуются права Администратора)")
 	enableSysProxy := flag.Bool("sysproxy", false, "Включить Windows System Proxy при старте")
 	headless := flag.Bool("headless", false, "Запуск без TUI (фоновый консольный режим)")
 	flag.Parse()
 
-	initWindowsConsole("Aether-Helix v8.2.6 — Stealth Client")
+	initWindowsConsole("Aether-Helix v8.2.7 — Stealth Client")
 
 	exePath, _ := os.Executable()
 	cfgPath := *cfgFile
@@ -476,7 +477,7 @@ func main() {
 		cfgPath = filepath.Join(filepath.Dir(exePath), "aether-config.json")
 	}
 
-	diagPath := filepath.Join(filepath.Dir(cfgPath), "aether-pc-diag.jsonl")
+	diagPath := strings.TrimSpace(*diagLogFlag)
 	eng := core.NewClientEngineWithDiag(diagPath)
 	telDir := strings.TrimSpace(*telemetryDirFlag)
 	if strings.EqualFold(telDir, "auto") {
@@ -543,7 +544,7 @@ func main() {
 			log.Println(startupNotice)
 		}
 		c := app.Config()
-		log.Printf("Aether-Helix v8.2.6 headless | server=%s:%d | SOCKS5=%s | HTTP=%s | TUN=%v | Split=%v | UDP=%v",
+		log.Printf("Aether-Helix v8.2.7 headless | server=%s:%d | SOCKS5=%s | HTTP=%s | TUN=%v | Split=%v | UDP=%v",
 			c.ServerHost, c.TCPPort, c.SocksAddr, c.HTTPAddr, app.tun().Active(), c.SplitTunnel, c.UDPRelay)
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)

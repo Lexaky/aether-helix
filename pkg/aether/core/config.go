@@ -158,7 +158,7 @@ type Config struct {
 	DonorAuto       bool        `json:"donor_auto,omitempty"`        // Enable automatic nearby TLS 1.3+H2 donor selection
 	StealthProfile  string      `json:"stealth_profile,omitempty"`   // "balanced" (default) | "daita-max"
 	DesyncMode      string      `json:"desync_mode,omitempty"`       // ""/"auto" (default) | "tlsrec_soft" | "tlsrec"
-	OuterPQ         bool        `json:"outer_pq"`                    // Outer X25519MLKEM768 ClientHello (~1750B Chrome 133 parity; default true in v8.2.6 with automatic classical X25519 fallback on first dial timeout)
+	OuterPQ         bool        `json:"outer_pq,omitempty"`          // Optional outer X25519MLKEM768 ClientHello (~1750B, 2 TCP segments; default false in v8.2.7 because RU ISP TSPU drops 2-segment ClientHellos — inner HLX9/HLXA + SPQR v2 already provide full ML-KEM-768 PQ confidentiality in a 1-segment ClientHello)
 	Carrier         CarrierMode `json:"carrier"`                     // auto | helix | anytls | obscura | huma | masque
 	SocksAddr       string      `json:"socks_addr"`                  // Local SOCKS5 listen address (default 127.0.0.1:10808)
 	HTTPAddr        string      `json:"http_addr"`                   // Local HTTP CONNECT proxy address (default 127.0.0.1:10809)
@@ -200,7 +200,7 @@ func DefaultConfig(host, psk string) Config {
 		SNI:            sni,
 		QUICSNI:        sni,
 		StealthProfile: StealthBalanced,
-		OuterPQ:        true,
+		OuterPQ:        false,
 		Carrier:        CarrierAuto,
 		SocksAddr:      "127.0.0.1:10808",
 		HTTPAddr:       "127.0.0.1:10809",
@@ -552,9 +552,10 @@ func ParseURI(raw string) (Config, error) {
 	}
 
 	var (
-		// Default UDPRelay and OuterPQ to true when omitted from legacy JSON or URL-style URIs;
-		// explicit `"udp_relay": false` / `?udp=0` or `"outer_pq": false` / `?outer_pq=0` overrides to false.
-		cfg   = Config{UDPRelay: true, OuterPQ: true}
+		// Default UDPRelay to true and OuterPQ to false when omitted from legacy JSON or URL-style URIs
+		// (1-segment ~550B outer Chrome 133 ClientHello avoids TSPU multi-segment ClientHello drops while
+		// inner HLX9/HLXA + SPQR v2 retain full ML-KEM-768 PQ security); explicit outer_pq=1/true enables it.
+		cfg   = Config{UDPRelay: true}
 		query url.Values
 	)
 

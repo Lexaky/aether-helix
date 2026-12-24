@@ -1,6 +1,6 @@
-# Aether-Helix v8.2.6 (`proto-lab`)
+# Aether-Helix v8.2.7 (`proto-lab`)
 
-Исследовательский и личный крипто-транспортный стек обхода сигнатурного DPI и активного пробинга (**Reality TLS 1.3 (OuterPQ default + R7 Block-A-Mole SNI subsets) + постквантовое криптоядро `HLX9`/`HLXA`/`HLC9`/`HLR6` + мультиплексор `Conflux` + CDN `Helix-XHTTP` (R4 PQ Bearer) + `UDP-Sidecar` (R6 SW-RLNC + RL-CC)**) с клиентами для Windows TUI и Android VPN.
+Исследовательский и личный крипто-транспортный стек обхода сигнатурного DPI и активного пробинга (**Reality TLS 1.3 (1-segment default + R7 Block-A-Mole SNI subsets + fragmentation death-spiral guard) + постквантовое криптоядро `HLX9`/`HLXA`/`HLC9`/`HLR6` + мультиплексор `Conflux` + CDN `Helix-XHTTP` (R4 PQ Bearer) + `UDP-Sidecar` (R6 SW-RLNC + RL-CC)**) с клиентами для Windows TUI и Android VPN. Полевая телеметрия и дисковые диаг-логи отключены по умолчанию (opt-in через `-telemetry-dir` / `-diag-log`).
 
 > **Статус и ограничения (прочитайте до использования):**
 > - Проект **не проходил независимый внешний криптографический аудит** и не предназначен для пользователей из групп высокого риска.
@@ -25,7 +25,7 @@
 
 | Слой | Пакет | Что реально реализовано |
 | :--- | :--- | :--- |
-| **Внешняя маскировка (`Reality`)** | `pkg/aether/reality` | Chrome 133 `uTLS` (`ALPS 17613`, `X25519MLKEM768`, `OuterPQ: true` по умолчанию с авто-откатом), ECDH-bound `SessionID` (вкл. O(1) masked-`UserID`), Zero-Parse Fallback Splice на живого донора, `SetMultipathTCP(false)`, R7 Block-A-Mole per-user/per-epoch `k>=8` подмножества пула 28 SNI (`sni_subset.go`), экспорт RFC 5705 `EKM` |
+| **Внешняя маскировка (`Reality`)** | `pkg/aether/reality` | Chrome 133 `uTLS` (`ALPS 17613`, 1-сегментный ClientHello по умолчанию против дропа фрагментов ТСПУ, опциональный `OuterPQ` `X25519MLKEM768` + авто-откат), ECDH-bound `SessionID` (вкл. O(1) masked-`UserID`), Zero-Parse Fallback Splice на живого донора, `SetMultipathTCP(false)`, R7 Block-A-Mole per-user/per-epoch `k>=8` подмножества пула 28 SNI (`sni_subset.go`), экспорт RFC 5705 `EKM` |
 | **Криптоядро (`HLX9` / `HLXA` / `HLC9` / `HLR6`)** | `pkg/aether/helix_crypto` | Только канонические рукопожатия (`HLX5/HLR5/HLX6/HLX7/HLX8/HLC8` отключены fail-closed): X-Wing (`X25519 EE+ES` + Kemeleon FIPS 203 `ML-KEM-768`), R4-wire `HLXA` (1-RTT PQ Forward-Secret анонимная multi-user аутентификация с 6-часовой авторотацией `AnonPQKeyRing`), `HLC9` (строго при `outerPQ && len(cb) >= 32`), 0-RTT `HLR6`, 256-бит Bellare-Hoang `CTX` (`CMT-4`), `SPQR v2`, Ed25519 Signed Server Manifest |
 | **Мультиплексор (`Conflux`)** | `pkg/aether/conflux` | Многопутевой мультиплексор потоков, скоринг очередей интерактивных/bulk-потоков (эвристика по мотивам UniProxy), `BBRv3`-подобный пейсинг, `opAttachV2` + `opAttachExpired (0xA5)`, `CmdManifest (0x0E)`, `CmdUDPMigrate (0x0F)`, `cmdDATAGRAM` |
 | **Эвристический шейпинг (`Morph`)** | `pkg/aether/morph` | Компактные эвристики раннего окна и бюджетного паддинга (`balanced` `+11.4%` BWO, `adaptive` `+12.5%` BWO). **Не является доказанной защитой от ML-DPI** |
@@ -33,7 +33,7 @@
 | **Failover & ZTB v2** | `pkg/aether/core`, `pkg/aether/ztb` | Каскад `Direct → CDN XHTTP → RU-Bridge`, обновление пула/SNI и `AnonPQEK` через подписанный манифест (`"akem-pq-wire"`), Zero-Trust мост |
 | **CDN-транспорт (`Helix-XHTTP`)** | `pkg/aether/xhttp_carrier` | Split-HTTP (`packet-up` POST + `stream-down` GET + `xmux` + `DialIP`) поверх HTTP/2 + R4-wire `Authorization: Bearer r4.<b64>` (CDN не видит `UserID`) + `H2WF`, сквозной E2E `HLX9`/`HLXA` |
 | **UDP-Sidecar (R6)** | `pkg/aether/udpsidecar` | Stateless UDP-транспорт, гибридный FEC (`Block K=6` ↔ `SW-RLNC W=12` с выведенным порогом `p* = 0.030`), переобученный 6→16→3 RL-CC с Safety Shield + 10s оконным `minRTT` под хэндоверы ([r6_eval_report.json](tools/rlcc_train/r6_eval_report.json)), 1-RTT Stork-миграция |
-| **Полевая телеметрия (R0)** | `pkg/aether/telemetry`, `tools/dpi_adversary/analyze_field_r0.py` | Zero-payload TLS wire-tap на VPS/ПК/Android с суточной ротацией и лимитом диска, солёный `peer_hash` на VPS, анонимизированный `benign_direct` (`KeepSNI=false`), фоновый open-world `BenignSampler` (Chrome 133 + H2), тегирование `wifi`/`cellular`/`ethernet` для cross-day/cross-network сплитов |
+| **Полевая телеметрия (R0, opt-in)** | `pkg/aether/telemetry`, `tools/dpi_adversary/analyze_field_r0.py` | **Отключена по умолчанию в v8.2.7** (включается только явным `-telemetry-dir`). Zero-payload TLS wire-tap с суточной ротацией и лимитом диска, солёный `peer_hash` на VPS, анонимизированный `benign_direct` (`KeepSNI=false`) |
 | **Клиенты** | `cmd/aether-pc`, `cmd/aether-android-core`, `android/` | Windows TUI (`WinTun` + Split Tunneling), Android APK (`sing-tun` gVisor, Quick Tile, Split Tunneling) |
 
 ---

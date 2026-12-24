@@ -53,7 +53,7 @@ public class MainActivity extends Activity {
 
     private static final String[] CARRIER_KEYS = {"auto", "mail", "helix", "anytls", "obscura", "huma", "masque"};
     private static final String[] CARRIER_LABELS = {
-            "AUTO — Aether-Helix v8.2.6 (HLXA PQ-FS + R5 Chain + R8 Parity + R0 Telemetry)",
+            "AUTO — Aether-Helix v8.2.7 (HLXA PQ-FS + R5 Chain + R7 Sub + R8 Parity)",
             "MAIL — БС-Почта (белые списки через черновики IMAP: Яндекс / Rambler / Mail.ru)",
             "HELIX — v7.5 Direct + H2Connect + Cronet + MultiPath + cmdDATAGRAM",
             "ANYTLS — AnyTLS v2 (Reality Chrome 133+ + PaddingScheme)",
@@ -277,7 +277,7 @@ public class MainActivity extends Activity {
 
         // Title header
         TextView title = new TextView(this);
-        title.setText("Aether-Helix v8.2.6");
+        title.setText("Aether-Helix v8.2.7");
         title.setTextColor(Color.parseColor("#F8FAFC"));
         title.setTextSize(22);
         title.setTypeface(Typeface.DEFAULT_BOLD);

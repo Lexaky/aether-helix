@@ -599,8 +599,8 @@ func TestConfigUDPRelayAndDesyncModeURIRoundTrip(t *testing.T) {
 	if !cfg.UDPRelay {
 		t.Fatal("expected DefaultConfig UDPRelay=true")
 	}
-	if !cfg.OuterPQ {
-		t.Fatal("expected DefaultConfig OuterPQ=true (v8.2.6 Chrome 133 PQ parity)")
+	if cfg.OuterPQ {
+		t.Fatal("expected DefaultConfig OuterPQ=false (v8.2.7 1-segment ClientHello avoids RU ISP TSPU multi-segment drop)")
 	}
 	if cfg.DesyncMode != DesyncPresetAuto {
 		t.Fatalf("expected DefaultConfig DesyncMode empty, got %q", cfg.DesyncMode)
@@ -608,6 +608,7 @@ func TestConfigUDPRelayAndDesyncModeURIRoundTrip(t *testing.T) {
 
 	cfg.DesyncMode = DesyncPresetTLSRecSoft
 	cfg.UDPRelay = true
+	cfg.OuterPQ = true
 	uri := cfg.ToURI()
 	if !strings.Contains(uri, "desync=tlsrec_soft") || !strings.Contains(uri, "udp=1") || !strings.Contains(uri, "outer_pq=1") {
 		t.Fatalf("ToURI missing desync/udp/outer_pq params: %s", uri)
@@ -636,28 +637,28 @@ func TestConfigUDPRelayAndDesyncModeURIRoundTrip(t *testing.T) {
 		t.Fatalf("parsedOff mismatch: udp=%v outer_pq=%v desync=%q", parsedOff.UDPRelay, parsedOff.OuterPQ, parsedOff.DesyncMode)
 	}
 
-	// Legacy JSON omitting udp_relay & outer_pq defaults both to true; explicit false stays false.
+	// Legacy JSON omitting udp_relay & outer_pq defaults UDPRelay=true and OuterPQ=false; explicit opt-in stays true.
 	legacy, err := ParseURI(`{"host":"1.2.3.4","psk":"legacy-psk"}`)
 	if err != nil {
 		t.Fatalf("ParseURI legacy json: %v", err)
 	}
-	if !legacy.UDPRelay || !legacy.OuterPQ || legacy.DesyncMode != "" {
+	if !legacy.UDPRelay || legacy.OuterPQ || legacy.DesyncMode != "" {
 		t.Fatalf("legacy json defaults wrong: udp=%v outer_pq=%v desync=%q", legacy.UDPRelay, legacy.OuterPQ, legacy.DesyncMode)
 	}
-	explicitOff, err := ParseURI(`{"host":"1.2.3.4","psk":"legacy-psk","udp_relay":false,"outer_pq":false,"desync_mode":"auto"}`)
+	explicitOn, err := ParseURI(`{"host":"1.2.3.4","psk":"legacy-psk","udp_relay":false,"outer_pq":true,"desync_mode":"auto"}`)
 	if err != nil {
-		t.Fatalf("ParseURI explicit false: %v", err)
+		t.Fatalf("ParseURI explicit outer_pq=true: %v", err)
 	}
-	if explicitOff.UDPRelay || explicitOff.OuterPQ || explicitOff.DesyncMode != "" {
-		t.Fatalf("explicit false json mismatch: udp=%v outer_pq=%v desync=%q", explicitOff.UDPRelay, explicitOff.OuterPQ, explicitOff.DesyncMode)
+	if explicitOn.UDPRelay || !explicitOn.OuterPQ || explicitOn.DesyncMode != "" {
+		t.Fatalf("explicit json mismatch: udp=%v outer_pq=%v desync=%q", explicitOn.UDPRelay, explicitOn.OuterPQ, explicitOn.DesyncMode)
 	}
 
 	// URL-style aether:// with query params
-	urlCfg, err := ParseURI("aether://secretpsk@1.2.3.4:443?desync=tlsrec_soft&udp=0&outer_pq=0")
+	urlCfg, err := ParseURI("aether://secretpsk@1.2.3.4:443?desync=tlsrec_soft&udp=0&outer_pq=1")
 	if err != nil {
 		t.Fatalf("ParseURI url-style: %v", err)
 	}
-	if urlCfg.DesyncMode != DesyncPresetTLSRecSoft || urlCfg.UDPRelay || urlCfg.OuterPQ {
+	if urlCfg.DesyncMode != DesyncPresetTLSRecSoft || urlCfg.UDPRelay || !urlCfg.OuterPQ {
 		t.Fatalf("url-style mismatch: desync=%q udp=%v outer_pq=%v", urlCfg.DesyncMode, urlCfg.UDPRelay, urlCfg.OuterPQ)
 	}
 }

@@ -184,7 +184,7 @@ func newControlMuxWithDialer(engine *core.ClientEngine, tunMgr tunController, cr
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		cfg := core.Config{UDPRelay: true, OuterPQ: true}
+		cfg := core.Config{UDPRelay: true}
 		if err := json.Unmarshal(rawBody, &cfg); err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
@@ -249,6 +249,7 @@ func newControlMuxWithDialer(engine *core.ClientEngine, tunMgr tunController, cr
 		}
 		tunMgr.ResetDNSConn()
 		tunMgr.ResetNetwork()
+		engine.NotifyNetworkChange()
 		engine.TriggerNetworkHandover()
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true}`))
@@ -274,7 +275,7 @@ func newControlMuxWithDialer(engine *core.ClientEngine, tunMgr tunController, cr
 			writeJSONError(w, http.StatusMethodNotAllowed, "POST only")
 			return
 		}
-		cfg := core.Config{UDPRelay: true, OuterPQ: true}
+		cfg := core.Config{UDPRelay: true}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&cfg); err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
@@ -368,7 +369,7 @@ func newControlMuxWithDialer(engine *core.ClientEngine, tunMgr tunController, cr
 			writeJSONError(w, http.StatusMethodNotAllowed, "POST only")
 			return
 		}
-		cfg := core.Config{UDPRelay: true, OuterPQ: true}
+		cfg := core.Config{UDPRelay: true}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&cfg); err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
