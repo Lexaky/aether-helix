@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"proto-lab/pkg/aether/core"
+	"proto-lab/pkg/aether/version"
 )
 
 func main() {
@@ -74,7 +75,7 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("[Aether Android Core v8.2.7] Control API listening on unix://%s (0600, SO_PEERCRED uid=%d + AETHER_API_TOKEN)", *apiSock, os.Getuid())
+		log.Printf("[Aether Android Core v%s] Control API listening on unix://%s (0600, SO_PEERCRED uid=%d + AETHER_API_TOKEN)", version.Version, *apiSock, os.Getuid())
 		if err := srv.Serve(ctrlLn); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("control api serve: %v", err)
 		}

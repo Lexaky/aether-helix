@@ -1,5 +1,6 @@
 param(
-    [switch]$SkipGoBuild
+    [switch]$SkipGoBuild,
+    [switch]$Release
 )
 
 $ErrorActionPreference = "Stop"
@@ -10,6 +11,9 @@ $DistDir = Join-Path $RepoRoot "dist"
 $BuildDir = Join-Path $Root "build"
 $AppDir = Join-Path $Root "app"
 $LibsJni = Join-Path $AppDir "libs_jni"
+$Version = (Get-Content (Join-Path $RepoRoot "VERSION") -Raw).Trim()
+if (-not $Version) { throw "VERSION file at repo root is empty or missing." }
+$GoLdflags = "-s -w -X proto-lab/pkg/aether/version.Version=$Version"
 
 # Auto-detect JDK (prefer JAVA_HOME, then javac on PATH, then common Windows locations)
 $JdkHome = $env:JAVA_HOME
@@ -76,12 +80,12 @@ if (-not $SkipGoBuild) {
 
         $env:GOARCH = "arm64"
         Remove-Item Env:GOARM -ErrorAction SilentlyContinue
-        & go build -tags "with_gvisor" -trimpath -ldflags="-s -w" -o "$LibsJni\arm64-v8a\libaether_core.so" ./cmd/aether-android-core
+        & go build -tags "with_gvisor" -trimpath -ldflags="$GoLdflags" -o "$LibsJni\arm64-v8a\libaether_core.so" ./cmd/aether-android-core
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
         $env:GOARCH = "arm"
         $env:GOARM = "7"
-        & go build -tags "with_gvisor" -trimpath -ldflags="-s -w" -o "$LibsJni\armeabi-v7a\libaether_core.so" ./cmd/aether-android-core
+        & go build -tags "with_gvisor" -trimpath -ldflags="$GoLdflags" -o "$LibsJni\armeabi-v7a\libaether_core.so" ./cmd/aether-android-core
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     } finally {
         $env:CGO_ENABLED = $prevCgo
@@ -100,8 +104,8 @@ Write-Host "[2/7] Compiling Android resources with aapt2..."
 & $Aapt2 compile --dir "$AppDir\res" -o "$BuildDir\res.zip"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "[3/7] Linking resources and generating R.java..."
-& $Aapt2 link -I $AndroidJar --manifest "$AppDir\AndroidManifest.xml" --java "$BuildDir\gen" -o "$BuildDir\base.apk" "$BuildDir\res.zip"
+Write-Host "[3/7] Linking resources and generating R.java (versionName=$Version)..."
+& $Aapt2 link -I $AndroidJar --manifest "$AppDir\AndroidManifest.xml" --version-name $Version --java "$BuildDir\gen" -o "$BuildDir\base.apk" "$BuildDir\res.zip"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "[4/7] Compiling Java sources..."
@@ -151,16 +155,30 @@ Write-Host "[7/7] Zipaligning and signing APK (v2+v3)..."
 & $Zipalign -f -p 4 "$BuildDir\unsigned.apk" "$BuildDir\aligned.apk"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-$Keystore = Join-Path $Root "aether-release.jks"
-if (-not (Test-Path $Keystore)) {
-    & $Keytool -genkeypair -v -keystore $Keystore -storepass "aether2026" -keypass "aether2026" `
-        -alias "aether" -keyalg RSA -keysize 2048 -validity 10000 `
-        -dname "CN=Aether Stealth, OU=Research, O=Aether, C=NL"
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$Keystore = if ($env:AETHER_KEYSTORE_PATH) { $env:AETHER_KEYSTORE_PATH } else { Join-Path $Root "aether-release.jks" }
+$KsAlias = if ($env:AETHER_KEY_ALIAS) { $env:AETHER_KEY_ALIAS } else { "aether" }
+$KsPass = $env:AETHER_KEYSTORE_PASS
+$KeyPass = if ($env:AETHER_KEY_PASS) { $env:AETHER_KEY_PASS } else { $KsPass }
+if ($Release) {
+    if (-not (Test-Path $Keystore)) {
+        throw "Release build aborted: keystore '$Keystore' not found (never auto-generate a release keystore; restore from offline backup)."
+    }
+    if (-not $KsPass) {
+        throw "Release build aborted: set AETHER_KEYSTORE_PASS (and optionally AETHER_KEY_PASS) in environment."
+    }
+} else {
+    if (-not $KsPass) { $KsPass = "aether2026" }
+    if (-not $KeyPass) { $KeyPass = $KsPass }
+    if (-not (Test-Path $Keystore)) {
+        & $Keytool -genkeypair -v -keystore $Keystore -storepass $KsPass -keypass $KeyPass `
+            -alias $KsAlias -keyalg RSA -keysize 2048 -validity 10000 `
+            -dname "CN=Aether Stealth, OU=Research, O=Aether, C=NL"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
 }
 
 $OutApk = Join-Path $DistDir "aether-android.apk"
-& $Apksigner sign --ks $Keystore --ks-pass "pass:aether2026" --key-pass "pass:aether2026" --ks-key-alias "aether" --out $OutApk "$BuildDir\aligned.apk"
+& $Apksigner sign --ks $Keystore --ks-pass "pass:$KsPass" --key-pass "pass:$KeyPass" --ks-key-alias $KsAlias --out $OutApk "$BuildDir\aligned.apk"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "=== Verifying APK Signature ==="

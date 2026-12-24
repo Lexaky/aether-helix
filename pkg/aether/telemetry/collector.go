@@ -15,10 +15,12 @@ import (
 
 	"lukechampine.com/blake3"
 	"proto-lab/pkg/aether/diag"
+	"proto-lab/pkg/aether/version"
 )
 
+var Version = version.Version
+
 const (
-	Version = "8.2.7"
 
 	DefaultMaxFileBytes     int64 = 16 << 20  // 16 MiB per rotated file (PC/VPS)
 	DefaultMaxTotalBytes    int64 = 128 << 20 // 128 MiB hard directory cap (PC/VPS)

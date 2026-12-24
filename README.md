@@ -1,6 +1,6 @@
-# Aether-Helix v8.2.7 (`proto-lab`)
+# Aether-Helix v8.2.8 (`proto-lab`)
 
-Исследовательский и личный крипто-транспортный стек обхода сигнатурного DPI и активного пробинга (**Reality TLS 1.3 (1-segment default + R7 Block-A-Mole SNI subsets + fragmentation death-spiral guard) + постквантовое криптоядро `HLX9`/`HLXA`/`HLC9`/`HLR6` + мультиплексор `Conflux` + CDN `Helix-XHTTP` (R4 PQ Bearer) + `UDP-Sidecar` (R6 SW-RLNC + RL-CC)**) с клиентами для Windows TUI и Android VPN. Полевая телеметрия и дисковые диаг-логи отключены по умолчанию (opt-in через `-telemetry-dir` / `-diag-log`).
+Исследовательский и личный крипто-транспортный стек обхода сигнатурного DPI и активного пробинга (**Reality TLS 1.3 (1-segment default + `DialPolicy` с локальной солёной памятью сетей + R7 Block-A-Mole `k=8` SNI-подмножества) + постквантовое криптоядро `HLX9`/`HLXA`/`HLC9`/`HLR6` + мультиплексор `Conflux` + CDN `Helix-XHTTP` (R4 PQ Bearer) + `UDP-Sidecar` (R6 SW-RLNC + RL-CC)**) с клиентами для Windows TUI и Android VPN. Полевая телеметрия, дисковые диаг-логи и печать legacy-URI при старте сервера отключены по умолчанию (opt-in через `-telemetry-dir` / `-diag-log` / `-print-uri`).
 
 > **Статус и ограничения (прочитайте до использования):**
 > - Проект **не проходил независимый внешний криптографический аудит** и не предназначен для пользователей из групп высокого риска.
@@ -66,9 +66,10 @@
 
 ## CI и формальная верификация
 
-- **[.github/workflows/go-ci.yml](.github/workflows/go-ci.yml)**: `go vet`, сборка всех 3 продакшн-бинарей (Linux server, Windows PC, Android arm64 core), `go test -race`, 7 fuzz smoke-тестов (`FuzzHelixFrameDecode`, `FuzzSPQRShardDecode`, `FuzzPQMaskedIdentityUnmarshal`, `FuzzUnmarshalSignedStatement`, `FuzzParseClientHello`, `FuzzVerifySessionID`, `FuzzTelemetryTLSParser`), 5-стековая матрица R8 `TestR8TLSidentParityMatrix`, `govulncheck`, статическая проверка `JA4T` + `--check-tlsident`.
+- **[.github/workflows/go-ci.yml](.github/workflows/go-ci.yml)**: 4 независимые джобы (`build-and-race`, `fuzz-smoke`, `r8-parity`, `vulncheck`) + еженедельная проверка `govulncheck`; сборка всех 4 продакшн-бинарей (Linux server, Windows PC, Android arm64 & armv7 core), `go test -race` (включая 6-правильный эмулятор цензора `TestCensorEmulatorAll6Rules`), 8 fuzz smoke-тестов (вкл. `FuzzRedactSecrets`), 5-стековая матрица R8 `TestR8TLSidentParityMatrix`, статическая проверка `JA4T` + `--check-tlsident`.
+- **[.github/workflows/release.yml](.github/workflows/release.yml)**: автоматическая сборка тегов `v*` с инъекцией единой версии (`VERSION` -> `-ldflags -X`), генерацией `SHA256SUMS.txt` и публикацией GitHub Release; история изменений — в [CHANGELOG.md](CHANGELOG.md).
 - **[.github/workflows/tlsident-nightly.yml](.github/workflows/tlsident-nightly.yml)**: ночная live-проверка паритета `DefaultDonors` и Tier-1 `Reality` против живых доноров.
-- **[.github/workflows/formal-verify.yml](.github/workflows/formal-verify.yml)**: запускает все **6 моделей Verifpal 1.6.9** (`30/30` символьных запросов, включая `helix_v81_akem_privacy.vp` с `phase[1]` CRQC + `leaks sk_s`) и **ProVerif** (`helix_v76.pv`). Ограничения символьных моделей (идеализация фрейминга и классическая граница 32B Reality `SessionID`) явно описаны в [docs/formal/README.md](docs/formal/README.md) и [docs/spec/THREAT_MODEL.md](docs/spec/THREAT_MODEL.md).
+- **[.github/workflows/formal-verify.yml](.github/workflows/formal-verify.yml)**: запускает все **6 моделей Verifpal 1.6.9** (`30/30` символьных запросов, включая `helix_v81_akem_privacy.vp` с `phase[1]` CRQC + `leaks sk_s`) и **ProVerif 2.05** (`helix_v76.pv`, собранный из pinned INRIA tarball с SHA-256 проверкой). Ограничения символьных моделей явно описаны в [docs/formal/README.md](docs/formal/README.md) и [docs/spec/THREAT_MODEL.md](docs/spec/THREAT_MODEL.md).
 
 ---
 

@@ -31,6 +31,7 @@ import (
 	"proto-lab/pkg/aether/reality"
 	"proto-lab/pkg/aether/telemetry"
 	"proto-lab/pkg/aether/udpsidecar"
+	"proto-lab/pkg/aether/version"
 	"proto-lab/pkg/aether/xhttp_carrier"
 )
 
@@ -895,7 +896,7 @@ func (e *ClientEngine) Status() EngineStatus {
 	}
 
 	return EngineStatus{
-		Version:           "8.2.7",
+		Version:           version.Version,
 		LastConnectErr:    lastConnErr,
 		Running:           running,
 		ActiveCarrier:     ac,

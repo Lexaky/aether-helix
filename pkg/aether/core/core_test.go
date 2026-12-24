@@ -27,6 +27,7 @@ import (
 	"proto-lab/pkg/aether/diag"
 	"proto-lab/pkg/aether/helix_crypto"
 	"proto-lab/pkg/aether/reality"
+	"proto-lab/pkg/aether/version"
 	"proto-lab/pkg/fep"
 )
 
@@ -901,7 +902,7 @@ func TestEndToEndServerAndClientEngineHelixV7(t *testing.T) {
 			time.Sleep(80 * time.Millisecond)
 
 			status := eng.Status()
-			if !status.Running || status.Version != "8.2.7" || status.StealthProfile != profile {
+			if !status.Running || status.Version != version.Version || status.StealthProfile != profile {
 				t.Fatalf("unexpected status: %+v", status)
 			}
 		})

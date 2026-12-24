@@ -13,6 +13,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"proto-lab/pkg/aether/core"
+	"proto-lab/pkg/aether/version"
 )
 
 func newTestPCApp(t *testing.T) *AppState {
@@ -122,7 +123,7 @@ func TestTUIModelNavigationRenderingAndSettings(t *testing.T) {
 			next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(tabKey)})
 			m = next.(tuiModel)
 			view := m.View()
-			if !strings.Contains(view, "AETHER-HELIX v8.2.7") {
+			if !strings.Contains(view, "AETHER-HELIX v"+version.Version) {
 				t.Fatalf("tab %s missing title header", tabKey)
 			}
 			if strings.Contains(view, "super-secret-psk-value-do-not-leak") {

@@ -32,6 +32,7 @@ import (
 	"proto-lab/pkg/aether/telemetry"
 	"proto-lab/pkg/aether/udpsidecar"
 	"proto-lab/pkg/aether/users"
+	"proto-lab/pkg/aether/version"
 	"proto-lab/pkg/aether/xhttp_carrier"
 	"proto-lab/pkg/fep"
 )
@@ -1392,7 +1393,7 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 		Carrier: "system",
 		Kind:    "server_started",
 		Detail: map[string]any{
-			"version":         "Aether-Helix v8.2.7",
+			"version":         "Aether-Helix v" + version.Version,
 			"public_ip":       cfg.PublicIP,
 			"tcp_port":        cfg.TCPPort,
 			"sni":             cfg.SNI,
@@ -1407,8 +1408,8 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 		},
 	})
 
-	log.Printf("[Aether-Helix v8.2.7 Server] READY -> Reality+O1Users+R4Wire+R5Chain+R7Sub+R8Parity+R0Tel(%v)+NoMPTCP+(:%d/tcp -> %s, pool=%d) | XHTTP=%s(H2WF) | MailDrafts=%d | UDP-Sidecar=%v | Stealth=%s | %s",
-		telCol != nil, cfg.TCPPort, activeDonor, poolSize, xhttpSrv.BasePath(), len(mailCfgs), udpSidecarSrv != nil, cfg.StealthProfile, optSrv.Banner())
+	log.Printf("[Aether-Helix v%s Server] READY -> Reality+O1Users+R4Wire+R5Chain+R7Sub+R8Parity+R0Tel(%v)+NoMPTCP+(:%d/tcp -> %s, pool=%d) | XHTTP=%s(H2WF) | MailDrafts=%d | UDP-Sidecar=%v | Stealth=%s | %s",
+		version.Version, telCol != nil, cfg.TCPPort, activeDonor, poolSize, xhttpSrv.BasePath(), len(mailCfgs), udpSidecarSrv != nil, cfg.StealthProfile, optSrv.Banner())
 	return srv, nil
 }
 

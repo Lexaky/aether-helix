@@ -13,6 +13,7 @@ import (
 	"proto-lab/pkg/aether/core"
 	"proto-lab/pkg/aether/diag"
 	"proto-lab/pkg/aether/mail_carrier"
+	"proto-lab/pkg/aether/version"
 )
 
 const maxModalPasteRunes = 4096
@@ -1408,7 +1409,7 @@ func (m tuiModel) renderHeader(w int) string {
 			stateBadge = lipgloss.NewStyle().Foreground(colOK).Background(colOKBg).Bold(true).Padding(0, 1).Render(lbl)
 		}
 	}
-	title := lipgloss.NewStyle().Foreground(colText).Bold(true).Render("AETHER-HELIX v8.2.7")
+	title := lipgloss.NewStyle().Foreground(colText).Bold(true).Render("AETHER-HELIX v" + version.Version)
 	leftTop := fmt.Sprintf("%s %s  %s", dot, title, stateBadge)
 
 	rightTop := ""
