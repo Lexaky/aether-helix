@@ -30,7 +30,7 @@ func TestV81SignedManifestAndStorkMigrationEndToEnd(t *testing.T) {
 	_, _ = rand.Read(seed[:])
 	psk := "v81-e2e-" + hex.EncodeToString(seed[:20])
 	tcpPort := allocFreePort(t)
-	udpPort := allocFreePort(t)
+	udpPort := allocFreeUDPPort(t)
 	originPort := allocFreePort(t)
 	originAddr := "127.0.0.1:" + itoa(originPort)
 

@@ -171,11 +171,11 @@ func TestFragmentedClientHelloTimeoutAutoRevertsToSingleSegment(t *testing.T) {
 	//    MUST immediately revert desyncLevel -> 0 (DesyncNone), clear poisoned SNI cooldowns,
 	//    and suppress re-fragmentation!
 	rOpts := reality.DialOptions{DesyncMode: reality.DesyncTLSRecSoft, DisableOuterPQ: true}
-	eng.onRealityDialTimeout(cfg, "en.wikipedia.org", rOpts, context.DeadlineExceeded)
+	eng.onRealityDialTimeout(context.Background(), cfg, "en.wikipedia.org", rOpts, context.DeadlineExceeded)
 	if eng.CurrentDesyncMode() != reality.DesyncTLSRecSoft {
 		t.Fatalf("expected single timeout to stay on tlsrec_soft before 2-strike revert, got %q", eng.CurrentDesyncMode())
 	}
-	eng.onRealityDialTimeout(cfg, "github.com", rOpts, context.DeadlineExceeded)
+	eng.onRealityDialTimeout(context.Background(), cfg, "github.com", rOpts, context.DeadlineExceeded)
 	if eng.CurrentDesyncMode() != reality.DesyncNone {
 		t.Fatalf("expected 2 consecutive fragmented timeouts to revert to DesyncNone, got %q", eng.CurrentDesyncMode())
 	}
@@ -211,4 +211,128 @@ func TestFragmentedClientHelloTimeoutAutoRevertsToSingleSegment(t *testing.T) {
 		t.Fatalf("NotifyNetworkChange did not reset state cleanly: supp=%d classic=%v mode=%q",
 			eng.desyncSuppressedUntil.Load(), eng.forceClassicOuterPQ.Load(), eng.CurrentDesyncMode())
 	}
+}
+
+// TestDialStateMachineRegressions covers IMPROVEMENT_PLAN §2.1, §2.2, and §2.3:
+//   - 2.1: 6 rapid curtain stalls during fragmentation suppression cool at most 1 SNI.
+//   - 2.2: TCP connect timeout (phase=tcp_connect, no ClientHello sent) changes 0 SNI/desync/PQ state.
+//   - 2.3: Two parallel Happy Eyeballs legs sharing one attempt ID count as at most 1 strike.
+func TestDialStateMachineRegressions(t *testing.T) {
+	t.Run("2.1_suppression_does_not_burn_sni_pool", func(t *testing.T) {
+		eng := NewClientEngine()
+		cfg := DefaultConfig("127.0.0.1", "deadbeefcafebabe0123456789abcdef0123456789abcdef")
+		cfg.SNI = "sni1.example.com"
+		cfg.AltSNIs = []string{
+			"sni2.example.com", "sni3.example.com", "sni4.example.com",
+			"sni5.example.com", "sni6.example.com", "sni7.example.com", "sni8.example.com",
+		}
+		eng.mu.Lock()
+		eng.cfg = cfg
+		eng.mu.Unlock()
+		// Enter fragmentation suppression (desyncLevel=0, suppressed for 10m).
+		eng.desyncLevel.Store(0)
+		eng.desyncSuppressedUntil.Store(time.Now().Add(10 * time.Minute).Unix())
+
+		for i := 1; i <= 6; i++ {
+			eng.handleStallEscalation(uint64(i), "direct", 24000, 4096, 8192, true)
+		}
+		eng.desyncMu.Lock()
+		cooled := len(eng.sniCooldown)
+		eng.desyncMu.Unlock()
+		if cooled > 1 {
+			t.Fatalf("§2.1 regression: 6 rapid curtains during fragmentation suppression cooled %d SNIs (want <= 1)", cooled)
+		}
+		if eng.CurrentDesyncMode() != reality.DesyncNone {
+			t.Fatalf("expected DesyncNone during suppression, got %q", eng.CurrentDesyncMode())
+		}
+
+		// Also verify 30s IP-curtain throttle holds pool during suppression even past the 3s debounce!
+		eng.lastDesyncEscalateUnix.Store(time.Now().Unix() - 5)
+		eng.handleStallEscalation(7, "direct", 24000, 4096, 8192, true) // 2nd rotation -> arms 30s IP-curtain guard
+		eng.desyncMu.Lock()
+		cooledBeforeThrottle := len(eng.sniCooldown)
+		eng.desyncMu.Unlock()
+		for i := 8; i <= 11; i++ {
+			eng.lastDesyncEscalateUnix.Store(time.Now().Unix() - 5)
+			eng.handleStallEscalation(uint64(i), "direct", 24000, 4096, 8192, true)
+		}
+		eng.desyncMu.Lock()
+		cooledAfterThrottle := len(eng.sniCooldown)
+		eng.desyncMu.Unlock()
+		if cooledAfterThrottle != cooledBeforeThrottle {
+			t.Fatalf("§2.1 IP-curtain throttle failed during suppression: cooled grew %d -> %d", cooledBeforeThrottle, cooledAfterThrottle)
+		}
+	})
+
+	t.Run("2.2_tcp_connect_timeout_does_not_blame_sni_desync_or_pq", func(t *testing.T) {
+		eng := NewClientEngine()
+		cfg := DefaultConfig("127.0.0.1", "deadbeefcafebabe0123456789abcdef0123456789abcdef")
+		cfg.SNI = "en.wikipedia.org"
+		cfg.AltSNIs = []string{"github.com", "www.figma.com"}
+		cfg.OuterPQ = true
+		eng.mu.Lock()
+		eng.cfg = cfg
+		eng.mu.Unlock()
+		eng.SetOuterDialer(func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return nil, &net.OpError{Op: "dial", Net: "tcp", Err: context.DeadlineExceeded}
+		})
+
+		for i := 0; i < 3; i++ {
+			_, err := eng.dialRealityConn(context.Background(), cfg, "198.51.100.1:443", "en.wikipedia.org", true)
+			if err == nil {
+				t.Fatal("expected TCP connect timeout error")
+			}
+			phase, ok := reality.ErrorDialPhase(err)
+			if !ok || phase != reality.DialPhaseTCPConnect {
+				t.Fatalf("expected DialPhaseTCPConnect, got ok=%v phase=%q err=%v", ok, phase, err)
+			}
+		}
+		if got := eng.currentDialSNI(cfg); got != "en.wikipedia.org" {
+			t.Fatalf("§2.2 regression: TCP connect timeout rotated SNI to %q", got)
+		}
+		if eng.forceClassicOuterPQ.Load() {
+			t.Fatal("§2.2 regression: TCP connect timeout disabled OuterPQ")
+		}
+		if eng.CurrentDesyncMode() != reality.DesyncNone {
+			t.Fatalf("§2.2 regression: TCP connect timeout altered desync mode to %q", eng.CurrentDesyncMode())
+		}
+	})
+
+	t.Run("2.3_parallel_happy_eyeballs_legs_count_as_one_strike", func(t *testing.T) {
+		eng := NewClientEngine()
+		cfg := DefaultConfig("127.0.0.1", "deadbeefcafebabe0123456789abcdef0123456789abcdef")
+		cfg.SNI = "en.wikipedia.org"
+		cfg.AltSNIs = []string{"github.com", "www.figma.com"}
+		cfg.OuterPQ = true
+		eng.mu.Lock()
+		eng.cfg = cfg
+		eng.mu.Unlock()
+		eng.desyncLevel.Store(1) // tlsrec_soft
+
+		attempt1 := withDialAttemptID(context.Background(), 42)
+		rOpts := reality.DialOptions{DesyncMode: reality.DesyncTLSRecSoft, DisableOuterPQ: false}
+		chTimeout := &reality.DialPhaseError{Phase: reality.DialPhaseClientHelloSent, Err: context.DeadlineExceeded}
+
+		// Two parallel legs (direct + h2connect) failing inside attempt #42 MUST count as at most 1 strike!
+		eng.onRealityDialTimeout(attempt1, cfg, "en.wikipedia.org", rOpts, chTimeout)
+		eng.onRealityDialTimeout(attempt1, cfg, "en.wikipedia.org", rOpts, chTimeout)
+		if eng.pqTimeoutStreak.Load() != 1 {
+			t.Fatalf("§2.3 regression: parallel legs in 1 attempt set pqTimeoutStreak=%d (want 1)", eng.pqTimeoutStreak.Load())
+		}
+		if eng.desyncTimeoutStreak.Load() != 1 {
+			t.Fatalf("§2.3 regression: parallel legs in 1 attempt set desyncTimeoutStreak=%d (want 1)", eng.desyncTimeoutStreak.Load())
+		}
+		if eng.forceClassicOuterPQ.Load() || eng.CurrentDesyncMode() != reality.DesyncTLSRecSoft {
+			t.Fatalf("§2.3 regression: single failed attempt triggered 2-strike fallback (classic=%v mode=%q)",
+				eng.forceClassicOuterPQ.Load(), eng.CurrentDesyncMode())
+		}
+
+		// A genuinely distinct second attempt (#43) DOES reach 2 strikes and triggers both fallbacks!
+		attempt2 := withDialAttemptID(context.Background(), 43)
+		eng.onRealityDialTimeout(attempt2, cfg, "github.com", rOpts, chTimeout)
+		if !eng.forceClassicOuterPQ.Load() || eng.CurrentDesyncMode() != reality.DesyncNone {
+			t.Fatalf("expected 2nd distinct attempt to trigger fallback (classic=%v mode=%q)",
+				eng.forceClassicOuterPQ.Load(), eng.CurrentDesyncMode())
+		}
+	})
 }

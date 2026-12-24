@@ -10,8 +10,72 @@ import (
 	utls "github.com/refraction-networking/utls"
 	"net"
 	"proto-lab/pkg/aether/netutil"
+	"sync/atomic"
 	"time"
 )
+
+// DialPhase identifies which stage of a Reality TLS dial failed (v8.2.8, IMPROVEMENT_PLAN §2.2)
+// so callers never blame SNI/desync/OuterPQ when raw TCP connect itself timed out before ClientHello.
+type DialPhase string
+
+const (
+	DialPhaseTCPConnect          DialPhase = "tcp_connect"
+	DialPhaseClientHelloSent     DialPhase = "client_hello_sent"
+	DialPhaseServerHelloReceived DialPhase = "server_hello_received"
+)
+
+// DialPhaseError wraps a Reality dial error with the exact handshake phase reached.
+type DialPhaseError struct {
+	Phase DialPhase
+	Err   error
+}
+
+func (e *DialPhaseError) Error() string {
+	if e == nil || e.Err == nil {
+		return ""
+	}
+	return e.Err.Error()
+}
+
+func (e *DialPhaseError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// ErrorDialPhase extracts the DialPhase attached to err, if any.
+func ErrorDialPhase(err error) (DialPhase, bool) {
+	var pe *DialPhaseError
+	if errors.As(err, &pe) && pe != nil && pe.Phase != "" {
+		return pe.Phase, true
+	}
+	return "", false
+}
+
+type dialPhaseConn struct {
+	net.Conn
+	wroteCH atomic.Bool
+	readSH  atomic.Bool
+}
+
+func (c *dialPhaseConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 {
+		c.wroteCH.Store(true)
+	}
+	return n, err
+}
+
+func (c *dialPhaseConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 && c.wroteCH.Load() {
+		c.readSH.Store(true)
+	}
+	return n, err
+}
+
+func (c *dialPhaseConn) Unwrap() net.Conn { return c.Conn }
 
 // =============================================================================
 // CLIENT DIALERS (Zero Blind InsecureSkipVerify, Chrome 133, No Windows JA4T Distortion)
@@ -34,7 +98,7 @@ func DialRealityDirectUTLS(ctx context.Context, addr, sni, psk string) (net.Conn
 func DialRealityWithOptions(ctx context.Context, addr, sni, psk string, direct bool, opts DialOptions) (net.Conn, error) {
 	spec, _, err := ChooseClientHelloSpecForMode(opts.OSProfile, opts.DisableOuterPQ)
 	if err != nil {
-		return nil, err
+		return nil, &DialPhaseError{Phase: DialPhaseTCPConnect, Err: err}
 	}
 	return dialRealitySpec(ctx, addr, sni, psk, direct, spec, opts)
 }
@@ -72,7 +136,7 @@ func dialRealitySpec(ctx context.Context, addr, sni, psk string, direct bool, sp
 		raw, err = d.DialContext(ctx, "tcp", addr)
 	}
 	if err != nil {
-		return nil, err
+		return nil, &DialPhaseError{Phase: DialPhaseTCPConnect, Err: err}
 	}
 	if tc, ok := raw.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
@@ -93,7 +157,10 @@ func dialRealitySpec(ctx context.Context, addr, sni, psk string, direct bool, sp
 	}
 
 	// Optional userspace no-root desync (strictly for --auto=torst / StallBreaker fallback).
-	wireConn := NewDesyncConn(raw, opts.DesyncMode, opts.DesyncSplitBytes, opts.DesyncSplitDelay)
+	// Place phaseConn directly around raw (underneath DesyncConn) so even if a peer RSTs mid-way
+	// through a multi-fragment ClientHello write, fragment 1 already flips wroteCH=true.
+	phaseConn := &dialPhaseConn{Conn: raw}
+	wireConn := NewDesyncConn(phaseConn, opts.DesyncMode, opts.DesyncSplitBytes, opts.DesyncSplitDelay)
 
 	var (
 		clientRandom [32]byte
@@ -262,7 +329,13 @@ func dialRealitySpec(ctx context.Context, addr, sni, psk string, direct bool, sp
 	}
 	if err := uconn.HandshakeContext(hsCtx); err != nil {
 		_ = raw.Close()
-		return nil, err
+		phase := DialPhaseTCPConnect
+		if phaseConn.readSH.Load() || errors.Is(err, ErrPeerVerificationFailed) {
+			phase = DialPhaseServerHelloReceived
+		} else if phaseConn.wroteCH.Load() {
+			phase = DialPhaseClientHelloSent
+		}
+		return nil, &DialPhaseError{Phase: phase, Err: err}
 	}
 	return uconn, nil
 }
