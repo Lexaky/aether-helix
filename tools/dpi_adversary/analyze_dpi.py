@@ -39,15 +39,24 @@ from sklearn.neural_network import MLPClassifier
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
-import torch
-import torch.nn as nn
-from torch.utils.data import DataLoader, TensorDataset
+try:
+    import torch
+    import torch.nn as nn
+    from torch.utils.data import DataLoader, TensorDataset
+    _NN_MODULE = nn.Module
+except ImportError:
+    torch = None
+    nn = None
+    DataLoader = None
+    TensorDataset = None
+    _NN_MODULE = object
 
 SEED = 2026
 warnings.filterwarnings("ignore", category=ConvergenceWarning)
 warnings.filterwarnings("ignore", category=UserWarning)
 np.random.seed(SEED)
-torch.manual_seed(SEED)
+if torch is not None:
+    torch.manual_seed(SEED)
 
 LEGACY_BUCKETS = [512, 1024, 1408, 2816, 4096, 8192, 16000]
 GO_DYN_LENS = [1186, 1203, 2372, 2389, 3558, 3575, 4744, 4761, 5930, 5947]
@@ -739,7 +748,7 @@ def extract_cnn_sequence(flow, seq_len=128, use_timing=False):
     return arr
 
 
-class Traffic1DCNN(nn.Module):
+class Traffic1DCNN(_NN_MODULE):
     def __init__(self):
         super().__init__()
         self.net = nn.Sequential(
@@ -971,7 +980,7 @@ def netlexicon_token_audit(carrier_flows, benign_flows):
     }
 
 
-class LocalOrderCompactCNN(nn.Module):
+class LocalOrderCompactCNN(_NN_MODULE):
     """Lightweight CPU-trainable 1D-CNN targeting local directional order (arXiv:2611.19864)."""
 
     def __init__(self, seq_len=64):
