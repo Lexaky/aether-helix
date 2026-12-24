@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -133,8 +134,9 @@ func TestC3ExtendedCensorEmulatorRules(t *testing.T) {
 	srv, srvPort, psk := startCensorTestServer(t)
 
 	t.Run("sni_ip_pair_and_time_of_day_window", func(t *testing.T) {
-		hour := 21
-		clk := func() time.Time { return time.Date(2026, 12, 25, hour, 30, 0, 0, time.UTC) }
+		var hour atomic.Int32
+		hour.Store(21)
+		clk := func() time.Time { return time.Date(2026, 12, 25, int(hour.Load()), 30, 0, 0, time.UTC) }
 		proxy := startLocalCensorProxy(t, "127.0.0.1:"+itoa(srvPort), censoremu.Rules{
 			BlockHoursUTC: []int{20, 21, 22},
 			BlockSNIIP:    map[string]bool{"sni-blocked.example@203.0.113.55": true},
@@ -156,7 +158,7 @@ func TestC3ExtendedCensorEmulatorRules(t *testing.T) {
 		}
 
 		// Outside window (09:30 UTC), the exact same (SNI, IP) passes cleanly!
-		hour = 9
+		hour.Store(9)
 		ctx2, cancel2 := context.WithTimeout(context.Background(), 3*time.Second)
 		conn, err := eng.dialRealityConn(ctx2, cfg, proxy.Addr(), "sni-blocked.example", true)
 		cancel2()
