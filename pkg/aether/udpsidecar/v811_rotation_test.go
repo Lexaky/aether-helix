@@ -35,9 +35,12 @@ func TestV811BindSessionPreservesLiveUDPOnMasterRotation(t *testing.T) {
 	reg := conflux.NewServerRegistry(psk, srvOpts, func(st io.ReadWriteCloser) { _ = st.Close() })
 	defer reg.Close()
 
-	var boundSrvSess *conflux.Session
+	boundSrvCh := make(chan *conflux.Session, 1)
 	reg.SetSessionLifecycleHooks(func(sess *conflux.Session, master [32]byte) {
-		boundSrvSess = sess
+		select {
+		case boundSrvCh <- sess:
+		default:
+		}
 		_ = srvUDP.BindSession(sess, master)
 	}, func(sid [16]byte) {
 		srvUDP.UnbindSession(sid)
@@ -73,6 +76,12 @@ func TestV811BindSessionPreservesLiveUDPOnMasterRotation(t *testing.T) {
 	var newMaster [32]byte
 	for i := range newMaster {
 		newMaster[i] = byte(0xC0 + i)
+	}
+	var boundSrvSess *conflux.Session
+	select {
+	case boundSrvSess = <-boundSrvCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for server session bind")
 	}
 	if boundSrvSess == nil {
 		t.Fatal("expected server session bound")

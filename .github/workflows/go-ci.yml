@@ -1,15 +1,18 @@
-name: Go CI (Build, Race Tests, Fuzz Smoke, Vulncheck)
+name: Go CI (Build, Race Tests, Fuzz Smoke, R8 Parity, Vulncheck)
 
 on:
   push:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  schedule:
+    # Weekly Monday 06:00 UTC vulnerability & build check even without new commits
+    - cron: '0 6 * * 1'
   workflow_dispatch:
 
 jobs:
-  build-and-test:
-    name: Build, Vet, Race Tests & Fuzz Smoke
+  build-and-race:
+    name: Build, Vet & Race Tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -24,17 +27,29 @@ jobs:
           go vet ./pkg/... ./cmd/...
           go test -run '^$' ./tools/...
 
-      - name: Build production binaries (Linux server, Windows PC, Android arm64 core)
+      - name: Build production binaries (Linux server, Windows PC, Android arm64 & armv7 core)
         run: |
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /tmp/aether-server-linux ./cmd/aether-server
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /tmp/aether-pc.exe ./cmd/aether-pc
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -tags "with_gvisor" -trimpath -ldflags="-s -w" -o /tmp/libaether_core.so ./cmd/aether-android-core
-          ls -lh /tmp/aether-server-linux /tmp/aether-pc.exe /tmp/libaether_core.so
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -tags "with_gvisor" -trimpath -ldflags="-s -w" -o /tmp/libaether_core_arm64.so ./cmd/aether-android-core
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -tags "with_gvisor" -trimpath -ldflags="-s -w" -o /tmp/libaether_core_armv7.so ./cmd/aether-android-core
+          ls -lh /tmp/aether-server-linux /tmp/aether-pc.exe /tmp/libaether_core_arm64.so /tmp/libaether_core_armv7.so
 
       - name: Run unit & integration tests with race detector
         run: go test -race -p=1 -count=1 ./pkg/... ./cmd/...
 
-      - name: Fuzz smoke tests (parser & crypto framing pre-auth safety)
+  fuzz-smoke:
+    name: Fuzz Smoke (Pre-Auth Parsers & Crypto Framing)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run pre-auth & crypto fuzz smoke targets
         run: |
           go test -run=^$ -fuzz=FuzzHelixFrameDecode -fuzztime=5s ./pkg/aether/helix_crypto
           go test -run=^$ -fuzz=FuzzSPQRShardDecode -fuzztime=5s ./pkg/aether/helix_crypto
@@ -43,6 +58,17 @@ jobs:
           go test -run=^$ -fuzz=FuzzParseClientHello -fuzztime=5s ./pkg/aether/reality
           go test -run=^$ -fuzz=FuzzVerifySessionID -fuzztime=5s ./pkg/aether/reality
           go test -run=^$ -fuzz=FuzzTelemetryTLSParser -fuzztime=5s ./pkg/aether/telemetry
+
+  r8-parity:
+    name: R8 TLSident Parity Matrix & Static JA4T Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
 
       - name: R8 TLSident multi-stack parity matrix & static Windows JA4T gate
         run: |
