@@ -42,13 +42,15 @@
 
 Собран воспроизводимый стенд ([v811_matched.go](tools/dpi_adversary/capture/v811_matched.go), [eval_v811_matched.py](tools/dpi_adversary/eval_v811_matched.py)): по **100 строго сопоставленных потоков** (`25 × web_html`, `25 × json_api`, `25 × bulk_download`, `25 × interactive` с одинаковыми RNG-сидами и идентичным Chrome-133 + HTTP/2 клиентом) + **48 живых потоков публичного HTTPS** ([v811_honest_dpi_report.json](tools/dpi_adversary/data_v811/v811_honest_dpi_report.json)).
 
-### Tier 1 — Паритет TLS 1.3 рукопожатия Reality и active probing: **PASS**
+### Tier 1 — Паритет TLS 1.3 рукопожатия Reality и active probing: **PASS (оба режима)**
 
 Проверено против живого донора `github.com:443` ([reality_parity_v811.json](tools/dpi_adversary/data_v811/reality_parity_v811.json)):
-- `Chrome 133+ uTLS`, `ALPS 17613`, `X25519MLKEM768` (`0x11ec`): **PASS**
-- `JA4S` авторизованного клиента vs fallback-пробера: **`t130200_1301_a56c5b993250 == t130200_1301_a56c5b993250`** (**PASS**)
-- Разница длины `ServerHello`: **`0 B`** (`122 B == 122 B`, **PASS**)
-- Zero-parse fallback splice: **PASS**, локальных TLS-алертов: **`0`**, статическая проверка Windows `JA4T`: **PASS**
+- **Режим по умолчанию (`OuterPQ = false`, 1 TCP-сегмент против дропов ТСПУ):**
+  - `Chrome 133 uTLS`, `ALPS 17613`, длина `ClientHello = 525 B` (`<= 1440 B` MSS, 1 сегмент), `JA4 = t13d1516h2_8daaf6152771_d8a2da3f94cd`: **PASS** *(честный компромисс: отсутствие `X25519MLKEM768` в `key_share` отличимо от стокового Chrome 133 инспекцией списка групп, но внутренний `HLX9`/`HLXA` + `SPQR v2` всегда сохраняют полную постквантовую защиту `ML-KEM-768`)*
+  - `JA4S` auth vs fallback: **`t130200_1301_a56c5b993250 == t130200_1301_a56c5b993250`**, разница `ServerHello`: **`0 B`** (`122 B == 122 B`), zero-parse fallback splice: **PASS**, локальных TLS-алертов: **`0`**
+- **Опциональный режим `OuterPQ = true` (`outer_pq=1`, `X25519MLKEM768 0x11ec`):**
+  - `Chrome 133 uTLS`, `ALPS 17613`, `X25519MLKEM768 (0x11ec)`, длина `ClientHello = 1715 B` (2 сегмента): **PASS**
+  - `JA4S` auth vs fallback: **`t130200_1301_a56c5b993250 == t130200_1301_a56c5b993250`**, разница `ServerHello`: **`0 B`**, zero-parse fallback splice: **PASS**, локальных TLS-алертов: **`0`**, статическая проверка Windows `JA4T`: **PASS**
 
 ### Tier 2 — Пост-рукопожатная ML-неотличимость: **FAIL (не заявляется)**
 

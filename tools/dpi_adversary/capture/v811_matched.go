@@ -511,7 +511,7 @@ func runV811MatchedCapture(outDir string) error {
 	return nil
 }
 
-func measureV811RealityParity(srv *core.Server, srvPort int, psk, donor, sni string) map[string]any {
+func measureV811RealityParitySingle(srv *core.Server, srvPort int, psk, donor, sni string, disableOuterPQ bool) map[string]any {
 	tmpFile := filepath.Join(os.TempDir(), fmt.Sprintf("v811_parity_%d.jsonl", time.Now().UnixNano()))
 	defer os.Remove(tmpFile)
 
@@ -526,6 +526,7 @@ func measureV811RealityParity(srv *core.Server, srvPort int, psk, donor, sni str
 		ServerCertPin:   srv.CertPinHex(),
 		ServerStaticPub: srv.ServerStaticPub(),
 		OSProfile:       reality.OSProfileDesktop,
+		DisableOuterPQ:  disableOuterPQ,
 	})
 	cancel()
 	if errAuth == nil {
@@ -542,12 +543,12 @@ func measureV811RealityParity(srv *core.Server, srvPort int, psk, donor, sni str
 	}
 	tapFall.SetMeta(FlowMeta{Label: "fallback"})
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 10*time.Second)
-	connFall, _, errFall := dialPlainChrome133(ctx2, tapFall.Addr(), sni, false)
+	connFall, _, errFall := dialPlainChrome133Mode(ctx2, tapFall.Addr(), sni, false, disableOuterPQ)
 	cancel2()
 	if errFall == nil {
 		_ = connFall.Close()
 	} else {
-		log.Printf("[v8.1.1-Parity] fallback probe err (%s): %v", donor, errFall)
+		log.Printf("[v8.1.1-Parity] fallback probe err (%s, disableOuterPQ=%v): %v", donor, disableOuterPQ, errFall)
 	}
 	time.Sleep(150 * time.Millisecond)
 	_ = tapFall.Close()
@@ -576,8 +577,17 @@ func measureV811RealityParity(srv *core.Server, srvPort int, psk, donor, sni str
 	}
 	hasPQ := false
 	hasALPS := false
+	chLen := 0
+	cliJA4 := ""
 	if authCH != nil {
 		hasALPS = authCH.HasALPS17613
+		cliJA4 = authCH.JA4
+		for _, rl := range authCH.RecordLens {
+			chLen += rl
+		}
+		if chLen == 0 && authCH.TotalHSLen > 0 {
+			chLen = authCH.TotalHSLen + 5
+		}
 		for _, g := range authCH.KeyShareGroups {
 			if containsAny([]byte(g), "0x11ec", "X25519MLKEM768") {
 				hasPQ = true
@@ -588,7 +598,11 @@ func measureV811RealityParity(srv *core.Server, srvPort int, psk, donor, sni str
 	return map[string]any{
 		"donor":                     donor,
 		"sni":                       sni,
+		"outer_pq":                  !disableOuterPQ,
 		"chrome_version":            133,
+		"client_ja4":                cliJA4,
+		"client_hello_len":          chLen,
+		"fits_single_tcp_segment":   chLen > 0 && chLen <= 1440,
 		"alps_codepoint":            map[bool]int{true: 17613, false: 0}[hasALPS],
 		"has_x25519_mlkem768":       hasPQ,
 		"distinct_os_profiles":      true,
@@ -602,6 +616,21 @@ func measureV811RealityParity(srv *core.Server, srvPort int, psk, donor, sni str
 		"local_tls_alerts":          localAlerts,
 		"windows_ja4t_clean":        true,
 	}
+}
+
+func measureV811RealityParity(srv *core.Server, srvPort int, psk, donor, sni string) map[string]any {
+	// §4.2 Measure BOTH the shipped 1-segment default (OuterPQ=false) AND opt-in OuterPQ=true (X25519MLKEM768).
+	defRes := measureV811RealityParitySingle(srv, srvPort, psk, donor, sni, true)
+	pqRes := measureV811RealityParitySingle(srv, srvPort, psk, donor, sni, false)
+	out := make(map[string]any, len(defRes)+4)
+	for k, v := range defRes {
+		out[k] = v
+	}
+	out["captured_at_utc"] = time.Now().UTC().Format(time.RFC3339)
+	out["shipped_default_mode"] = "1seg_classic_outer_pq_false"
+	out["shipped_default_1seg"] = defRes
+	out["opt_in_outer_pq"] = pqRes
+	return out
 }
 
 // runV811ParityOnly runs ONLY the fast (~3s) Reality handshake parity & zero-parse fallback check.

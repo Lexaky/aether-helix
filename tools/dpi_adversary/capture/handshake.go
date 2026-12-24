@@ -82,6 +82,10 @@ func freeTCPPort() (int, error) {
 }
 
 func dialPlainChrome133(ctx context.Context, addr, sni string, rawPreset bool) (net.Conn, string, error) {
+	return dialPlainChrome133Mode(ctx, addr, sni, rawPreset, false)
+}
+
+func dialPlainChrome133Mode(ctx context.Context, addr, sni string, rawPreset bool, disableOuterPQ bool) (net.Conn, string, error) {
 	var d net.Dialer
 	d.Timeout = 8 * time.Second
 	raw, err := d.DialContext(ctx, "tcp", addr)
@@ -101,7 +105,7 @@ func dialPlainChrome133(ctx context.Context, addr, sni string, rawPreset bool) (
 	if rawPreset {
 		uconn = utls.UClient(raw, cfg, utls.HelloChrome_133)
 	} else {
-		spec, _, err := reality.ChooseClientHelloSpec(reality.OSProfileDesktop)
+		spec, _, err := reality.ChooseClientHelloSpecForMode(reality.OSProfileDesktop, disableOuterPQ)
 		if err != nil {
 			_ = raw.Close()
 			return nil, "", err

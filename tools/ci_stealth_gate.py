@@ -47,20 +47,43 @@ def check_windows_ja4t_static() -> tuple[bool, list[str]]:
     return len(violations) == 0, violations
 
 
+def _evaluate_parity_mode(entry: dict, expect_pq: bool, ja4t_clean: bool) -> tuple[bool, dict]:
+    checks = {
+        "chrome_133_plus": int(entry.get("chrome_version", 0)) >= 133,
+        "alps_17613": int(entry.get("alps_codepoint", 0)) == 17613,
+        "ja4s_match": bool(entry.get("ja4s_match", False)),
+        "server_hello_len_diff_0b": entry.get("server_hello_len_diff") == 0,
+        "zero_parse_splice_passed": bool(entry.get("zero_parse_splice_passed", False)),
+        "zero_local_tls_alerts": int(entry.get("local_tls_alerts", -1)) == 0,
+        "windows_ja4t_no_1mb_override": ja4t_clean and bool(entry.get("windows_ja4t_clean", True)),
+    }
+    if expect_pq:
+        checks["pq_x25519_mlkem768"] = bool(entry.get("has_x25519_mlkem768", False))
+    else:
+        checks["fits_single_tcp_segment"] = bool(entry.get("fits_single_tcp_segment", False))
+        checks["outer_pq_disabled_default"] = not bool(entry.get("has_x25519_mlkem768", True))
+    return all(checks.values()), checks
+
+
 def evaluate_tier1(parity: dict) -> tuple[bool, dict]:
     ja4t_clean, ja4t_violations = check_windows_ja4t_static()
-    checks = {
-        "chrome_133_plus": int(parity.get("chrome_version", 0)) >= 133,
-        "alps_17613": int(parity.get("alps_codepoint", 0)) == 17613,
-        "pq_x25519_mlkem768": bool(parity.get("has_x25519_mlkem768", False)),
-        "ja4s_match": bool(parity.get("ja4s_match", False)),
-        "server_hello_len_diff_0b": parity.get("server_hello_len_diff") == 0,
-        "zero_parse_splice_passed": bool(parity.get("zero_parse_splice_passed", False)),
-        "zero_local_tls_alerts": int(parity.get("local_tls_alerts", -1)) == 0,
-        "windows_ja4t_no_1mb_override": ja4t_clean and bool(parity.get("windows_ja4t_clean", True)),
-    }
-    return all(checks.values()), {
-        "passed": all(checks.values()),
+    if "shipped_default_1seg" in parity and "opt_in_outer_pq" in parity:
+        def_ok, def_checks = _evaluate_parity_mode(parity["shipped_default_1seg"], expect_pq=False, ja4t_clean=ja4t_clean)
+        pq_ok, pq_checks = _evaluate_parity_mode(parity["opt_in_outer_pq"], expect_pq=True, ja4t_clean=ja4t_clean)
+        checks = {f"default_1seg.{k}": v for k, v in def_checks.items()}
+        checks.update({f"opt_in_pq.{k}": v for k, v in pq_checks.items()})
+        return def_ok and pq_ok, {
+            "passed": def_ok and pq_ok,
+            "checks": checks,
+            "donor": parity.get("donor", ""),
+            "auth_ja4s": parity.get("auth_ja4s", ""),
+            "fallback_ja4s": parity.get("fallback_ja4s", ""),
+            "server_hello_len_diff": parity.get("server_hello_len_diff"),
+            "ja4t_static_violations": ja4t_violations,
+        }
+    ok, checks = _evaluate_parity_mode(parity, expect_pq=bool(parity.get("outer_pq", True)), ja4t_clean=ja4t_clean)
+    return ok, {
+        "passed": ok,
         "checks": checks,
         "donor": parity.get("donor", ""),
         "auth_ja4s": parity.get("auth_ja4s", ""),

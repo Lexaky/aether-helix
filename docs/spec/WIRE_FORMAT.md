@@ -64,7 +64,7 @@ In per-user multi-account mode (`pkg/aether/users`), each user has an independen
 
 ## 3. Layer 1: Outer Reality TLS 1.3 Transport & Channel Binding
 
-1. **ClientHello:** Emits a Chrome 133 `uTLS` fingerprint (`ALPS 0x44cd`, `X25519MLKEM768 0x11ec`, `h2` ALPN).
+1. **ClientHello:** Emits a Chrome 133 `uTLS` fingerprint (`ALPS 0x44cd`, `h2` ALPN). By default (`OuterPQ = false`, v8.2.7+), the outer ClientHello omits `X25519MLKEM768` so the entire ClientHello fits inside a single TCP segment (`525 B <= 1440 B` MSS, avoiding middlebox drops of multi-segment ClientHellos) while inner Layer-2 `HLX9`/`HLXA` + `SPQR v2` unconditionally provide full FIPS 203 `ML-KEM-768` PQ confidentiality. When opted in (`outer_pq=1`), the ClientHello includes `X25519MLKEM768` (`0x11ec`, `1715 B`, 2 TCP segments).
 2. **Authentication:** The 32-byte TLS `SessionID` carries an ECDH-bound authenticator derived from `X25519(client_ephem, server_static_pub)` and either legacy PSK or O(1) masked `UserID`.
 3. **Zero-Parse Fallback Splice:** Any connection whose `SessionID` fails authentication is raw-spliced at the TCP level to the live Reality donor (e.g., `github.com:443`) with zero local TLS alerts and 0-byte `ServerHello` / `JA4S` discrepancy.
 4. **Channel Binding (`cb`) & Outer PQ Gate (`outerPQ`):**
