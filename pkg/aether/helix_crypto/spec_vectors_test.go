@@ -3,6 +3,7 @@ package helix_crypto
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/mlkem"
 	"encoding/hex"
 	"encoding/json"
 	"os"
@@ -149,12 +150,22 @@ type SpecTestVectors struct {
 		WireHex    string `json:"wire_hex"`
 		CMT4TagHex string `json:"cmt4_tag_hex"`
 	} `json:"stateless_cmt4"`
+
+	// Crypto Hygiene (IACR ePrint 2026/3388): deterministic ACVP ML-KEM-768 negative mutation vectors.
+	ACVPMLKEM768Negative struct {
+		EKCoeffEqQ3329Hex  string `json:"ek_coeff_eq_q_3329_hex"`
+		EKCoeffMax4095Hex  string `json:"ek_coeff_max_4095_hex"`
+		EKTruncatedLen     int    `json:"ek_truncated_len"`
+		CTTruncatedLen     int    `json:"ct_truncated_len"`
+		ModulusQ           int    `json:"modulus_q"`
+		ExpectedRejectAll  bool   `json:"expected_reject_all"`
+	} `json:"acvp_mlkem768_negative"`
 }
 
 func computeSpecTestVectors(t *testing.T) SpecTestVectors {
 	t.Helper()
 	var v SpecTestVectors
-	v.SpecVersion = "Aether-Helix-v8.2.1"
+	v.SpecVersion = "Aether-Helix-v8.2.6"
 
 	// 1. PSK derivation
 	const pskStr = "aether-helix-spec-vector-psk-2026"
@@ -491,6 +502,26 @@ func computeSpecTestVectors(t *testing.T) SpecTestVectors {
 	v.StatelessCMT4.PlainUTF8 = slPlain
 	v.StatelessCMT4.WireHex = hex.EncodeToString(slWire)
 	v.StatelessCMT4.CMT4TagHex = hex.EncodeToString(slCMT[:])
+
+	// 11. ACVP ML-KEM-768 negative mutation vectors (IACR ePrint 2026/3388):
+	//     Verify modulus-check rejection (coeff = q=3329 and 4095) and invalid lengths fail closed.
+	ekBadQ := buildMutatedMLKEM768EK(t, 0, 3329, 0)
+	ekBadMax := buildMutatedMLKEM768EK(t, 0, 4095, 4095)
+	if _, err := mlkem.NewEncapsulationKey768(ekBadQ); err == nil {
+		t.Fatal("ACVP negative vector ekBadQ (coeff=3329) unexpectedly accepted")
+	}
+	if _, err := mlkem.NewEncapsulationKey768(ekBadMax); err == nil {
+		t.Fatal("ACVP negative vector ekBadMax (coeff=4095) unexpectedly accepted")
+	}
+	if _, err := mlkem.NewEncapsulationKey768(ekBadQ[:mlkem.EncapsulationKeySize768-1]); err == nil {
+		t.Fatal("ACVP negative vector truncated EK (1183B) unexpectedly accepted")
+	}
+	v.ACVPMLKEM768Negative.EKCoeffEqQ3329Hex = hex.EncodeToString(ekBadQ)
+	v.ACVPMLKEM768Negative.EKCoeffMax4095Hex = hex.EncodeToString(ekBadMax)
+	v.ACVPMLKEM768Negative.EKTruncatedLen = mlkem.EncapsulationKeySize768 - 1
+	v.ACVPMLKEM768Negative.CTTruncatedLen = mlkem.CiphertextSize768 - 1
+	v.ACVPMLKEM768Negative.ModulusQ = 3329
+	v.ACVPMLKEM768Negative.ExpectedRejectAll = true
 
 	return v
 }

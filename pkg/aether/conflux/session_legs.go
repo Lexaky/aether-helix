@@ -1137,6 +1137,18 @@ func (s *Session) rtoWatchdogLoop() {
 				if adaptive > stallThresh {
 					stallThresh = adaptive
 				}
+				ackedB := al.ackedBytes.Load()
+				rxB := al.rxBytes.Load()
+				// v8.2.6: Warmed legs (past the 16-32 KiB TSPU early-curtain zone with wire-confirmed
+				// ackedB > StallMaxBytes or rxB > 2*StallMaxBytes) use 3x StallTimeout (6s for default 2s)
+				// so transient WAN bufferbloat on saturated 4-leg sessions never causes false teardown churn,
+				// while unwarmed legs still detect 16 KiB early curtains in ~2s!
+				warmed := ackedB > s.cfg.StallMaxBytes || rxB > s.cfg.StallMaxBytes*2
+				if warmed {
+					if warmThresh := s.cfg.StallTimeout * 3; warmThresh > stallThresh {
+						stallThresh = warmThresh
+					}
+				}
 				if isHighLatencyMailCarrier(al.carrier) && stallThresh < 45*time.Second {
 					stallThresh = 45 * time.Second
 				}
@@ -1152,8 +1164,9 @@ func (s *Session) rtoWatchdogLoop() {
 				}
 				al.retiring.Store(true)
 				totalStalls := s.StallEvents.Add(1)
-				ackedB := al.ackedBytes.Load()
-				rxB := al.rxBytes.Load()
+				// Re-read counters right before event construction so telemetry reflects final byte counts.
+				ackedB = al.ackedBytes.Load()
+				rxB = al.rxBytes.Load()
 				// Genuine TSPU early curtains stall before substantial bidirectional traffic is
 				// wire-confirmed (ackedB <= StallMaxBytes && rxB <= 2*StallMaxBytes).
 				// v8.2.5: Do NOT cap txB because Android's local SO_SNDBUF can absorb 300-500 KiB

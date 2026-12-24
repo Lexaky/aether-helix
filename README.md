@@ -1,10 +1,10 @@
-# Aether-Helix v8.2 (`proto-lab`)
+# Aether-Helix v8.2.6 (`proto-lab`)
 
-Исследовательский и личный крипто-транспортный стек обхода сигнатурного DPI и активного пробинга (**Reality TLS 1.3 + постквантовое криптоядро `HLX9`/`HLXA`/`HLC9`/`HLR6` + мультиплексор `Conflux` + CDN `Helix-XHTTP` (R4 PQ Bearer) + `UDP-Sidecar` (R6 SW-RLNC + RL-CC)**) с клиентами для Windows TUI и Android VPN.
+Исследовательский и личный крипто-транспортный стек обхода сигнатурного DPI и активного пробинга (**Reality TLS 1.3 (OuterPQ default + R7 Block-A-Mole SNI subsets) + постквантовое криптоядро `HLX9`/`HLXA`/`HLC9`/`HLR6` + мультиплексор `Conflux` + CDN `Helix-XHTTP` (R4 PQ Bearer) + `UDP-Sidecar` (R6 SW-RLNC + RL-CC)**) с клиентами для Windows TUI и Android VPN.
 
 > **Статус и ограничения (прочитайте до использования):**
 > - Проект **не проходил независимый внешний криптографический аудит** и не предназначен для пользователей из групп высокого риска.
-> - **Anti-ML невидимость НЕ доказана:** на 400 строго сопоставленных живых потоках v8.1.1 выделенные ML-классификаторы (`RandomForest`, `HistGBDT`, `MLP`, `1D-CNN`, `LOWO`) по-прежнему отличают трафик Helix от прямого HTTP/2 с **ROC-AUC = 1.0** (см. раздел ниже и [docs/spec/THREAT_MODEL.md](docs/spec/THREAT_MODEL.md)). Эмпирически подтверждена именно **Tier-1 маскировка Reality TLS 1.3** (`JA4S`, `0B ServerHello diff`, zero-parse fallback splice, `0` локальных TLS-алертов).
+> - **Anti-ML невидимость НЕ доказана:** на 400 строго сопоставленных потоках v8.1.1 и на 4-дневной полевой выборке v8.2.5 (`3 257` трасс Wi-Fi + LTE) выделенные ML-классификаторы (`RandomForest`, `HistGBDT`, `MLP`, `1D-CNN`, `LOWO`, `Local-Order CNN`) по-прежнему отличают трафик Helix от прямого HTTP/2 с **ROC-AUC = 0.995–1.000** (кроме переноса `wifi → cellular`, где MLP падает до `0.4691`). В v8.2.6 эксперимент Этапа 4 с low-BWO дроблением раннего окна также показал отрицательный результат (`BWO +11.4% → +13.8%`, `AUC = 1.0`) и был честно откачен из прод-кода (см. [docs/spec/THREAT_MODEL.md](docs/spec/THREAT_MODEL.md)). Эмпирически подтверждена именно **Tier-1 маскировка Reality TLS 1.3** (`JA4S`, `0B ServerHello diff`, zero-parse fallback splice, `0` локальных TLS-алертов).
 > - Лицензия: [MIT](LICENSE).
 
 ---
@@ -13,7 +13,7 @@
 
 - **[docs/spec/WIRE_FORMAT.md](docs/spec/WIRE_FORMAT.md)** — байтовый формат `HLX9` / `HLC9` / `HLR6`, фрейминг `H14`, Bellare-Hoang `CTX` (`CMT-4`), `SPQR v2`, R4 PQ-FS `maskedUID`, Conflux `opAttachV2` / `CmdManifest`.
 - **[docs/spec/THREAT_MODEL.md](docs/spec/THREAT_MODEL.md)** — модель угроз, границы доверия и явный список ограничений (включая границу между R4 PQ-FS `maskedUID` и классическим 32B Reality `SessionID`).
-- **[docs/spec/test_vectors.json](docs/spec/test_vectors.json)** — детерминированные hex-тест-векторы (12 групп, включая R4 PQ-AKEM и R5 hash-chain/witness манифест, автоматически проверяются `TestSpecGoldenVectors` в CI).
+- **[docs/spec/test_vectors.json](docs/spec/test_vectors.json)** — детерминированные hex-тест-векторы (13 групп, включая R4 PQ-AKEM, R5 hash-chain/witness манифест и негативные ACVP ML-KEM-768 векторы `ePrint 2026/3388`, автоматически проверяются `TestSpecGoldenVectors` в CI).
 - **[docs/spec/OPERATIONS.md](docs/spec/OPERATIONS.md)** — развёртывание `systemd`, `users.json`, ротация ключей, Caddy/Nginx/Cloudflare CDN для `XHTTP`.
 - **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** — воспроизводимые замеры рукопожатий, пропускной способности и BWO (`tools/bench/run_benchmarks.ps1`).
 - **[docs/formal/README.md](docs/formal/README.md)** — символьные модели Verifpal 1.6.9, ProVerif и Tamarin.
@@ -25,7 +25,7 @@
 
 | Слой | Пакет | Что реально реализовано |
 | :--- | :--- | :--- |
-| **Внешняя маскировка (`Reality`)** | `pkg/aether/reality` | Chrome 133 `uTLS` (`ALPS 17613`, `X25519MLKEM768`), ECDH-bound `SessionID` (вкл. O(1) masked-`UserID`), Zero-Parse Fallback Splice на живого донора, `SetMultipathTCP(false)`, ротация пула из 28 проверенных SNI, экспорт RFC 5705 `EKM` |
+| **Внешняя маскировка (`Reality`)** | `pkg/aether/reality` | Chrome 133 `uTLS` (`ALPS 17613`, `X25519MLKEM768`, `OuterPQ: true` по умолчанию с авто-откатом), ECDH-bound `SessionID` (вкл. O(1) masked-`UserID`), Zero-Parse Fallback Splice на живого донора, `SetMultipathTCP(false)`, R7 Block-A-Mole per-user/per-epoch `k>=8` подмножества пула 28 SNI (`sni_subset.go`), экспорт RFC 5705 `EKM` |
 | **Криптоядро (`HLX9` / `HLXA` / `HLC9` / `HLR6`)** | `pkg/aether/helix_crypto` | Только канонические рукопожатия (`HLX5/HLR5/HLX6/HLX7/HLX8/HLC8` отключены fail-closed): X-Wing (`X25519 EE+ES` + Kemeleon FIPS 203 `ML-KEM-768`), R4-wire `HLXA` (1-RTT PQ Forward-Secret анонимная multi-user аутентификация с 6-часовой авторотацией `AnonPQKeyRing`), `HLC9` (строго при `outerPQ && len(cb) >= 32`), 0-RTT `HLR6`, 256-бит Bellare-Hoang `CTX` (`CMT-4`), `SPQR v2`, Ed25519 Signed Server Manifest |
 | **Мультиплексор (`Conflux`)** | `pkg/aether/conflux` | Многопутевой мультиплексор потоков, скоринг очередей интерактивных/bulk-потоков (эвристика по мотивам UniProxy), `BBRv3`-подобный пейсинг, `opAttachV2` + `opAttachExpired (0xA5)`, `CmdManifest (0x0E)`, `CmdUDPMigrate (0x0F)`, `cmdDATAGRAM` |
 | **Эвристический шейпинг (`Morph`)** | `pkg/aether/morph` | Компактные эвристики раннего окна и бюджетного паддинга (`balanced` `+11.4%` BWO, `adaptive` `+12.5%` BWO). **Не является доказанной защитой от ML-DPI** |

@@ -212,6 +212,13 @@ authTag      = BLAKE3-LP(tagKey, "helix-akem-tag-pq-v82",
    - `Authorization: Bearer r4.<RawURLEncoding(1152B PQMaskedIdentityWithPub)>` (strict exact length `1539` chars enforced before base64 allocation).
    - `r4Nonce = BLAKE3("helix-xhttp-r4-nonce-v82:" || sidHex || ":" || ts || ":" || nonceHex)` binds session ID, timestamp, and `X-Request-Id` nonce into the PQ-AKEM seal so CDN edges cannot unmask `UserID` even knowing `srvStaticPub`.
 
+### 4.7 ACVP ML-KEM-768 Input Validation & Implicit Rejection (`ePrint 2026/3388`, v8.2.6)
+
+Per FIPS 203 and the ACVP mutation analysis in IACR ePrint 2026/3388:
+- **Modulus check (`< q = 3329`):** Every 12-bit polynomial coefficient in an encapsulation key (`ek`, 1184B) MUST satisfy `c < 3329` (`3328` accepted; `3329..4095` rejected fail-closed). Enforced by Go stdlib `crypto/mlkem.NewEncapsulationKey768`, `SealAnonymousAKEMIdentityPQ`, and `KemeleonEncodeEK768Checked`. `KemeleonDecodeEK768` reduces wire bytes modulo `3329^768`, guaranteeing canonical `[0..3328]` coefficients without panic on arbitrary wire inputs.
+- **Length checks:** `ek != 1184B` and `ct != 1088B` are rejected fail-closed prior to decapsulation or key derivation.
+- **Implicit rejection + AUD-04:** Corrupted ML-KEM-768 ciphertexts trigger FIPS 203 implicit rejection (pseudorandom shared secret), causing constant-time MAC failure (`OpenAnonymousAKEMIdentityPQ` / `cliAuth` / `srvConfirm`) with **zero** `ReplayCache` pollution. Deterministic negative vectors live in `acvp_mlkem768_negative` in `docs/spec/test_vectors.json` (`TestACVPMLKEM768*` & `TestSpecGoldenVectors`).
+
 ---
 
 ## 5. Layer 3: H14 Encrypted Data Frames & Key Ratcheting
@@ -255,6 +262,10 @@ Plaintext (plainLen = 3 + len(payload) + padLen):
   - Payload hash: `ManifestPayloadHash(pay) = BLAKE3_256("helix-manifest-chain-v82:" || pay)`.
   - Optional independent witness co-signatures (`witnesses`, capped at `<= 16`, deduplicated by 32B `WitnessPub`): Ed25519 signature over `"helix-manifest-witness-v82:" || SignerPub(32B) || Payload`.
   - Same-epoch conflicting payload triggers `ErrManifestEquivocation`; broken `prev_hash` triggers `ErrManifestChainBroken`; golden vector: `signed_manifest_chain` in `docs/spec/test_vectors.json`; fuzzed by `FuzzUnmarshalSignedStatement`.
+  - **v9.0 PQ Witness Aggregation Roadmap (`Dovetail`, IACR ePrint 2026/3543):** Ed25519 witness co-signatures remain the production v8.x authentication layer (short-lived manifest authenticity does not suffer from HNDL confidentiality loss, and PQLint forbids hand-rolling lattice signature schemes). For v9.0, once audited Go stdlib / `x/crypto` FIPS 204 `ML-DSA` + witness aggregation support ships, `ServerManifest.WitnessSigs` will gain a versioned `alg: "mldsa-dovetail"` path to compress `<= 16` PQ witness proofs into a single compact aggregate witness without breaking v8.x manifest parsing.
+- **Per-User / Per-Epoch k-Anonymous SNI Subsets (`R7 Block-A-Mole`, `arXiv:2606.08886`, v8.2.6):**
+  - In multi-user mode (`ShortID != 0`), `reality.DeriveUserSNISubset(pool, userID, manifestEpoch, k=8)` and `reality.OrderUserSNIsWithFallback` compute a deterministic keyed Fisher-Yates permutation over the deduplicated donor SNI pool using `permKey = BLAKE3_256("helix-r7-sni-subset-v826" || userID[8] || u64be(epoch))` and per-step `BLAKE3_keyed_256(permKey, u32be(i))`.
+  - Enforces a strict `k >= 8` (`MinUserSNISubsetSize = 8`) anonymity floor so every SNI is shared by a broad user anonymity set while limiting single-user enumeration exposure to `8/28` (`28.6%`) per epoch, with smooth fallback across the remaining pool and automatic rotation whenever `SignedServerStatement.Epoch` advances.
 - **Stork Direct-UDP Migration (`CmdUDPMigrate = 0x0F`):** Delivers encrypted one-time migration nonce bound to `sessionMaster` for 1-RTT direct UDP path promotion.
 - **Stateless Packet AEAD (`SealStatelessPacket` / `OpenStatelessPacket`):**
   ```text

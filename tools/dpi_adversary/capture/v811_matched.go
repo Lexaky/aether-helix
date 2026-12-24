@@ -149,7 +149,7 @@ func runV811MatchedCapture(outDir string) error {
 	// Pick a reachable TLS 1.3 + H2 donor from DefaultDonors (prefer github.com:443).
 	activeDonor := reality.DefaultDonor
 	activeSNI := "github.com"
-	for _, cand := range []string{"github.com:443", "www.figma.com:443", "www.cloudflare.com:443", "ya.ru:443"} {
+	for _, cand := range []string{"github.com:443", "www.figma.com:443", "www.ubuntu.com:443", "ya.ru:443"} {
 		c, derr := net.DialTimeout("tcp", cand, 3*time.Second)
 		if derr == nil {
 			_ = c.Close()
@@ -220,11 +220,11 @@ func runV811MatchedCapture(outDir string) error {
 			interPath: "/robots.txt",
 		},
 		{
-			host:      "www.cloudflare.com",
-			addr:      "www.cloudflare.com:443",
-			htmlPaths: []string{"/", "/cdn-cgi/trace", "/robots.txt"},
-			apiPaths:  []string{"/cdn-cgi/trace", "/robots.txt", "/cdn-cgi/trace", "/robots.txt"},
-			interPath: "/cdn-cgi/trace",
+			host:      "www.ubuntu.com",
+			addr:      "www.ubuntu.com:443",
+			htmlPaths: []string{"/", "/robots.txt", "/download"},
+			apiPaths:  []string{"/robots.txt", "/security", "/robots.txt", "/server"},
+			interPath: "/robots.txt",
 		},
 		{
 			host:      "ya.ru",
@@ -371,6 +371,7 @@ func runV811MatchedCapture(outDir string) error {
 					ServerCertPin:   srv.CertPinB64(),
 					SNI:             srv.EffectiveSNI(),
 					StealthProfile:  profile,
+					OuterPQ:         true,
 					Carrier:         core.CarrierHelix,
 					SocksAddr:       fmt.Sprintf("127.0.0.1:%d", socksPort),
 					HTTPAddr:        fmt.Sprintf("127.0.0.1:%d", httpPort),
@@ -467,6 +468,7 @@ func runV811MatchedCapture(outDir string) error {
 				ServerCertPin:   tc.srv.CertPinB64(),
 				SNI:             tc.srv.EffectiveSNI(),
 				StealthProfile:  tc.prof,
+				OuterPQ:         true,
 				Carrier:         core.CarrierHelix,
 				SocksAddr:       fmt.Sprintf("127.0.0.1:%d", socksPort),
 				HTTPAddr:        fmt.Sprintf("127.0.0.1:%d", httpPort),
@@ -615,7 +617,7 @@ func runV811ParityOnly(outDir string) error {
 
 	activeDonor := reality.DefaultDonor
 	activeSNI := "github.com"
-	for _, cand := range []string{"github.com:443", "www.figma.com:443", "www.cloudflare.com:443", "ya.ru:443"} {
+	for _, cand := range []string{"github.com:443", "www.figma.com:443", "www.ubuntu.com:443", "ya.ru:443"} {
 		c, derr := net.DialTimeout("tcp", cand, 3*time.Second)
 		if derr == nil {
 			_ = c.Close()

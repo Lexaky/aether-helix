@@ -158,7 +158,7 @@ type Config struct {
 	DonorAuto       bool        `json:"donor_auto,omitempty"`        // Enable automatic nearby TLS 1.3+H2 donor selection
 	StealthProfile  string      `json:"stealth_profile,omitempty"`   // "balanced" (default) | "daita-max"
 	DesyncMode      string      `json:"desync_mode,omitempty"`       // ""/"auto" (default) | "tlsrec_soft" | "tlsrec"
-	OuterPQ         bool        `json:"outer_pq,omitempty"`          // Opt-in outer X25519MLKEM768 ClientHello (~1750B 2-seg); default false (~517B 1-seg X25519 + full inner HLX8 ML-KEM-768, immune to 3-strike PQ TSPU blackhole!)
+	OuterPQ         bool        `json:"outer_pq"`                    // Outer X25519MLKEM768 ClientHello (~1750B Chrome 133 parity; default true in v8.2.6 with automatic classical X25519 fallback on first dial timeout)
 	Carrier         CarrierMode `json:"carrier"`                     // auto | helix | anytls | obscura | huma | masque
 	SocksAddr       string      `json:"socks_addr"`                  // Local SOCKS5 listen address (default 127.0.0.1:10808)
 	HTTPAddr        string      `json:"http_addr"`                   // Local HTTP CONNECT proxy address (default 127.0.0.1:10809)
@@ -200,6 +200,7 @@ func DefaultConfig(host, psk string) Config {
 		SNI:            sni,
 		QUICSNI:        sni,
 		StealthProfile: StealthBalanced,
+		OuterPQ:        true,
 		Carrier:        CarrierAuto,
 		SocksAddr:      "127.0.0.1:10808",
 		HTTPAddr:       "127.0.0.1:10809",
@@ -235,6 +236,8 @@ func (c Config) ToURI() string {
 	}
 	if c.OuterPQ {
 		q.Set("outer_pq", "1")
+	} else {
+		q.Set("outer_pq", "0")
 	}
 	if c.DonorAuto {
 		q.Set("donor_auto", "1")
@@ -549,9 +552,9 @@ func ParseURI(raw string) (Config, error) {
 	}
 
 	var (
-		// Default UDPRelay to true when omitted from legacy JSON or URL-style URIs;
-		// explicit `"udp_relay": false` or `?udp=0` overrides this to false.
-		cfg   = Config{UDPRelay: true}
+		// Default UDPRelay and OuterPQ to true when omitted from legacy JSON or URL-style URIs;
+		// explicit `"udp_relay": false` / `?udp=0` or `"outer_pq": false` / `?outer_pq=0` overrides to false.
+		cfg   = Config{UDPRelay: true, OuterPQ: true}
 		query url.Values
 	)
 

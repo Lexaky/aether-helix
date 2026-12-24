@@ -33,8 +33,9 @@ type BenignTarget struct {
 }
 
 // DefaultBenignTargets spans diverse reachable TLS 1.3 CDNs/stacks (GitHub, Go/Google,
-// Mozilla, Kernel, ArchLinux, Netlify, JetBrains, Kubernetes, Habr, RBC, Fastly, Cloudflare)
-// while excluding Fastly 151.101.*.223 (www.python.org) which times out 100% on RU home ISPs.
+// Mozilla, Kernel, ArchLinux, Netlify, JetBrains, Kubernetes, Habr, RBC, Fastly, Ubuntu/Canonical)
+// while excluding Fastly 151.101.*.223 (www.python.org) and flaky Cloudflare (www.cloudflare.com,
+// 42% timeouts on RU ISPs in Dec 2026 Stage-3 telemetry).
 var DefaultBenignTargets = []BenignTarget{
 	{Host: "github.com", Paths: []string{"/robots.txt", "/favicon.ico", "/features", "/security", "/pricing", "/about", "/topics", "/explore"}, Workload: "web_h2_session", MaxBytes: 24 << 10},
 	{Host: "go.dev", Paths: []string{"/robots.txt", "/favicon.ico", "/", "/doc/", "/learn/", "/solutions/", "/blog/", "/dl/"}, Workload: "web_h2_session", MaxBytes: 24 << 10},
@@ -47,7 +48,7 @@ var DefaultBenignTargets = []BenignTarget{
 	{Host: "habr.com", Paths: []string{"/robots.txt", "/favicon.ico", "/ru/articles/", "/ru/news/", "/ru/hubs/", "/ru/flows/develop/", "/ru/flows/admin/", "/ru/flows/popsci/"}, Workload: "web_h2_session", MaxBytes: 24 << 10},
 	{Host: "www.rbc.ru", Paths: []string{"/robots.txt", "/favicon.ico", "/", "/economics/", "/technology_and_media/", "/finances/", "/business/", "/society/"}, Workload: "web_h2_session", MaxBytes: 24 << 10},
 	{Host: "www.fastly.com", Paths: []string{"/robots.txt", "/favicon.ico", "/", "/products/", "/pricing/", "/about/", "/security/", "/blog/"}, Workload: "web_h2_session", MaxBytes: 24 << 10},
-	{Host: "www.cloudflare.com", Paths: []string{"/robots.txt", "/favicon.ico", "/", "/plans/", "/learning/", "/network/", "/trust-hub/", "/about-overview/"}, Workload: "web_h2_session", MaxBytes: 24 << 10},
+	{Host: "www.ubuntu.com", Paths: []string{"/robots.txt", "/favicon.ico", "/", "/download", "/desktop", "/server", "/security", "/cloud"}, Workload: "web_h2_session", MaxBytes: 24 << 10},
 }
 
 // BenignSamplerConfig configures periodic background open-world benign HTTPS sampling.

@@ -142,6 +142,7 @@ type ClientEngine struct {
 	sniCooldown             map[string]time.Time
 	udpAttachActive        atomic.Bool
 	forceClassicOuterPQ    atomic.Bool
+	pqTimeoutStreak        atomic.Int32
 	lastConnectErr         string
 
 	// Telemetry
@@ -458,6 +459,25 @@ func (e *ClientEngine) dialSNICandidates(cfg Config) []string {
 			}
 		}
 	}
+	if len(candidates) > 1 && strings.TrimSpace(cfg.ShortID) != "" {
+		if uid, err := ParseShortID(cfg.ShortID); err == nil && uid != ([8]byte{}) {
+			var epoch uint64
+			if fm := e.getFailoverManager(); fm != nil {
+				epoch = fm.ManifestEpoch()
+			}
+			// Stage 5 (R7 Block-A-Mole): When the server advertises a multi-SNI pool (AltSNIs or
+			// SignedServerStatement manifest), order the full pool by deterministic (userID, epoch)
+			// k-anonymous subset. On single-donor configs (empty AltSNIs & manifest), keep explicit
+			// cfg.SNI at index 0 so single-SNI servers never reject it with fallback_sni, while still
+			// permuting the fallback tail per-user.
+			if len(cfg.AltSNIs) > 0 || len(manifestSNIs) > 0 {
+				candidates = reality.OrderUserSNIsWithFallback(candidates, uid, epoch, reality.DefaultUserSNISubsetSize)
+			} else if len(candidates) > 2 {
+				tail := reality.OrderUserSNIsWithFallback(candidates[1:], uid, epoch, reality.DefaultUserSNISubsetSize)
+				candidates = append([]string{candidates[0]}, tail...)
+			}
+		}
+	}
 	return candidates
 }
 
@@ -467,6 +487,9 @@ func (e *ClientEngine) dialSNICandidates(cfg Config) []string {
 func (e *ClientEngine) currentDialSNI(cfg Config) string {
 	candidates := e.dialSNICandidates(cfg)
 	if len(candidates) <= 1 {
+		if len(candidates) == 1 {
+			return candidates[0]
+		}
 		return cfg.SNI
 	}
 	if e.desyncLevel.Load() < 3 && e.activeSNIIdx.Load() == 0 {
@@ -475,7 +498,7 @@ func (e *ClientEngine) currentDialSNI(cfg Config) string {
 		primaryCooled := len(e.sniCooldown) > 0 && time.Now().Before(e.sniCooldown[strings.ToLower(candidates[0])])
 		e.desyncMu.Unlock()
 		if !primaryCooled {
-			return cfg.SNI
+			return candidates[0]
 		}
 	}
 	rawIdx := int(e.activeSNIIdx.Load())
@@ -510,6 +533,7 @@ func (e *ClientEngine) markSNICooldownLocked(sni string, d time.Duration) {
 }
 
 func (e *ClientEngine) onHealthyRealityDial(cfg Config) {
+	e.pqTimeoutStreak.Store(0)
 	base := initialDesyncLevel(cfg.DesyncMode)
 	cur := e.desyncLevel.Load()
 	if cur <= base {
@@ -818,8 +842,8 @@ func (e *ClientEngine) handleStallEscalation(legID uint64, carrier string, txByt
 	e.desyncMu.Unlock()
 
 	nextSNI := e.currentDialSNI(cfg)
-	e.Logf("StallBreaker triggered (leg=%d carrier=%s tx=%dB curtain=%v) -> escalating next dial to desync=%s (level=%d, sni=%s)",
-		legID, carrier, txBytes, curtain, mode, next, nextSNI)
+	e.Logf("StallBreaker triggered (leg=%d carrier=%s tx=%dB acked=%dB rx=%dB curtain=%v) -> escalating next dial to desync=%s (level=%d, sni=%s)",
+		legID, carrier, txBytes, ackedBytes, rxBytes, curtain, mode, next, nextSNI)
 	if col := e.getTelemetry(); col != nil {
 		pq := cfg.OuterPQ && !e.forceClassicOuterPQ.Load()
 		col.RecordEvent(telemetry.DPIEvent{
@@ -829,10 +853,13 @@ func (e *ClientEngine) handleStallEscalation(legID uint64, carrier string, txByt
 			DesyncMode: mode,
 			OuterPQ:    &pq,
 			TxBytes:    txBytes,
+			RxBytes:    rxBytes,
 			ErrClass:   "stall_16kb",
 			Detail: map[string]any{
 				"leg_id":       legID,
 				"curtain":      curtain,
+				"acked_bytes":  ackedBytes,
+				"rx_bytes":     rxBytes,
 				"desync_level": next,
 				"next_sni":     nextSNI,
 			},
@@ -847,6 +874,8 @@ func (e *ClientEngine) handleStallEscalation(legID uint64, carrier string, txByt
 				"leg_id":       legID,
 				"leg_carrier":  carrier,
 				"tx_bytes":     txBytes,
+				"acked_bytes":  ackedBytes,
+				"rx_bytes":     rxBytes,
 				"curtain":      curtain,
 				"desync_level": next,
 				"desync_mode":  mode,
@@ -945,7 +974,7 @@ func (e *ClientEngine) Status() EngineStatus {
 	}
 
 	return EngineStatus{
-		Version:           "8.2.5",
+		Version:           "8.2.6",
 		LastConnectErr:    lastConnErr,
 		Running:           running,
 		ActiveCarrier:     ac,
@@ -1174,6 +1203,7 @@ func (e *ClientEngine) Start(cfg Config) error {
 	e.desyncLevel.Store(initialDesyncLevel(cfg.DesyncMode))
 	e.activeSNIIdx.Store(0)
 	e.forceClassicOuterPQ.Store(false)
+	e.pqTimeoutStreak.Store(0)
 	e.udpRelayEnabled.Store(cfg.UDPRelay)
 
 	e.mu.Lock()
@@ -1446,24 +1476,28 @@ func (e *ClientEngine) dialRealityConn(ctx context.Context, cfg Config, addr, sn
 		if ctx.Err() == nil && reality.IsClientHelloRSTOrEOF(err) {
 			e.handleFastTorstEscalation(err)
 		} else if isDialTimeoutErr(err) {
+			// Always rotate past a timed-out/blackholed SNI first so a single blocked SNI never
+			// stalls retries or permanently disables OuterPQ across the entire healthy SNI pool!
+			e.handleSNITimeoutRotation(sni, err)
 			if !rOpts.DisableOuterPQ {
-				if e.forceClassicOuterPQ.CompareAndSwap(false, true) {
-					e.Logf("Outer PQ ClientHello timed out (%v); switching to 1-segment Chrome X25519 + inner HLX9 ML-KEM-768", err)
-					if col := e.getTelemetry(); col != nil {
-						pq := false
-						col.RecordEvent(telemetry.DPIEvent{
-							Kind:       "pq_fallback_classical",
-							Carrier:    "helix",
-							SNI:        sni,
-							DesyncMode: rOpts.DesyncMode,
-							OuterPQ:    &pq,
-							ErrClass:   diag.ClassifyError(err),
-							Error:      err.Error(),
-						})
+				streak := e.pqTimeoutStreak.Add(1)
+				if streak >= 2 || len(e.dialSNICandidates(cfg)) <= 1 {
+					if e.forceClassicOuterPQ.CompareAndSwap(false, true) {
+						e.Logf("Outer PQ ClientHello timed out %dx (%v); switching to 1-segment Chrome X25519 + inner HLX9 ML-KEM-768", streak, err)
+						if col := e.getTelemetry(); col != nil {
+							pq := false
+							col.RecordEvent(telemetry.DPIEvent{
+								Kind:       "pq_fallback_classical",
+								Carrier:    "helix",
+								SNI:        sni,
+								DesyncMode: rOpts.DesyncMode,
+								OuterPQ:    &pq,
+								ErrClass:   diag.ClassifyError(err),
+								Error:      err.Error(),
+							})
+						}
 					}
 				}
-			} else {
-				e.handleSNITimeoutRotation(sni, err)
 			}
 		}
 	}

@@ -414,7 +414,28 @@ func (s *Server) KickUser(userID [8]byte) int {
 	return s.helixReg.KickUser(userID)
 }
 
+// AllowedAltSNIsForUser returns a deterministic Block-A-Mole (Stage 5 R7, arXiv:2606.08886)
+// k-anonymous SNI subset (k >= 8) derived from the server's active donor pool for (userID, epoch).
+// Returns nil when the server runs in single-donor/loopback mode without a multi-donor pool.
+func (s *Server) AllowedAltSNIsForUser(userID [8]byte, epoch uint64) []string {
+	alt := s.AllowedAltSNIs()
+	if len(alt) == 0 {
+		return nil
+	}
+	pool := make([]string, 0, 1+len(alt))
+	if eff := strings.TrimSpace(s.effectiveSNI); eff != "" {
+		pool = append(pool, eff)
+	}
+	pool = append(pool, alt...)
+	if userID == ([8]byte{}) || len(pool) <= reality.MinUserSNISubsetSize {
+		return alt
+	}
+	return reality.DeriveUserSNISubset(pool, userID, epoch, reality.DefaultUserSNISubsetSize)
+}
+
 // BuildUserURI generates a personal ready-to-paste v8.0 O(1) multi-user `aether://` URI for rec.
+// When the server has a multi-donor pool (>= 8 SNIs), assigns a deterministic Block-A-Mole (R7)
+// k-anonymous per-user/per-epoch SNI subset so compromising 1 user reveals only 8/28 of the pool.
 func (s *Server) BuildUserURI(rec users.Record) string {
 	host := strings.TrimSpace(s.cfg.PublicIP)
 	if host == "" {
@@ -431,7 +452,17 @@ func (s *Server) BuildUserURI(rec users.Record) string {
 	cliCfg.MultiUserAuth = true
 	cliCfg.SNI = s.EffectiveSNI()
 	cliCfg.QUICSNI = s.EffectiveSNI()
-	cliCfg.AltSNIs = s.AllowedAltSNIs()
+	if uid, err := ParseShortID(rec.ID); err == nil && uid != ([8]byte{}) {
+		if sub := s.AllowedAltSNIsForUser(uid, s.SignedManifestEpoch()); len(sub) > 0 {
+			cliCfg.SNI = sub[0]
+			cliCfg.QUICSNI = sub[0]
+			cliCfg.AltSNIs = sub[1:]
+		} else {
+			cliCfg.AltSNIs = s.AllowedAltSNIs()
+		}
+	} else {
+		cliCfg.AltSNIs = s.AllowedAltSNIs()
+	}
 	cliCfg.ServerStaticPub = s.ServerStaticPubB64()
 	cliCfg.ServerCertPin = s.CertPinB64()
 	cliCfg.StealthProfile = NormalizeStealthProfile(s.cfg.StealthProfile)
@@ -1277,7 +1308,7 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 		Carrier: "system",
 		Kind:    "server_started",
 		Detail: map[string]any{
-			"version":         "Aether-Helix v8.2.5",
+			"version":         "Aether-Helix v8.2.6",
 			"public_ip":       cfg.PublicIP,
 			"tcp_port":        cfg.TCPPort,
 			"sni":             cfg.SNI,
@@ -1292,7 +1323,7 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 		},
 	})
 
-	log.Printf("[Aether-Helix v8.2.5 Server] READY -> Reality+O1Users+R4Wire+R5Chain+R8Parity+R0Tel(%v)+NoMPTCP+(:%d/tcp -> %s, pool=%d) | XHTTP=%s(H2WF) | MailDrafts=%d | UDP-Sidecar=%v | Stealth=%s | %s",
+	log.Printf("[Aether-Helix v8.2.6 Server] READY -> Reality+O1Users+R4Wire+R5Chain+R7Sub+R8Parity+R0Tel(%v)+NoMPTCP+(:%d/tcp -> %s, pool=%d) | XHTTP=%s(H2WF) | MailDrafts=%d | UDP-Sidecar=%v | Stealth=%s | %s",
 		telCol != nil, cfg.TCPPort, activeDonor, poolSize, xhttpSrv.BasePath(), len(mailCfgs), udpSidecarSrv != nil, cfg.StealthProfile, optSrv.Banner())
 	return srv, nil
 }

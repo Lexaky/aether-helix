@@ -1095,3 +1095,153 @@ func TestXMUXCurtainBackoffAndReset(t *testing.T) {
 		t.Fatalf("post-reset 1st curtain: expected streak=1 d=0, got streak=%d d=%v", streak, d)
 	}
 }
+
+// TestStallBreakerWarmedLegThreshold verifies v8.2.6 StallBreaker threshold differentiation:
+// unwarmed early-curtain legs still trip at ~StallTimeout (2s default), while warmed legs
+// (wire-confirmed ackedBytes > StallMaxBytes or rxBytes > 2*StallMaxBytes) tolerate transient
+// congestion past StallTimeout and only trip at 3*StallTimeout (6s default) with CurtainDetected=false.
+func TestStallBreakerWarmedLegThreshold(t *testing.T) {
+	runCase := func(name string, preWarm bool) (time.Duration, StallEvent) {
+		t.Helper()
+		const psk = "v826-stallbreaker-warmed-leg-psk-0123456789"
+		opts := helix_crypto.Options{DisableSPQR: true, DisableCellQuantize: true}
+
+		var dropAll atomic.Bool
+		reg := NewServerRegistryWithConfig(psk, opts, SessionConfig{
+			TargetLegs:     1,
+			EnableMaybenot: false,
+		}, func(st io.ReadWriteCloser) {
+			defer st.Close()
+			buf := make([]byte, 16*1024)
+			for {
+				n, err := st.Read(buf)
+				if n > 0 {
+					_, _ = st.Write(buf[:n])
+				}
+				if err != nil {
+					return
+				}
+			}
+		})
+		defer reg.Close()
+
+		var legCount atomic.Int32
+		dialLeg := func() (io.ReadWriteCloser, string, error) {
+			n := legCount.Add(1)
+			c, s := net.Pipe()
+			if n > 1 {
+				// Replacement leg after stall: keep healthy
+				go func() { _ = reg.HandleCarrierLeg(s, "direct") }()
+				return c, "direct", nil
+			}
+			// Leg 1: drop writes from server->client and client->server once dropAll is armed
+			wrappedS := &blackholeRWC{ReadWriteCloser: s, drop: &dropAll}
+			go func() { _ = reg.HandleCarrierLeg(wrappedS, "direct") }()
+			return c, "direct", nil
+		}
+
+		stallCh := make(chan StallEvent, 2)
+		const baseTimeout = 350 * time.Millisecond
+		sess, err := NewClientSessionWithConfig(psk, opts, SessionConfig{
+			TargetLegs:     1,
+			StallTimeout:   baseTimeout,
+			StallMinBytes:  8 * 1024,
+			StallMaxBytes:  32 * 1024,
+			EnableMaybenot: false,
+			OnStall: func(ev StallEvent) {
+				select {
+				case stallCh <- ev:
+				default:
+				}
+			},
+		}, dialLeg)
+		if err != nil {
+			t.Fatalf("%s: NewClientSession: %v", name, err)
+		}
+		defer sess.Close()
+
+		st, err := sess.OpenStream()
+		if err != nil {
+			t.Fatalf("%s: OpenStream: %v", name, err)
+		}
+		defer st.Close()
+
+		if preWarm {
+			warm := make([]byte, 80*1024)
+			_, _ = rand.Read(warm)
+			done := make(chan error, 1)
+			go func() {
+				_, werr := st.Write(warm)
+				done <- werr
+			}()
+			got := make([]byte, len(warm))
+			_ = st.SetReadDeadline(time.Now().Add(4 * time.Second))
+			if _, err := io.ReadFull(st, got); err != nil {
+				t.Fatalf("%s: preWarm read: %v", name, err)
+			}
+			if err := <-done; err != nil {
+				t.Fatalf("%s: preWarm write: %v", name, err)
+			}
+		}
+
+		// Arm silent blackhole and send 16 KiB (> StallMinBytes)
+		dropAll.Store(true)
+		t0 := time.Now()
+		go func() {
+			_, _ = st.Write(make([]byte, 16*1024))
+		}()
+
+		select {
+		case ev := <-stallCh:
+			return time.Since(t0), ev
+		case <-time.After(4 * time.Second):
+			t.Fatalf("%s: StallBreaker never fired within 4s", name)
+			return 0, StallEvent{}
+		}
+	}
+
+	unwarmedDur, unwarmedEv := runCase("unwarmed_curtain", false)
+	if !unwarmedEv.CurtainDetected {
+		t.Fatalf("unwarmed leg: expected CurtainDetected=true, got %+v", unwarmedEv)
+	}
+	if unwarmedDur > 900*time.Millisecond {
+		t.Fatalf("unwarmed leg took too long to trip: %v (want ~350ms)", unwarmedDur)
+	}
+
+	warmedDur, warmedEv := runCase("warmed_congestion", true)
+	if warmedEv.CurtainDetected {
+		t.Fatalf("warmed leg: expected CurtainDetected=false, got %+v", warmedEv)
+	}
+	if warmedDur < 850*time.Millisecond {
+		t.Fatalf("warmed leg tripped too early at %v (want >= ~1050ms = 3*350ms, ev=%+v)", warmedDur, warmedEv)
+	}
+	t.Logf("PASS v8.2.6 StallBreaker: unwarmed=%v (curtain=%v acked=%dB rx=%dB) vs warmed=%v (curtain=%v acked=%dB rx=%dB)",
+		unwarmedDur.Round(time.Millisecond), unwarmedEv.CurtainDetected, unwarmedEv.AckedBytes, unwarmedEv.RxBytes,
+		warmedDur.Round(time.Millisecond), warmedEv.CurtainDetected, warmedEv.AckedBytes, warmedEv.RxBytes)
+}
+
+type blackholeRWC struct {
+	io.ReadWriteCloser
+	drop *atomic.Bool
+}
+
+func (b *blackholeRWC) Read(p []byte) (int, error) {
+	for {
+		n, err := b.ReadWriteCloser.Read(p)
+		if err != nil {
+			return n, err
+		}
+		if b.drop.Load() {
+			// Silently swallow frames without closing socket (simulates silent TSPU/WAN blackhole)
+			continue
+		}
+		return n, nil
+	}
+}
+
+func (b *blackholeRWC) Write(p []byte) (int, error) {
+	if b.drop.Load() {
+		return len(p), nil
+	}
+	return b.ReadWriteCloser.Write(p)
+}

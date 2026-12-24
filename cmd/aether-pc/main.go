@@ -468,7 +468,7 @@ func main() {
 	headless := flag.Bool("headless", false, "Запуск без TUI (фоновый консольный режим)")
 	flag.Parse()
 
-	initWindowsConsole("Aether-Helix v8.2.5 — Stealth Client")
+	initWindowsConsole("Aether-Helix v8.2.6 — Stealth Client")
 
 	exePath, _ := os.Executable()
 	cfgPath := *cfgFile
@@ -543,7 +543,7 @@ func main() {
 			log.Println(startupNotice)
 		}
 		c := app.Config()
-		log.Printf("Aether-Helix v8.2.5 headless | server=%s:%d | SOCKS5=%s | HTTP=%s | TUN=%v | Split=%v | UDP=%v",
+		log.Printf("Aether-Helix v8.2.6 headless | server=%s:%d | SOCKS5=%s | HTTP=%s | TUN=%v | Split=%v | UDP=%v",
 			c.ServerHost, c.TCPPort, c.SocksAddr, c.HTTPAddr, app.tun().Active(), c.SplitTunnel, c.UDPRelay)
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)

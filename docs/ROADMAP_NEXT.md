@@ -45,9 +45,11 @@
 
 ---
 
-## Этап 3 (P1). R0-расширение — Многосетевой и многодневный Open-World DPI-бенчмарк — **СБОР ДАННЫХ (v8.2.4)**
+## Этап 3 (P1). R0-расширение — Многосетевой и многодневный Open-World DPI-бенчмарк — **ВЫПОЛНЕНО (v8.2.6)**
 
-> **Статус (2026-12-21, v8.2.4):** Выгружена и проанализирована первая 3-дневная полевая выборка (VPS + ПК + Android, 19–21 дек 2026, 0 утечек секретов). По результатам форензики внедрены критические фиксы: (1) исправлен ложный каскад `StallBreaker` / `handleStallEscalation` на мегабайтных mid-stream затыках (убрано 146 ложных ротаций SNI на ПК); (2) все клиентские пути DNS (`DirectDNS` Split-Tunnel, Windows TUN outer resolution, `BenignSampler`) переведены на IP-pinned шифрованный **DoH/DoT** (`1.1.1.1:443`, `8.8.8.8:443`, `9.9.9.9:443`, `1.1.1.1:853`, `8.8.8.8:853`, для `.ru` — Yandex DoT `77.88.8.8:853`) для защиты от перехвата UDP/53 MSK-IX; (3) `BenignSampler` переведён на многозапросные 8-путевые persistent HTTP/2-сессии (убран shortcut `c2s_len_6..9 == 0`, исключён заблокированный `www.python.org`), а `analyze_field_r0.py` фильтрует `cross_day` строго по квалифицированным дням + считает честный `cross_day_client_only`. Идёт сбор чистых multi-H2 полевых трасс на v8.2.4 для финального Пост-аудита 3.
+> **Статус (2026-12-24, v8.2.6):** Завершено и прошло пост-аудит. Собрана и проанализирована 4-дневная многосетевая выборка (`telemetry/r0_stage3_clean_v825_20261224.json`, 11 JSONL-файлов, **3 257** дедуплицированных трасс: `2 575` PC/Wi-Fi + `682` Android/LTE, `3 085` DPI-событий, `2026-12-21..24`, **`0` утечек секретов**).
+> - **Честные результаты Open-World ML:** cross-day (`21–22 → 23 дек`, `client_only` Regime B): RF/HistGBDT/MLP `ROC-AUC = 1.0000` (`TPR@1%FPR = 100%`), 1D-CNN `0.9993` (`99.05%`); cross-network `cellular → wifi` (Regime B): RF `0.9996` (`99.12%`), 1D-CNN `0.9929` (`97.35%`); cross-network `wifi → cellular` (Regime B) показал сильный доменный сдвиг: MLP `AUC = 0.4691` (`TPR@1% = 0%`), 1D-CNN `0.9504` (`TPR@1% = 0%`), RF `0.9928` (`TPR@1% = 68.78%`, `TPR@0.1% = 0%`); session-disjoint `Local-Order CNN`: `AUC = 0.9949` (`TPR@1% = 91.67%`); `WeFDE` max MI = `0.3898 bit`, `NetLexicon JS = 0.4190 bit`. Главные каналы утечки в реальном мире: `c2s_len_4..9` (`~1.3–1.9 KB` vs `~35–43 B`), `c2s_first_burst_bytes` и `C_sz0_iat0` (`0.43%` vs `15.28%`).
+> - **Операционные фиксы v8.2.4–v8.2.6 по форензике:** IP-pinned DoH/DoT против MSK-IX UDP/53 спуфинга; 8-путевой persistent HTTP/2 `BenignSampler` (в v8.2.6 заменена нестабильная `www.cloudflare.com` [42% таймаутов в РФ] на `www.ubuntu.com`); дифференциация `StallBreaker` (`3 × StallTimeout = 6s` для прогретых ног с `acked/rx > 32/64 KB` vs `2s` для ранней TSPU-шторки); включение `OuterPQ: true` по умолчанию (закрывает разрыв длины ClientHello `456 B → 1754 B` на 11/12 PQ-донорах с авто-откатом после 2-х таймаутов и ротацией SNI).
 
 **Цель:** устранить главное методическое ограничение текущего отчёта `data_v811` (сбор на `127.0.0.1` за один день) и получить честный baseline перед попытками улучшить anti-ML (опора: `arXiv:2610.17961`, `2611.06290`).
 
@@ -65,7 +67,11 @@
 
 ---
 
-## Этап 4 (P1 / R&D). R1 + R2 — Donor-Conditioned Shaper и Causal Classifier-in-the-Loop
+## Этап 4 (P1 / R&D). R1 + R2 — Donor-Conditioned Shaper и Causal Classifier-in-the-Loop — **ЗАВЕРШЁН: ЧЕСТНЫЙ ОТРИЦАТЕЛЬНЫЙ РЕЗУЛЬТАТ (v8.2.6)**
+
+> **Статус (2026-12-24, v8.2.6):** Реализован прототип доноро-обусловленного раннего шейпера (`C_sz0 <= 64 B` + дробление ранних клиентских TLS-записей в `earlyClientMaxCell=320`) и честно прогнан на полном 449-потоковом стенде (`telemetry/stage4_v826_eval/v826_honest_dpi_report.json` vs `data_v811/v811_honest_dpi_report.json`):
+> - `helix_v811_balanced`: `BWO` `+11.43% → +13.80%`, `WeFDE c2s10` `0.6798 → 0.8097 bit`, `WeFDE s2c10` `0.8004 → 0.8337 bit`, `NetLexicon JS` `0.4559 → 0.5886 bit`, `c2s_burst_mean_recs` `2.92 → 4.41`, `TLS-in-TLS TPR` `43.0% → 40.0%` (минимальный выигрыш), при этом **все ML-модели (`RF`, `HistGBDT`, `MLP`, `1D-CNN`, `LOWO`, `Local-Order CNN`) остались на `ROC-AUC = 1.0000` (`TPR@1%FPR = 100%`)**. Аналогично на `adaptive` (`BWO +12.48% → +14.76%`, `AUC = 1.0`) и `daita_max` (`+188.62% → +202.3%`, `AUC = 1.0`).
+> - **Решение по жёсткому правилу приёмки (п. 3 ниже):** шейпер **отклонён и откачен из прод-кода**, чтобы не вносить регрессию `BWO`/`WeFDE`/`NetLexicon` без снижения ML AUC. Отрицательный результат честно зафиксирован в `docs/spec/THREAT_MODEL.md` (согласуется с теоретическим пределом `arXiv:2602.14055` и `arXiv:2612.15765`).
 
 **Цель:** проверить на реальных данных (из Этапа 3), можно ли измеримо снизить Tier-2 ML AUC (`RF`, `HistGBDT`, `1D-CNN`, `Local-Order CNN`, `NetLexicon`) при ограниченном оверхеде `BWO <= 25–35%` (опора: CenShaper `2611.31016`, Adaptive Traffic Camouflage `2609.25787`).
 
@@ -81,7 +87,12 @@
 
 ---
 
-## Этап 5 (P2). R7 — Устойчивая ротация SNI и эндпоинтов (Block-A-Mole)
+## Этап 5 (P2). R7 — Устойчивая ротация SNI и эндпоинтов (Block-A-Mole) — **ВЫПОЛНЕНО (v8.2.6)**
+
+> **Статус (2026-12-24, v8.2.6):** Реализовано и прошло пост-аудит (вместе с крипто-гигиеной ACVP ML-KEM-768 по `ePrint 2026/3388`).
+> - В `pkg/aether/reality/sni_subset.go` добавлен детерминированный вывод per-user / per-epoch подмножества SNI (`DeriveUserSNISubset`, `OrderUserSNIsWithFallback`, BLAKE3 keyed Fisher-Yates) с жёстким порогом k-анонимности `MinUserSNISubsetSize = 8`. Интегрировано в `core/server.go` (`AllowedAltSNIsForUser`, `BuildUserURI`) и `core/engine.go` (`dialSNICandidates` с сохранением обратной совместимости для single-donor серверов).
+> - Симулятор цензора (`TestBlockAMoleCensorSimulation`, `200` пользователей, `28` SNI, `k=8`): при статическом пуле компрометация `m=1` пользователя роняет выживаемость честных до `0.0%`; с R7 выживаемость **`100.0%` (`m=1`, экспонировано `28.6%` пула, в среднем `5.69/8` живых SNI)**, **`100.0%` (`m=2`, `3.72/8`)**, **`99.0%` (`m=3`, `2.81/8`)**; `min_k_per_sni = 43` пользователей на SNI; смена эпохи `1 → 2` через `SignedServerStatement` восстанавливает `6/8` свежих SNI после 100% выгорания эпохи 1.
+> - Дополнительно в v8.2.6 закрыт трек крипто-гигиены `ePrint 2026/3388`: добавлены негативные ACVP-тесты границы модуля FIPS 203 `q=3329` и implicit rejection (`acvp_mlkem_test.go`, вектор `acvp_mlkem768_negative` в `docs/spec/test_vectors.json`, `0` загрязнений `ReplayCache`).
 
 **Цель:** уйти от единого статического списка из 28 SNI, уязвимого к массовой переборной блокировке, к per-user / per-epoch подмножествам (опора: Block-A-Mole `arXiv:2606.08886`, Snowflake enumeration `2609.12242`).
 
@@ -126,9 +137,10 @@
 **Объём работ:**
 1. Заморозить wire-формат v9.0 (убрать оставшиеся legacy-совместимости, если они больше не нужны в проде, либо явно изолировать их за версионными флагами).
 2. Проверить 100% трассируемость: каждый криптопримитив в `docs/spec/WIRE_FORMAT.md` ↔ конкретная функция в Go ↔ тест-вектор в `docs/spec/test_vectors.json` ↔ запрос в Verifpal/ProVerif/Tamarin.
-3. Подключить Tamarin (`helix_v76.spthy`) в воспроизводимый Docker-скрипт аудита.
-4. Провести длительный стресс-тест памяти/горутин (`24h` под смешанной нагрузкой TCP+UDP+XHTTP+ротация эпох `AnonPQKeyRing`+ревокация пользователей) с профилями `pprof` и `tools/leak_audit`.
-5. Опубликовать reproducibility-пакет (версия Go, Python, Verifpal, ProVerif, чек-суммы артефактов, список открытых допущений в `THREAT_MODEL.md`).
+3. Оценить переход подписей `SignedServerStatement` / `WitnessSig` с классического Ed25519 на постквантовую агрегацию свидетелей (ориентир: **Dovetail** ML-DSA witness aggregation, `IACR ePrint 2026/3543`, см. §6 в `docs/spec/WIRE_FORMAT.md`) после стабилизации stdlib/аудированной реализации.
+4. Подключить Tamarin (`helix_v76.spthy`) в воспроизводимый Docker-скрипт аудита.
+5. Провести длительный стресс-тест памяти/горутин (`24h` под смешанной нагрузкой TCP+UDP+XHTTP+ротация эпох `AnonPQKeyRing`+ревокация пользователей) с профилями `pprof` и `tools/leak_audit`.
+6. Опубликовать reproducibility-пакет (версия Go, Python, Verifpal, ProVerif, чек-суммы артефактов, список открытых допущений в `THREAT_MODEL.md`).
 
 ---
 
