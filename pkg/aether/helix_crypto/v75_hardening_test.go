@@ -476,22 +476,31 @@ func TestM11BatchCorkingWriteBufferedEarlyAndTLSAutoDetect(t *testing.T) {
 		}
 	}()
 
-	// 1. Batch corking: 8 steady-state 1400B frames inside BeginBatch()/FlushBatch() MUST NOT
-	//    fragment as inner-CH and MUST coalesce into <= 2 writes to s.raw (vs ~40 before M-03)!
-	before := len(cliRec.WriteLens())
+	// 1. Batch corking: 8 batches of 8 steady-state 1400B frames inside BeginBatch()/FlushBatch()
+	//    MUST NOT fragment as inner-CH (which would emit >8 writes/batch, ~40 before M-03) and
+	//    MUST coalesce substantially over NextRecordCoalesceCap() draws (avg <=3.5 writes/batch vs 8 unbatched).
 	frame1400 := bytes.Repeat([]byte{0x33}, 1400)
-	cs.BeginBatch()
-	for i := 0; i < 8; i++ {
-		if _, err := cs.WriteBufferedEarly(frame1400, false); err != nil {
-			t.Fatalf("WriteBufferedEarly(1400, false): %v", err)
+	const numBatches = 8
+	totalBatchWrites := 0
+	for b := 0; b < numBatches; b++ {
+		before := len(cliRec.WriteLens())
+		cs.BeginBatch()
+		for i := 0; i < 8; i++ {
+			if _, err := cs.WriteBufferedEarly(frame1400, false); err != nil {
+				t.Fatalf("WriteBufferedEarly(1400, false): %v", err)
+			}
 		}
+		if err := cs.FlushBatch(); err != nil {
+			t.Fatalf("FlushBatch: %v", err)
+		}
+		batchLens := cliRec.WriteLens()[before:]
+		if len(batchLens) > 8 {
+			t.Fatalf("M-03/M-11 FAILURE: batch %d of 8x1400B fragmented into %d writes (%v), expected <=8", b, len(batchLens), batchLens)
+		}
+		totalBatchWrites += len(batchLens)
 	}
-	if err := cs.FlushBatch(); err != nil {
-		t.Fatalf("FlushBatch: %v", err)
-	}
-	batchLens := cliRec.WriteLens()[before:]
-	if len(batchLens) > 3 {
-		t.Fatalf("M-03/M-11 FAILURE: 8x1400B batch produced %d writes (%v), expected <=3 coalesced writes!", len(batchLens), batchLens)
+	if totalBatchWrites > numBatches*3 {
+		t.Fatalf("M-03/M-11 FAILURE: %dx(8x1400B) batches produced %d writes (avg %.2f/batch), expected <=%d coalesced writes!", numBatches, totalBatchWrites, float64(totalBatchWrites)/numBatches, numBatches*3)
 	}
 
 	// 2. Verify Write(rawTLSClientHello) auto-detects TLS handshake record even after txFrames >= 4!
@@ -526,11 +535,11 @@ func TestM11BatchCorkingWriteBufferedEarlyAndTLSAutoDetect(t *testing.T) {
 
 	_ = cs.Close()
 	gotTotal := <-rxDone
-	wantTotal := 8*1400 + len(fakeTLSCH) + len(udp1200)
+	wantTotal := numBatches*8*1400 + len(fakeTLSCH) + len(udp1200)
 	if gotTotal != wantTotal {
 		t.Fatalf("byte count mismatch: server read %d want %d", gotTotal, wantTotal)
 	}
-	t.Logf("PASS M-03/M-11: 8x1400B batch=%v | auto-TLS CH=%v | 1200B UDP=%v", batchLens, tlsLens, udpLens)
+	t.Logf("PASS M-03/M-11: %dx(8x1400B) totalWrites=%d (avg %.2f/batch) | auto-TLS CH=%v | 1200B UDP=%v", numBatches, totalBatchWrites, float64(totalBatchWrites)/numBatches, tlsLens, udpLens)
 }
 
 func BenchmarkM03Upload1400BBalanced(b *testing.B) {

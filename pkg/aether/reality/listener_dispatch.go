@@ -306,62 +306,70 @@ func (l *Listener) ForgetConnUser(c net.Conn) {
 	l.connUsers.Delete(c)
 }
 
-func (l *Listener) authenticateClientHello(hs, sid []byte) (mode int, matchedX25519Pub []byte, userID [8]byte, userSecret string, hasUser bool, sidFlags byte) {
+func (l *Listener) authenticateClientHello(hs, sid []byte) (mode int, matchedX25519Pub []byte, userID [8]byte, userSecret string, hasUser bool, sidFlags byte, matchedStaticPriv *ecdh.PrivateKey) {
 	if l.serverStaticPriv != nil {
-		// M-01 (OC-01 / OC-02 / OC-16) + v8.0 Phase A/B: STRICT ECDH-bound SessionID verification!
+		// M-01 (OC-01 / OC-02 / OC-16) + v8.0 Phase A/B + §7.6 key rotation: STRICT ECDH-bound SessionID verification!
 		// ZERO fallback to static-PSK SID when ServerStaticSeed is configured!
 		clientRandom, okR := extractClientHelloRandomFromHS(hs)
 		aad, okA := zeroClientHelloSID(hs)
 		if !okR || !okA {
-			return AuthNone, nil, [8]byte{}, "", false, 0
+			return AuthNone, nil, [8]byte{}, "", false, 0, nil
 		}
 		nowUnix := time.Now().Unix()
 		standalonePub, hybridPub := extractClientHelloX25519KeyShares(hs)
-		tryPub := func(rawPub []byte) (int, [8]byte, string, bool, byte, bool) {
+		keys := []*ecdh.PrivateKey{l.serverStaticPriv}
+		if l.prevServerStaticPriv != nil {
+			keys = append(keys, l.prevServerStaticPriv)
+		}
+		tryPub := func(rawPub []byte) (int, [8]byte, string, bool, byte, *ecdh.PrivateKey, bool) {
 			if len(rawPub) != 32 {
-				return AuthNone, [8]byte{}, "", false, 0, false
+				return AuthNone, [8]byte{}, "", false, 0, nil, false
 			}
 			cpub, err := ecdh.X25519().NewPublicKey(rawPub)
 			if err != nil {
-				return AuthNone, [8]byte{}, "", false, 0, false
+				return AuthNone, [8]byte{}, "", false, 0, nil, false
 			}
-			ss, err := l.serverStaticPriv.ECDH(cpub)
-			if err != nil {
-				return AuthNone, [8]byte{}, "", false, 0, false
-			}
-			defer clear(ss)
-			if l.userLookup != nil {
-				if m, uid, sec, fl, ok := verifyO1UserSessionIDWithFlags(sid, ss, clientRandom, aad, l.userLookup, l.rc, nowUnix); ok {
-					return m, uid, sec, true, fl, true
+			for _, sk := range keys {
+				ss, err := sk.ECDH(cpub)
+				if err != nil {
+					continue
 				}
-			}
-			if l.psk != "" {
-				if m, _, fl, ok := verifyECDHBoundSessionIDWithFlags(sid, l.psk, ss, clientRandom, aad, l.allowedShortIDs, l.rc, nowUnix); ok {
-					return m, [8]byte{}, l.psk, false, fl, true
+				if l.userLookup != nil {
+					if m, uid, sec, fl, ok := verifyO1UserSessionIDWithFlags(sid, ss, clientRandom, aad, l.userLookup, l.rc, nowUnix); ok {
+						clear(ss)
+						return m, uid, sec, true, fl, sk, true
+					}
 				}
+				if l.psk != "" {
+					if m, _, fl, ok := verifyECDHBoundSessionIDWithFlags(sid, l.psk, ss, clientRandom, aad, l.allowedShortIDs, l.rc, nowUnix); ok {
+						clear(ss)
+						return m, [8]byte{}, l.psk, false, fl, sk, true
+					}
+				}
+				clear(ss)
 			}
-			return AuthNone, [8]byte{}, "", false, 0, false
+			return AuthNone, [8]byte{}, "", false, 0, nil, false
 		}
-		if m, uid, sec, hu, fl, ok := tryPub(standalonePub); ok {
-			return m, standalonePub, uid, sec, hu, fl
+		if m, uid, sec, hu, fl, sk, ok := tryPub(standalonePub); ok {
+			return m, standalonePub, uid, sec, hu, fl, sk
 		}
 		if len(hybridPub) == 32 && !bytes.Equal(hybridPub, standalonePub) {
-			if m, uid, sec, hu, fl, ok := tryPub(hybridPub); ok {
-				return m, hybridPub, uid, sec, hu, fl
+			if m, uid, sec, hu, fl, sk, ok := tryPub(hybridPub); ok {
+				return m, hybridPub, uid, sec, hu, fl, sk
 			}
 		}
-		return AuthNone, nil, [8]byte{}, "", false, 0
+		return AuthNone, nil, [8]byte{}, "", false, 0, nil
 	}
 	// Legacy isolated-test mode ONLY when ServerStaticSeed is unset.
 	if l.psk == "" {
-		return AuthNone, nil, [8]byte{}, "", false, 0
+		return AuthNone, nil, [8]byte{}, "", false, 0, nil
 	}
 	m := VerifySessionIDMode(sid, l.psk, l.rc)
 	if m == AuthNone {
-		return AuthNone, nil, [8]byte{}, "", false, 0
+		return AuthNone, nil, [8]byte{}, "", false, 0, nil
 	}
 	cliPub, _ := extractClientHelloX25519KeyShare(hs)
-	return m, cliPub, [8]byte{}, l.psk, false, 0
+	return m, cliPub, [8]byte{}, l.psk, false, 0, nil
 }
 
 func unwrapTCPConn(c net.Conn) *net.TCPConn {
@@ -461,14 +469,15 @@ func (l *Listener) classifyAndRoute(c net.Conn, remoteIP string) {
 	sid, ok := extractClientHelloSessionIDFromHS(hs)
 	mode := AuthNone
 	var (
-		cliX25519Pub []byte
-		authUID      [8]byte
-		authSecret   string
-		hasAuthUser  bool
-		sidFlags     byte
+		cliX25519Pub      []byte
+		authUID           [8]byte
+		authSecret        string
+		hasAuthUser       bool
+		sidFlags          byte
+		matchedStaticPriv *ecdh.PrivateKey
 	)
 	if ok {
-		mode, cliX25519Pub, authUID, authSecret, hasAuthUser, sidFlags = l.authenticateClientHello(hs, sid)
+		mode, cliX25519Pub, authUID, authSecret, hasAuthUser, sidFlags, matchedStaticPriv = l.authenticateClientHello(hs, sid)
 	}
 	if mode == AuthNone {
 		emitVerdict(WireConnVerdict{AuthMode: "fallback_unauth", SNI: cliSNI, Donor: st.donorAddr})
@@ -493,7 +502,11 @@ func (l *Listener) classifyAndRoute(c net.Conn, remoteIP string) {
 	tlsCfg := st.baseTLSCfg.Clone()
 	if st.parityMat != nil {
 		clientRandom, _ := extractClientHelloRandomFromHS(hs)
-		if boundCert, err := st.parityMat.mintBoundCert(clientRandom, sid, cliX25519Pub, certPSK, l.serverStaticPriv); err == nil {
+		certStaticKey := l.serverStaticPriv
+		if matchedStaticPriv != nil {
+			certStaticKey = matchedStaticPriv
+		}
+		if boundCert, err := st.parityMat.mintBoundCert(clientRandom, sid, cliX25519Pub, certPSK, certStaticKey); err == nil {
 			tlsCfg.Certificates = []tls.Certificate{boundCert}
 		}
 	}

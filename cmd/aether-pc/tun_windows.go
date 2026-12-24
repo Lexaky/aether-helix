@@ -148,9 +148,24 @@ func defaultWinTunFactory() winTunFactory {
 	}
 }
 
+var ErrStrictModeWFPFailed = errors.New("strict mode / kill switch: WFP StrictRoute недоступен — подключение заблокировано для предотвращения утечки DNS")
+
 func startWinTunWithFallbacks(
 	stackCtx context.Context,
 	baseOpts tun.Options,
+	handler tun.Handler,
+	ifFinder control.InterfaceFinder,
+	dllPath string,
+	factory winTunFactory,
+	logf func(format string, args ...any),
+) (tun.Tun, tun.Stack, tun.Options, error) {
+	return startWinTunWithPolicy(stackCtx, baseOpts, false, handler, ifFinder, dllPath, factory, logf)
+}
+
+func startWinTunWithPolicy(
+	stackCtx context.Context,
+	baseOpts tun.Options,
+	strictMode bool,
 	handler tun.Handler,
 	ifFinder control.InterfaceFinder,
 	dllPath string,
@@ -217,8 +232,15 @@ func startWinTunWithFallbacks(
 
 	rawTun, st, effOpts, err := tryWithIPv6Fallback(baseOpts)
 	if err != nil && baseOpts.StrictRoute && isWFPStartError(err) {
+		if strictMode {
+			// IMPROVEMENT_PLAN §7.2/§7.3 + V2 §E2: NEVER silently weaken StrictRoute when StrictMode / Kill Switch is active!
+			if logf != nil {
+				logf("Windows TUN [STRICT/KILL-SWITCH]: WFP StrictRoute failed (%v) — refusing to connect with reduced DNS protection!", err)
+			}
+			return nil, nil, effOpts, fmt.Errorf("%w (%v)", ErrStrictModeWFPFailed, err)
+		}
 		if logf != nil {
-			logf("Windows TUN: WFP StrictRoute unavailable (%v), retrying with AutoRoute only", err)
+			logf("Windows TUN: WFP StrictRoute unavailable (%v), retrying with AutoRoute only (reduced protection — enable Strict Mode for fail-closed Kill Switch)", err)
 		}
 		retryOpts := effOpts
 		retryOpts.StrictRoute = false
@@ -394,9 +416,10 @@ func (m *tunManager) Start(cfg core.Config) error {
 	if m.engine != nil {
 		logf = m.engine.Logf
 	}
-	rawTun, st, effOpts, err := startWinTunWithFallbacks(
+	rawTun, st, effOpts, err := startWinTunWithPolicy(
 		stackCtx,
 		tunOpts,
+		cfg.StrictMode,
 		&winTunHandler{mgr: m},
 		ifFinder,
 		dllPath,

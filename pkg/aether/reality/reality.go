@@ -104,6 +104,7 @@ type DialOptions struct {
 // ListenerOptions configures server-side Reality parity, static key binding, donor scanning, and DoS limits.
 type ListenerOptions struct {
 	ServerStaticSeed       []byte                                                                // Optional 32+ byte server static seed (matches helix_crypto ServerStaticSeed)
+	PrevServerStaticSeed   []byte                                                                // §7.6: Optional previous 32+ byte server static seed accepted during key-rotation grace period
 	AllowedShortIDs        [][8]byte                                                             // Optional per-user allowed 8-byte ShortIDs (empty allows default [8]byte{})
 	UserLookup             func(userID [8]byte) (string, bool)                                   // Optional v8.0 O(1) lock-free per-user secret lookup (returns userSecret, active)
 	DonorList              []string                                                              // Optional ordered fallback donor candidates

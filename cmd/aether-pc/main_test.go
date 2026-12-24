@@ -151,13 +151,28 @@ func TestTUIModelNavigationRenderingAndSettings(t *testing.T) {
 		t.Fatalf("expected Russian hotkey 'г' to toggle UDPRelay -> false")
 	}
 
-	// Switch to Settings (2), move to Desync (index 4), cycle with right arrow -> tlsrec_soft.
+	// Switch to Settings (2), move to StrictMode (index 4) and toggle it, then Desync (index 5) -> tlsrec_soft.
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("2")})
 	m = next.(tuiModel)
 	for i := 0; i < 4; i++ {
 		next, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
 		m = next.(tuiModel)
 	}
+	if settingsCatalog[m.settingIdx].key != "strict_mode" {
+		t.Fatalf("expected cursor on strict_mode, got %s", settingsCatalog[m.settingIdx].key)
+	}
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(tuiModel)
+	if !app.Config().StrictMode {
+		t.Fatalf("expected strict_mode toggled to true")
+	}
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(tuiModel)
+	if app.Config().StrictMode {
+		t.Fatalf("expected strict_mode toggled back to false")
+	}
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m = next.(tuiModel)
 	if settingsCatalog[m.settingIdx].key != "desync" {
 		t.Fatalf("expected cursor on desync, got %s", settingsCatalog[m.settingIdx].key)
 	}
@@ -167,7 +182,7 @@ func TestTUIModelNavigationRenderingAndSettings(t *testing.T) {
 		t.Fatalf("expected desync cycled to tlsrec_soft, got %q", app.Config().DesyncMode)
 	}
 
-	// Open inline text modal on SNI (index 5), edit value, press Enter -> persisted!
+	// Open inline text modal on SNI (index 6), edit value, press Enter -> persisted!
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
 	m = next.(tuiModel)
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})

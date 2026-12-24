@@ -108,6 +108,7 @@ type Options struct {
 
 	// Explicit static server X25519 identity decoupling from PSK.
 	ServerStaticSeed         []byte // Server-side >=32B seed for static X25519 identity
+	PrevServerStaticSeed     []byte // §7.6: Optional previous >=32B server static seed accepted during rotation grace period
 	ServerStaticPub          []byte // Client-side pinned 32B server static X25519 public key
 	RequireExplicitServerKey bool   // Reject PSK-derived server key fallback when true
 

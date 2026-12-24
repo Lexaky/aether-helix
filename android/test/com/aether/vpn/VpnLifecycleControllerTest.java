@@ -1,0 +1,153 @@
+package com.aether.vpn;
+
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * Zero-dependency JVM unit tests for Android VPN lifecycle & deep-link logic (IMPROVEMENT_PLAN_V2 §E4).
+ * Run with:
+ *   javac -encoding UTF-8 -source 11 -target 11 -d out android/app/src/com/aether/vpn/VpnLifecycleController.java android/test/com/aether/vpn/VpnLifecycleControllerTest.java
+ *   java -ea -cp out com.aether.vpn.VpnLifecycleControllerTest
+ */
+public final class VpnLifecycleControllerTest {
+    private static int passed = 0;
+
+    private static void check(boolean cond, String msg) {
+        if (!cond) {
+            throw new AssertionError("FAIL: " + msg);
+        }
+    }
+
+    private static void checkEq(Object expected, Object actual, String msg) {
+        if (expected == null ? actual != null : !expected.equals(actual)) {
+            throw new AssertionError("FAIL: " + msg + " (expected=" + expected + ", actual=" + actual + ")");
+        }
+    }
+
+    private static void testStartupConnectAndDisconnectSerialization() {
+        AtomicLong clock = new AtomicLong(10_000L);
+        VpnLifecycleController ctrl = new VpnLifecycleController(clock::get);
+
+        long gen1 = ctrl.beginConnect();
+        check(ctrl.isConnecting(), "beginConnect sets connecting");
+        check(!ctrl.isRunning(), "not running before markConnected");
+        check(!ctrl.isStale(gen1), "gen1 active");
+
+        // Rapid user toggle: disconnect supersedes in-flight gen1 before TUN attach completes.
+        long gen2 = ctrl.beginDisconnect(false, "");
+        check(gen2 > gen1, "disconnect bumps monotonic generation");
+        check(ctrl.isStale(gen1), "gen1 becomes stale immediately on disconnect");
+        check(!ctrl.markConnected(gen1, "helix", "2.26.137.58"), "stale gen1 MUST NOT mark VPN running");
+        check(!ctrl.isRunning(), "VPN stays stopped after stale connect completion");
+        check(ctrl.finishDisconnect(gen2, false), "gen2 completes disconnect cleanly");
+
+        // Fresh connect succeeds.
+        long gen3 = ctrl.beginConnect();
+        check(ctrl.markConnected(gen3, "helix", "2.26.137.58"), "gen3 marks connected");
+        check(ctrl.isRunning(), "VPN running after gen3");
+        checkEq("helix", ctrl.getActiveCarrier(), "carrier saved");
+        checkEq("2.26.137.58", ctrl.getActiveHost(), "host saved");
+        passed++;
+    }
+
+    private static void testVpnPermissionRevoke() {
+        AtomicLong clock = new AtomicLong(20_000L);
+        VpnLifecycleController ctrl = new VpnLifecycleController(clock::get);
+
+        long gen1 = ctrl.beginConnect();
+        check(ctrl.markConnected(gen1, "helix", "example.com"), "initial connect succeeds");
+        check(ctrl.onNetworkAvailable(gen1, 1001L, "wifi") == null, "initial network recorded silently");
+
+        long revokeGen = ctrl.onRevoke();
+        check(revokeGen > gen1, "onRevoke bumps generation");
+        check(!ctrl.isRunning(), "onRevoke stops running flag immediately");
+        check(!ctrl.isConnecting(), "onRevoke clears connecting flag immediately");
+        checkEq(VpnLifecycleController.REVOKE_ERROR_RU, ctrl.getLastError(), "revoke error preserved for user");
+        check(ctrl.isStale(gen1), "revoked generation is stale");
+        check(ctrl.onNetworkAvailable(gen1, 2002L, "cellular") == null, "revoked session ignores network callbacks");
+        check(ctrl.finishDisconnect(revokeGen, true), "finishDisconnect keeps revoke error");
+        checkEq(VpnLifecycleController.REVOKE_ERROR_RU, ctrl.getLastError(), "revoke error survives finishDisconnect");
+        passed++;
+    }
+
+    private static void testNetworkChangePropagationAndDebounce() {
+        AtomicLong clock = new AtomicLong(50_000L);
+        VpnLifecycleController ctrl = new VpnLifecycleController(clock::get);
+
+        long gen = ctrl.beginConnect();
+        check(ctrl.markConnected(gen, "helix", "2.26.137.58"), "connected");
+
+        // 1. Initial network callback right after VPN start must NOT fire spurious handover.
+        check(ctrl.onNetworkAvailable(gen, 101L, "wifi") == null, "initial network suppressed");
+        checkEq(101L, ctrl.getActiveNetworkHandle(), "active handle recorded");
+
+        // 2. Duplicate callback for same handle does NOT fire handover.
+        clock.addAndGet(2000L);
+        check(ctrl.onNetworkAvailable(gen, 101L, "wifi") == null, "same handle does not trigger handover");
+
+        // 3. Switch Wi-Fi -> LTE triggers handover.
+        VpnLifecycleController.NetworkTransition tr1 = ctrl.onNetworkAvailable(gen, 202L, "cellular");
+        check(tr1 != null, "Wi-Fi -> LTE emits transition");
+        checkEq("underlying-network-switched", tr1.reason, "switch reason");
+        checkEq("cellular", tr1.netType, "switch netType");
+
+        // 4. Rapid flap within 750ms debounce window is suppressed.
+        clock.addAndGet(400L);
+        check(ctrl.onNetworkAvailable(gen, 101L, "wifi") == null, "rapid <750ms flap debounced");
+
+        // 5. Switch after >= 750ms succeeds.
+        clock.addAndGet(500L);
+        VpnLifecycleController.NetworkTransition tr2 = ctrl.onNetworkAvailable(gen, 303L, "cellular");
+        check(tr2 != null, "switch after debounce emits transition");
+        checkEq("underlying-network-switched", tr2.reason, "post-debounce switch reason");
+
+        // 6. Losing an unrelated handle does not clear active handle.
+        check(!ctrl.onNetworkLost(gen, 999L), "unrelated handle loss ignored");
+        checkEq(303L, ctrl.getActiveNetworkHandle(), "active handle unchanged");
+
+        // 7. Losing active handle resets to 0; next available network fires restored handover.
+        check(ctrl.onNetworkLost(gen, 303L), "active handle loss resets handle");
+        checkEq(0L, ctrl.getActiveNetworkHandle(), "active handle cleared");
+        clock.addAndGet(1000L);
+        VpnLifecycleController.NetworkTransition tr3 = ctrl.onNetworkAvailable(gen, 404L, "wifi");
+        check(tr3 != null, "restored network emits transition");
+        checkEq("underlying-network-restored", tr3.reason, "restored reason");
+        checkEq("wifi", tr3.netType, "restored netType");
+
+        // 8. After onDestroy, all callbacks become stale and suppressed.
+        ctrl.markDestroyed();
+        check(ctrl.isDestroyed(), "destroyed flag set");
+        clock.addAndGet(2000L);
+        check(ctrl.onNetworkAvailable(gen, 505L, "cellular") == null, "destroyed controller suppresses callbacks");
+        passed++;
+    }
+
+    private static void testExtractAetherUriDeepLinkAndQr() {
+        checkEq(
+                "aether://psk@2.26.137.58:443?sni=github.com",
+                VpnLifecycleController.extractAetherUri("aether://psk@2.26.137.58:443?sni=github.com"),
+                "direct aether URI"
+        );
+        checkEq(
+                "aether-pool://abc123",
+                VpnLifecycleController.extractAetherUri("  Key: (aether-pool://abc123)\nEnjoy! "),
+                "embedded aether-pool URI with punctuation"
+        );
+        checkEq(
+                "aether://key@host:443?carrier=auto",
+                VpnLifecycleController.extractAetherUri("Scan QR: \"aether://key@host:443?carrier=auto\";"),
+                "quoted QR payload"
+        );
+        check(VpnLifecycleController.extractAetherUri("https://example.com") == null, "reject non-aether URL");
+        check(VpnLifecycleController.extractAetherUri("aether://") == null, "reject empty scheme");
+        check(VpnLifecycleController.extractAetherUri(null) == null, "reject null");
+        passed++;
+    }
+
+    public static void main(String[] args) {
+        testStartupConnectAndDisconnectSerialization();
+        testVpnPermissionRevoke();
+        testNetworkChangePropagationAndDebounce();
+        testExtractAetherUriDeepLinkAndQr();
+        System.out.println("VpnLifecycleControllerTest: " + passed + "/4 PASS");
+    }
+}

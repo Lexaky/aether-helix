@@ -4,4 +4,4 @@ package version
 // and overridable at build time via:
 //
 //	-ldflags "-X proto-lab/pkg/aether/version.Version=<ver>"
-var Version = "8.2.8"
+var Version = "8.3.0"

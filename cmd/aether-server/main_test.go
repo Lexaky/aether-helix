@@ -9,10 +9,12 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"proto-lab/pkg/aether/core"
+	"proto-lab/pkg/aether/diag"
 	"proto-lab/pkg/aether/reality"
 	"proto-lab/pkg/aether/users"
 )
@@ -287,6 +289,214 @@ func TestShouldPrintStartupLegacyURI(t *testing.T) {
 	}
 	if !shouldPrintStartupLegacyURI(true, false) {
 		t.Fatal("§4.4: startup URI MUST print when -print-uri is explicitly set and legacy PSK is enabled")
+	}
+}
+
+func TestE3UserCLISubcommandsReloadAndAnalyze(t *testing.T) {
+	tmpDir := t.TempDir()
+	usersFile := filepath.Join(tmpDir, "users.json")
+	idKey := filepath.Join(tmpDir, "identity.key")
+
+	// 1. Default path helpers
+	if defaultIdentityKeyPath() == "" || defaultUsersFilePath() == "" || defaultTelemetryDir() != "" {
+		t.Fatal("unexpected default path helpers")
+	}
+	// Invalid args & empty list
+	var buf bytes.Buffer
+	if err := execUserCLI(nil, &buf); err == nil {
+		t.Fatal("expected error for missing user subcommand")
+	}
+	buf.Reset()
+	if err := execUserCLI([]string{"unknown-cmd", "-users-file", usersFile}, &buf); err == nil {
+		t.Fatal("expected error for unknown user subcommand")
+	}
+	buf.Reset()
+	if err := execUserCLI([]string{"list", "-users-file", usersFile}, &buf); err != nil {
+		t.Fatalf("user list empty: %v", err)
+	}
+	if !strings.Contains(buf.String(), "No users configured") {
+		t.Fatalf("unexpected empty list output: %q", buf.String())
+	}
+
+	// 2. Add two users (one with expiry + URI, one without)
+	buf.Reset()
+	if err := execUserCLI([]string{
+		"add", "-users-file", usersFile, "-identity-key", idKey,
+		"-name", "alice", "-public-ip", "203.0.113.10", "-tcp-port", "443",
+		"-expires-hours", "48", "-max-conns", "4",
+	}, &buf); err != nil {
+		t.Fatalf("user add alice: %v", err)
+	}
+	outAdd := buf.String()
+	if !strings.Contains(outAdd, `Added user "alice"`) || !strings.Contains(outAdd, "URI: aether://") {
+		t.Fatalf("unexpected user add output: %q", outAdd)
+	}
+
+	// 3. List shows alice enabled + expiry
+	buf.Reset()
+	if err := execUserCLI([]string{"list", "-users-file", usersFile}, &buf); err != nil {
+		t.Fatalf("user list: %v", err)
+	}
+	if !strings.Contains(buf.String(), "alice") || !strings.Contains(buf.String(), "true") {
+		t.Fatalf("expected alice enabled in list: %q", buf.String())
+	}
+
+	// 4. URI subcommand: missing -public-ip fails, with -public-ip succeeds
+	buf.Reset()
+	if err := execUserCLI([]string{"uri", "-users-file", usersFile, "-name", "alice"}, &buf); err == nil {
+		t.Fatal("expected error when -public-ip missing on user uri")
+	}
+	buf.Reset()
+	if err := execUserCLI([]string{"uri", "-users-file", usersFile, "-identity-key", idKey, "-name", "alice", "-public-ip", "203.0.113.10"}, &buf); err != nil {
+		t.Fatalf("user uri alice: %v", err)
+	}
+	if !strings.Contains(buf.String(), "URI: aether://") {
+		t.Fatalf("expected URI output, got: %q", buf.String())
+	}
+	if err := execUserCLI([]string{"uri", "-users-file", usersFile, "-name", "ghost", "-public-ip", "203.0.113.10"}, &buf); err == nil {
+		t.Fatal("expected error for unknown user in uri")
+	}
+
+	// 5. Start real server with usersFile -> revoke alice via CLI -> SIGHUP reload disables alice live!
+	d1, stop1 := startLocalMockDonor(t, "e3-reload.example", 3200)
+	defer stop1()
+	port := getFreeTCPPort(t)
+	srv, err := core.StartServer(core.ServerConfig{
+		PublicIP:            "127.0.0.1",
+		TCPPort:             port,
+		UDPSidecarPort:      -1,
+		PSK:                 "e3-reload-test-psk-0123456789abcdef",
+		UsersFile:           usersFile,
+		IdentityKeyPath:     idKey,
+		SNI:                 "e3-reload.example",
+		RealityDonor:        d1,
+		AllowPrivateForTest: true,
+	})
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+
+	legacyURI := formatStartupLegacyURI(srv, "127.0.0.1", "e3-reload-test-psk-0123456789abcdef", port, core.StealthBalanced, false, 5)
+	if !strings.HasPrefix(legacyURI, "aether://") {
+		t.Fatalf("unexpected legacy URI: %q", legacyURI)
+	}
+
+	buf.Reset()
+	if err := execUserCLI([]string{"revoke", "-users-file", usersFile, "-name", "alice"}, &buf); err != nil {
+		t.Fatalf("user revoke alice: %v", err)
+	}
+	cnt, err := handleReloadSignal(srv)
+	if err != nil || cnt != 1 {
+		t.Fatalf("handleReloadSignal: cnt=%d err=%v", cnt, err)
+	}
+	rec, ok, _ := srv.UserStore().FindRecord("alice")
+	if !ok || rec.Enabled {
+		t.Fatalf("expected alice revoked after SIGHUP reload, got ok=%v enabled=%v", ok, rec.Enabled)
+	}
+
+	// 6. Enable & Delete user
+	buf.Reset()
+	if err := execUserCLI([]string{"enable", "-users-file", usersFile, "-name", "alice"}, &buf); err != nil {
+		t.Fatalf("user enable alice: %v", err)
+	}
+	if _, err := handleReloadSignal(srv); err != nil {
+		t.Fatalf("reload after enable: %v", err)
+	}
+	rec, ok, _ = srv.UserStore().FindRecord("alice")
+	if !ok || !rec.Enabled {
+		t.Fatalf("expected alice re-enabled after reload, got ok=%v enabled=%v", ok, rec.Enabled)
+	}
+	buf.Reset()
+	if err := execUserCLI([]string{"delete", "-users-file", usersFile, "-name", "alice"}, &buf); err != nil {
+		t.Fatalf("user delete alice: %v", err)
+	}
+	if cnt, err := handleReloadSignal(srv); err != nil || cnt != 0 {
+		t.Fatalf("expected 0 users after delete + reload, got cnt=%d err=%v", cnt, err)
+	}
+
+	// 7. Offline -analyze CLI on real JSONL diagnostic log
+	logPath := filepath.Join(tmpDir, "diag.jsonl")
+	recDiag := diag.NewRecorder("server", logPath)
+	recDiag.Record(diag.Event{Level: "info", Carrier: "helix", Kind: "dial_ok", DurationMs: 42, TxBytes: 1024, RxBytes: 4096})
+	recDiag.Record(diag.Event{Level: "error", Carrier: "helix", Kind: "dial_err", Error: "i/o timeout"})
+	recDiag.Close()
+
+	buf.Reset()
+	if err := runAnalyzeCLI(logPath, &buf); err != nil {
+		t.Fatalf("runAnalyzeCLI: %v", err)
+	}
+	if !strings.Contains(buf.String(), "Aether Log Analyzer") || !strings.Contains(buf.String(), "Last 10 errors:") {
+		t.Fatalf("unexpected analyze output: %q", buf.String())
+	}
+	if err := runAnalyzeCLI(filepath.Join(tmpDir, "missing.jsonl"), &buf); err == nil {
+		t.Fatal("expected error for missing analyze file")
+	}
+}
+
+func TestE3ServerMainFlagsLifecycleAndBridgeValidation(t *testing.T) {
+	tmpDir := t.TempDir()
+	var out bytes.Buffer
+	sig := make(chan os.Signal, 1)
+	hup := make(chan os.Signal, 1)
+
+	// 1. Validation paths
+	if err := runServerMain([]string{}, &out, sig, hup); err == nil {
+		t.Fatal("expected error when -public-ip is missing")
+	}
+	if err := runServerMain([]string{"-public-ip", "127.0.0.1", "-server-seed", "bad-seed"}, &out, sig, hup); err == nil {
+		t.Fatal("expected error for invalid -server-seed")
+	}
+	if err := runServerMain([]string{"-public-ip", "127.0.0.1", "-prev-server-seed", "bad-seed"}, &out, sig, hup); err == nil {
+		t.Fatal("expected error for invalid -prev-server-seed")
+	}
+	if err := runServerMain([]string{"-public-ip", "127.0.0.1", "-allowed-short-ids", "zzz"}, &out, sig, hup); err == nil {
+		t.Fatal("expected error for invalid -allowed-short-ids")
+	}
+	if err := runServerMain([]string{"-public-ip", "127.0.0.1", "-mail-accounts-file", filepath.Join(tmpDir, "missing.json")}, &out, sig, hup); err == nil {
+		t.Fatal("expected error for missing -mail-accounts-file")
+	}
+	if err := runServerMain([]string{"-mode", "bridge"}, &out, sig, hup); err == nil {
+		t.Fatal("expected error for bridge without -upstream and -psk")
+	}
+	if err := runServerMain([]string{"-mode", "bridge", "-upstream", "127.0.0.1:443", "-psk", "abc", "-server-seed", "bad"}, &out, sig, hup); err == nil {
+		t.Fatal("expected error for bridge invalid -server-seed")
+	}
+	if err := runServerMain([]string{"-mode", "bridge", "-upstream", "127.0.0.1:443", "-psk", "abc", "-upstream-spub", "bad"}, &out, sig, hup); err == nil {
+		t.Fatal("expected error for bridge invalid -upstream-spub")
+	}
+
+	// 2. Full server lifecycle via runServerMain: startup with -print-uri -> SIGHUP reload -> SIGTERM shutdown!
+	d1, stop1 := startLocalMockDonor(t, "e3-main.example", 3200)
+	defer stop1()
+	port := getFreeTCPPort(t)
+	usersFile := filepath.Join(tmpDir, "main_users.json")
+	idKey := filepath.Join(tmpDir, "main_identity.key")
+
+	out.Reset()
+	done := make(chan error, 1)
+	go func() {
+		done <- runServerMain([]string{
+			"-public-ip", "127.0.0.1",
+			"-tcp-port", itoaPort(port),
+			"-udp-sidecar-port", "-1",
+			"-users-file", usersFile,
+			"-identity-key", idKey,
+			"-sni", "e3-main.example",
+			"-reality-donor", d1,
+			"-print-uri",
+		}, &out, sig, hup)
+	}()
+	// Wait briefly for server startup, trigger SIGHUP reload, then clean shutdown signal!
+	time.Sleep(350 * time.Millisecond)
+	hup <- os.Interrupt
+	time.Sleep(80 * time.Millisecond)
+	sig <- os.Interrupt
+	if err := <-done; err != nil {
+		t.Fatalf("runServerMain lifecycle failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "aether://") {
+		t.Fatalf("expected -print-uri output on stdout, got: %q", out.String())
 	}
 }
 

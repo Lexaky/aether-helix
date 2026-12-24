@@ -269,7 +269,8 @@ type Listener struct {
 	rawLn            net.Listener
 	fallbackCert     tls.Certificate
 	psk              string
-	serverStaticPriv *ecdh.PrivateKey
+	serverStaticPriv     *ecdh.PrivateKey
+	prevServerStaticPriv *ecdh.PrivateKey // §7.6: previous static key accepted during rotation grace period
 	allowedShortIDs  [][8]byte
 	userLookup       func([8]byte) (string, bool)
 	connUsers        sync.Map // *tls.Conn -> connUserMeta (for HTTP/2 http.Server without breaking *tls.Conn type check)
@@ -368,6 +369,12 @@ func NewListenerWithOptions(rawLn net.Listener, cert tls.Certificate, psk, donor
 			srvStaticPriv = k
 		}
 	}
+	var prevSrvStaticPriv *ecdh.PrivateKey
+	if len(opts.PrevServerStaticSeed) >= 32 {
+		if k, err := deriveServerStaticKeyFromSeed(opts.PrevServerStaticSeed); err == nil {
+			prevSrvStaticPriv = k
+		}
+	}
 	var allowedShortIDs [][8]byte
 	if len(opts.AllowedShortIDs) == 0 {
 		allowedShortIDs = [][8]byte{{}}
@@ -380,7 +387,8 @@ func NewListenerWithOptions(rawLn net.Listener, cert tls.Certificate, psk, donor
 		rawLn:            rawLn,
 		fallbackCert:     cert,
 		psk:              psk,
-		serverStaticPriv: srvStaticPriv,
+		serverStaticPriv:     srvStaticPriv,
+		prevServerStaticPriv: prevSrvStaticPriv,
 		allowedShortIDs:  allowedShortIDs,
 		userLookup:       opts.UserLookup,
 		opts:             opts,

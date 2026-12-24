@@ -31,8 +31,6 @@ import java.util.List;
 
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Persistent foreground VpnService running in dedicated process (:vpn) with stopWithTask=false.
@@ -53,16 +51,12 @@ public class AetherVpnService extends VpnService {
     private final Object tunLock = new Object();
     private ParcelFileDescriptor vpnInterface;
     private ConnectivityManager.NetworkCallback netCallback;
-    private volatile long lastNetworkNotifyMs = 0L;
-    private volatile long activeNetworkHandle = 0L;
-    private volatile boolean initialNetworkSeen = false;
     private static volatile Network lastPhysicalNetwork = null;
 
-    // CODE-P1-09 & M-16: Serialize ALL connectVpn / disconnectVpn / /api/stop / restore lifecycle transitions
-    // strictly on one dedicated executor and guard every async step with a monotonic sessionGen + destroyed flag
-    // so rapid toggle/reconnect/revoke/destroy NEVER causes zombie TUN blackholes or leaked NetworkCallbacks.
-    private final AtomicLong sessionGen = new AtomicLong(0L);
-    private final AtomicBoolean serviceDestroyed = new AtomicBoolean(false);
+    // CODE-P1-09, M-16 & V2 §E4: Pure-Java VpnLifecycleController owns monotonic sessionGen,
+    // destroyed guard, connect/disconnect/revoke transitions, and 750ms debounced network transitions
+    // so production lifecycle invariants are directly unit-tested in JVM CI.
+    private final VpnLifecycleController lifecycle = new VpnLifecycleController();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService lifecycleExec = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "aether-vpn-lifecycle");
@@ -96,12 +90,11 @@ public class AetherVpnService extends VpnService {
         }
 
         if (ACTION_CONNECT.equals(action)) {
-            final long myGen = sessionGen.incrementAndGet();
-            isConnecting = true;
-            lastError = "";
-            if (!startForegroundCompat("Подключение к Aether-Helix v8.2.7...")) {
-                isConnecting = false;
-                lastError = "Android запретил запуск foreground-сервиса";
+            final long myGen = lifecycle.beginConnect();
+            syncStaticState();
+            if (!startForegroundCompat("Подключение к Aether-Helix v8.3.0...")) {
+                lifecycle.markConnectFailed(myGen, "Android запретил запуск foreground-сервиса");
+                syncStaticState();
                 AetherConfigStore.saveState(getApplicationContext(), false, false, "", "", lastError);
                 stopSelf(startId);
                 return START_NOT_STICKY;
@@ -113,7 +106,8 @@ public class AetherVpnService extends VpnService {
                 String cfgJson = AetherConfigStore.loadConfigJson(getApplicationContext());
                 if (isStaleGen(myGen)) return;
                 if (cfgJson == null || cfgJson.trim().isEmpty()) {
-                    lastError = "Конфигурация не задана";
+                    lifecycle.markConnectFailed(myGen, "Конфигурация не задана");
+                    syncStaticState();
                     AetherConfigStore.saveState(getApplicationContext(), false, false, "", "", lastError);
                     disconnectVpnSerialized(true, myGen);
                     return;
@@ -127,8 +121,8 @@ public class AetherVpnService extends VpnService {
         // M-16: Always call startForegroundCompat synchronously in onStartCommand wrapped in try/catch
         // for ForegroundServiceStartNotAllowedException (Android 14/15 crash fix).
         final boolean alwaysOn = VpnService.SERVICE_INTERFACE.equals(action);
-        final long myGen = sessionGen.incrementAndGet();
-        if (!startForegroundCompat("Восстановление Aether-Helix v8.2.7...")) {
+        final long myGen = lifecycle.nextSessionGen();
+        if (!startForegroundCompat("Восстановление Aether-Helix v8.3.0...")) {
             Log.w(TAG, "Background FGS start disallowed by system (alwaysOn=" + alwaysOn + "); stopping cleanly");
             stopSelf(startId);
             return START_NOT_STICKY;
@@ -157,20 +151,20 @@ public class AetherVpnService extends VpnService {
     }
 
     private boolean isStaleGen(long myGen) {
-        return serviceDestroyed.get() || sessionGen.get() != myGen;
+        return lifecycle.isStale(myGen);
+    }
+
+    private void syncStaticState() {
+        isConnecting = lifecycle.isConnecting();
+        isVpnRunning = lifecycle.isRunning();
+        activeCarrierLabel = lifecycle.getActiveCarrier();
+        activeHostLabel = lifecycle.getActiveHost();
+        lastError = lifecycle.getLastError();
     }
 
     private void requestDisconnect(boolean preserveError, String overrideError) {
-        final long myGen = sessionGen.incrementAndGet();
-        isConnecting = false;
-        isVpnRunning = false;
-        activeCarrierLabel = "";
-        activeHostLabel = "";
-        if (overrideError != null && !overrideError.isEmpty()) {
-            lastError = overrideError;
-        } else if (!preserveError) {
-            lastError = "";
-        }
+        final long myGen = lifecycle.beginDisconnect(preserveError, overrideError);
+        syncStaticState();
         // Immediately release TUN & network callback; serialize /api/stop strictly on lifecycleExec
         // with sessionGen verification (eliminates fastStopExec vs Connect zombie VPN race, M-16).
         unregisterNetworkCallback();
@@ -248,7 +242,7 @@ public class AetherVpnService extends VpnService {
         PendingIntent stopPi = PendingIntent.getService(this, 1, stopIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
         Notification.Builder nb = new Notification.Builder(this, CHANNEL_ID)
-                .setContentTitle("Aether-Helix v8.2.7")
+                .setContentTitle("Aether-Helix v8.3.0")
                 .setContentText(text)
                 .setSmallIcon(R.drawable.ic_qs_aether)
                 .setCategory(Notification.CATEGORY_SERVICE)
@@ -346,7 +340,7 @@ public class AetherVpnService extends VpnService {
                 cfg.put("system_dns", sysDns);
             }
 
-            // Step 1: Close any stale TUN and start the Aether-Helix v8.2.7 engine FIRST over the real
+            // Step 1: Close any stale TUN and start the Aether-Helix v8.3.0 engine FIRST over the real
             // underlying Wi-Fi/LTE network so the initial handshake completes BEFORE tun0 captures routes
             // (eliminating the pre-attach blackhole window that breaks Android NetworkMonitor/Private DNS on Wi-Fi).
             closeInterfaceOnly();
@@ -371,7 +365,7 @@ public class AetherVpnService extends VpnService {
             // Do NOT set setHttpProxy(127.0.0.1:10809): all HTTP/HTTPS/raw TCP flows uniformly through
             // gVisor L3 TUN + DNS/SNI Split Tunneling (avoids ColorOS/Android NetworkMonitor proxy conflicts).
             Builder b = new Builder();
-            b.setSession("Aether-Helix v8.2.7");
+            b.setSession("Aether-Helix v8.3.0");
             b.setMtu(9000);
             b.addAddress("10.88.0.1", 30);
             b.addRoute("0.0.0.0", 0);
@@ -448,10 +442,12 @@ public class AetherVpnService extends VpnService {
                 return;
             }
 
-            isConnecting = false;
-            isVpnRunning = true;
-            activeCarrierLabel = carrier;
-            activeHostLabel = host;
+            if (!lifecycle.markConnected(myGen, carrier, host)) {
+                closeInterfaceOnly();
+                try { AetherCoreBridge.httpJson(getApplicationContext(), "POST", "/api/stop", new JSONObject(), 2000); } catch (Exception ignored) {}
+                return;
+            }
+            syncStaticState();
             registerDefaultNetworkMonitor(myGen);
             if (isStaleGen(myGen)) {
                 unregisterNetworkCallback();
@@ -473,14 +469,14 @@ public class AetherVpnService extends VpnService {
                 return;
             }
             Log.e(TAG, "connectVpn failed", e);
-            isConnecting = false;
-            lastError = e.getMessage() != null ? e.getMessage() : e.toString();
+            String errMsg = e.getMessage() != null ? e.getMessage() : e.toString();
+            lifecycle.markConnectFailed(myGen, errMsg);
+            syncStaticState();
             AetherConfigStore.saveState(this, false, false, "", "", lastError);
             disconnectVpnSerialized(true, myGen);
         } finally {
-            if (sessionGen.get() == myGen) {
-                isConnecting = false;
-            }
+            lifecycle.finishConnectAttempt(myGen);
+            syncStaticState();
             if (wl != null && wl.isHeld()) {
                 try { wl.release(); } catch (Exception ignored) {}
             }
@@ -558,8 +554,7 @@ public class AetherVpnService extends VpnService {
         try {
             ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
             if (cm == null) return;
-            activeNetworkHandle = 0L;
-            initialNetworkSeen = false;
+            lifecycle.resetNetworkMonitor();
             NetworkRequest req = new NetworkRequest.Builder()
                     .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                     .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
@@ -570,30 +565,19 @@ public class AetherVpnService extends VpnService {
                     if (network == null || isStaleGen(myGen)) return;
                     lastPhysicalNetwork = network;
                     long handle = network.getNetworkHandle();
-                    long prev = activeNetworkHandle;
-                    activeNetworkHandle = handle;
                     String netType = "unknown";
                     try {
                         netType = classifyNetworkCaps(cm.getNetworkCapabilities(network));
                     } catch (Exception ignored) {}
-                    if (prev == 0L) {
-                        if (!initialNetworkSeen) {
-                            // Initial active underlying network after VPN start: record only, no spurious handover.
-                            initialNetworkSeen = true;
-                            return;
-                        }
-                        notifyCoreNetworkChange("underlying-network-restored", netType);
-                        return;
-                    }
-                    if (handle != prev) {
-                        notifyCoreNetworkChange("underlying-network-switched", netType);
+                    VpnLifecycleController.NetworkTransition tr = lifecycle.onNetworkAvailable(myGen, handle, netType);
+                    if (tr != null) {
+                        notifyCoreNetworkChange(tr.reason, tr.netType);
                     }
                 }
 
                 @Override
                 public void onLost(Network network) {
-                    if (network != null && network.getNetworkHandle() == activeNetworkHandle) {
-                        activeNetworkHandle = 0L;
+                    if (network != null && lifecycle.onNetworkLost(myGen, network.getNetworkHandle())) {
                         if (lastPhysicalNetwork != null && lastPhysicalNetwork.getNetworkHandle() == network.getNetworkHandle()) {
                             lastPhysicalNetwork = null;
                         }
@@ -614,16 +598,12 @@ public class AetherVpnService extends VpnService {
                 if (cm != null) cm.unregisterNetworkCallback(netCallback);
             } catch (Exception ignored) {}
             netCallback = null;
-            activeNetworkHandle = 0L;
-            initialNetworkSeen = false;
+            lifecycle.resetNetworkMonitor();
         }
     }
 
     private void notifyCoreNetworkChange(String reason, String netType) {
-        if (!isVpnRunning) return;
-        long now = System.currentTimeMillis();
-        if (now - lastNetworkNotifyMs < 750L) return;
-        lastNetworkNotifyMs = now;
+        if (!lifecycle.isRunning()) return;
         Log.i(TAG, "Default network transition (" + reason + ", net=" + netType + ") -> triggering fast Helix handover");
         final String finalReason = reason != null ? reason : "";
         final String finalNet = netType != null ? netType : "unknown";
@@ -653,16 +633,10 @@ public class AetherVpnService extends VpnService {
     }
 
     private void disconnectVpnSerialized(boolean preserveError, long myGen) {
-        if (isStaleGen(myGen)) {
+        if (!lifecycle.finishDisconnect(myGen, preserveError)) {
             return;
         }
-        isConnecting = false;
-        isVpnRunning = false;
-        activeCarrierLabel = "";
-        activeHostLabel = "";
-        if (!preserveError) {
-            lastError = "";
-        }
+        syncStaticState();
         unregisterNetworkCallback();
         closeInterfaceOnly();
         AetherConfigStore.saveState(getApplicationContext(), false, false, "", "", lastError);
@@ -682,16 +656,18 @@ public class AetherVpnService extends VpnService {
 
     @Override
     public void onRevoke() {
-        requestDisconnect(true, "Разрешение VPN отозвано системой");
+        final long myGen = lifecycle.onRevoke();
+        syncStaticState();
+        unregisterNetworkCallback();
+        closeInterfaceOnly();
+        lifecycleExec.execute(() -> disconnectVpnSerialized(true, myGen));
         super.onRevoke();
     }
 
     @Override
     public void onDestroy() {
-        serviceDestroyed.set(true);
-        sessionGen.incrementAndGet();
-        isConnecting = false;
-        isVpnRunning = false;
+        lifecycle.markDestroyed();
+        syncStaticState();
         unregisterNetworkCallback();
         closeInterfaceOnly();
         CronetCarrier.stopBridgeServer();

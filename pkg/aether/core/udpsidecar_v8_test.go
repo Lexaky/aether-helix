@@ -25,7 +25,7 @@ func TestPhaseCUDPSidecarFastPathBrutalAndFallback(t *testing.T) {
 	_, _ = rand.Read(seed[:])
 	psk := "udpc-" + hex.EncodeToString(seed[:24])
 	tcpPort := allocFreePort(t)
-	udpPort := allocFreePort(t)
+	udpPort := allocFreeUDPPort(t)
 
 	srv, err := StartServer(ServerConfig{
 		PublicIP:            "127.0.0.1",

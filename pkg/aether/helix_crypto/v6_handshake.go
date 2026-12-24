@@ -530,7 +530,25 @@ func serverHandshakeV7XWing(
 
 	wantAuth := blake3KeyedLenPrefixed(pskKey[:], "helix-cli-auth-v76", ssES, cliPubXBytes, srvStaticPubBytes, ekWire, plainBody, cliNonce, cb)
 	if subtle.ConstantTimeCompare(cliAuth, wantAuth[:]) != 1 {
-		return nil, [16]byte{}, false, errors.New("helix v7 client auth failed")
+		// §7.6: During zero-reissue server key rotation grace window, also try PrevServerStaticSeed.
+		matchedPrev := false
+		if len(opts.PrevServerStaticSeed) >= 32 {
+			if prevKey, perr := DeriveServerStaticKeyFromSeed(opts.PrevServerStaticSeed); perr == nil {
+				if prevSS, eerr := prevKey.ECDH(cliPubX); eerr == nil {
+					prevPub := prevKey.PublicKey().Bytes()
+					prevWant := blake3KeyedLenPrefixed(pskKey[:], "helix-cli-auth-v76", prevSS, cliPubXBytes, prevPub, ekWire, plainBody, cliNonce, cb)
+					if subtle.ConstantTimeCompare(cliAuth, prevWant[:]) == 1 {
+						copy(ssES, prevSS)
+						srvStaticPubBytes = prevPub
+						matchedPrev = true
+					}
+					wipe(prevSS)
+				}
+			}
+		}
+		if !matchedPrev {
+			return nil, [16]byte{}, false, errors.New("helix v7 client auth failed")
+		}
 	}
 	if rc != nil {
 		var rkey [16]byte
@@ -910,7 +928,25 @@ func serverHandshakeV7Compact(
 
 	wantAuth := blake3KeyedLenPrefixed(pskKey[:], "helix-cli-auth-hlc9", ssES, cliPubXBytes, srvStaticPubBytes, plainBody, cliNonce, cb)
 	if subtle.ConstantTimeCompare(cliAuth, wantAuth[:]) != 1 {
-		return nil, [16]byte{}, false, errors.New("helix v7.3 compact client auth failed")
+		// §7.6: During zero-reissue server key rotation grace window, also try PrevServerStaticSeed.
+		matchedPrev := false
+		if len(opts.PrevServerStaticSeed) >= 32 {
+			if prevKey, perr := DeriveServerStaticKeyFromSeed(opts.PrevServerStaticSeed); perr == nil {
+				if prevSS, eerr := prevKey.ECDH(cliPubX); eerr == nil {
+					prevPub := prevKey.PublicKey().Bytes()
+					prevWant := blake3KeyedLenPrefixed(pskKey[:], "helix-cli-auth-hlc9", prevSS, cliPubXBytes, prevPub, plainBody, cliNonce, cb)
+					if subtle.ConstantTimeCompare(cliAuth, prevWant[:]) == 1 {
+						copy(ssES, prevSS)
+						srvStaticPubBytes = prevPub
+						matchedPrev = true
+					}
+					wipe(prevSS)
+				}
+			}
+		}
+		if !matchedPrev {
+			return nil, [16]byte{}, false, errors.New("helix v7.3 compact client auth failed")
+		}
 	}
 	if rc != nil {
 		var rkey [16]byte

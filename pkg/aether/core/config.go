@@ -91,7 +91,7 @@ type EndpointConfig struct {
 const (
 	StealthBalanced = "balanced"  // <=15% BWO, 0 ms added delay (recommended default)
 	StealthAdaptive = "adaptive"  // v8.1 (arXiv:2609.25787): Causal resource-aware mobile camouflage (<=12% BWO, 0..6ms)
-	StealthDAITAMax = "daita-max" // <=2.4x BWO heavy defense against 1D-CNN/DF/Proteus
+	StealthDAITAMax = "daita-max" // EXPERIMENTAL/DEPRECATED (§8.3): +188.6% BWO, does not lower post-HS ML AUC
 )
 
 // DesyncMode presets select optional outer TLS ClientHello record fragmentation.
@@ -182,6 +182,7 @@ type Config struct {
 	ExitStaticPub           string           `json:"exit_static_pub,omitempty"`           // Phase B: E2E Exit static pubkey when dialing via a Zero-Trust RU-Bridge
 	ExitPSK                 string           `json:"exit_psk,omitempty"`                  // Phase B: E2E Exit PSK when dialing via a Zero-Trust RU-Bridge
 	SplitTunnel             bool             `json:"split_tunnel,omitempty"`              // Lightweight Split Tunneling: RU domains & LAN bypass VPN directly
+	StrictMode              bool             `json:"strict_mode,omitempty"`               // §7.2/§E2: Windows Kill Switch & Strict DNS mode (fail closed if WFP StrictRoute fails)
 	DirectDomains   []string    `json:"direct_domains,omitempty"`    // Optional custom direct domains/IPs/CIDRs
 	ProxyDomains    []string    `json:"proxy_domains,omitempty"`     // Optional custom force-proxy domains/IPs/CIDRs (override direct)
 	WATMPath        string      `json:"watm_path,omitempty"`         // Optional WATER .wasm transport plugin path
@@ -286,6 +287,7 @@ type ShareableConfig struct {
 	ExitStaticPub     string                    `json:"exit_static_pub,omitempty"`
 	ExitPSK           string                    `json:"exit_psk,omitempty"`
 	SplitTunnel       bool                      `json:"split_tunnel,omitempty"`
+	StrictMode        bool                      `json:"strict_mode,omitempty"`
 	DirectDomains     []string                  `json:"direct_domains,omitempty"`
 	ProxyDomains      []string                  `json:"proxy_domains,omitempty"`
 	WATMPath          string                    `json:"watm_path,omitempty"`
@@ -330,6 +332,7 @@ func (c Config) toShareable(opts URIEncodeOptions) ShareableConfig {
 		ExitStaticPub:     c.ExitStaticPub,
 		ExitPSK:           c.ExitPSK,
 		SplitTunnel:       c.SplitTunnel,
+		StrictMode:        c.StrictMode,
 		DirectDomains:     c.DirectDomains,
 		ProxyDomains:      c.ProxyDomains,
 		WATMPath:          c.WATMPath,

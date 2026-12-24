@@ -66,15 +66,43 @@ def load_jsonl(path: Path):
 def get_post_hs_app_records(flow):
     """
     Extract strictly POST-TLS-1.3-HANDSHAKE 0x17 Application Data records.
-    We locate Client Finished (first c2s 0x17 record <= 96B after ServerHello, or flow['handshake_timing']['client_finished_us'])
-    and return all 0x17 records strictly after it (excluding any immediate server NewSessionTicket if needed,
-    though we also track whether tickets are present!).
+    Priority order (IMPROVEMENT_PLAN_V2 §2.3 / §A3.6):
+      1. Explicit TLS state boundary recorded at capture point:
+         `flow['post_hs_record_idx']` (index in raw `tls_records`) or
+         `flow['handshake_timing']['client_finished_rec_idx']` or
+         `flow['handshake_timing']['client_finished_us']` matched against record `t_us`/`ts_us`.
+      2. Legacy fallback for old traces without an explicit capture-state boundary:
+         first c2s 0x17 record with len <= 96 appearing after at least one s2c 0x17 record.
     """
     recs = flow.get("tls_records") or []
+    if not recs:
+        return []
+    # 1a. Explicit record index from TLS state machine at capture point
+    explicit_idx = flow.get("post_hs_record_idx")
+    ht = flow.get("handshake_timing") or {}
+    if explicit_idx is None:
+        explicit_idx = ht.get("post_hs_record_idx")
+    if explicit_idx is not None:
+        idx = max(0, int(explicit_idx))
+        return [r for r in recs[idx:] if r.get("tls_type") == 0x17]
+    if ht.get("client_finished_rec_idx") is not None:
+        idx = max(0, int(ht["client_finished_rec_idx"]) + 1)
+        return [r for r in recs[idx:] if r.get("tls_type") == 0x17]
+    # 1b. Explicit timestamp from TLS state machine (client_finished_us)
+    cf_us = ht.get("client_finished_us")
+    if cf_us is not None and cf_us > 0:
+        has_ts = any(("t_us" in r or "ts_us" in r) for r in recs if r.get("tls_type") == 0x17)
+        if has_ts:
+            post = [
+                r for r in recs
+                if r.get("tls_type") == 0x17 and (r.get("t_us", r.get("ts_us", 0)) > cf_us)
+            ]
+            if post:
+                return post
+    # 2. Legacy heuristic fallback (<= 96B Client Finished)
     app = [r for r in recs if r.get("tls_type") == 0x17]
     if not app:
         return []
-    # Find Client Finished: first c2s 0x17 record with len <= 96 that appears after at least one s2c 0x17 record
     seen_s2c = False
     cf_idx = None
     for i, r in enumerate(app):

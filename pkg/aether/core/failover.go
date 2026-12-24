@@ -64,10 +64,14 @@ type FailoverManager struct {
 	manifestChainStrict  bool
 	manifestWitnessPubs  []ed25519.PublicKey
 	manifestMinWitnesses int
-	manifestAltSNIs      []string
-	manifestAnonPQEpoch  uint64
-	manifestAnonPQEK     []byte
-	manifestAnonPQWire   bool
+	manifestAltSNIs       []string
+	manifestAnonPQEpoch   uint64
+	manifestAnonPQEK      []byte
+	manifestAnonPQWire    bool
+	manifestNextStaticPub []byte
+	manifestNextKeyGrace  int64
+	manifestLatestVersion string
+	manifestReleaseURL    string
 }
 
 // NewFailoverManager creates a tiered FailoverManager from cfg.NormalizedEndpoints().
@@ -536,6 +540,14 @@ func (fm *FailoverManager) ApplySignedManifest(
 		}
 		fm.manifestAnonPQWire = hasWireCap
 	}
+	if len(m.NextServerStaticPub) == 32 {
+		fm.manifestNextStaticPub = append([]byte(nil), m.NextServerStaticPub...)
+		fm.manifestNextKeyGrace = m.NextKeyGraceUntil
+	}
+	if m.LatestVersion != "" {
+		fm.manifestLatestVersion = m.LatestVersion
+		fm.manifestReleaseURL = m.ReleaseURL
+	}
 
 	// Merge any newly advertised backup/CDN/Bridge endpoints (deduplicated by host:port:tier).
 	seen := make(map[string]bool, len(fm.nodes))
@@ -614,6 +626,39 @@ func (fm *FailoverManager) ManifestAnonPQKey() (uint64, []byte) {
 	ek := append([]byte(nil), fm.manifestAnonPQEK...)
 	fm.mu.Unlock()
 	return ep, ek
+}
+
+// ManifestNextStaticPub returns the next 32B server X25519 static pubkey and grace-end Unix timestamp
+// advertised via a verified SignedServerStatement (§7.6 zero-reissue key rotation).
+func (fm *FailoverManager) ManifestNextStaticPub() ([]byte, int64) {
+	if fm == nil {
+		return nil, 0
+	}
+	fm.mu.Lock()
+	defer fm.mu.Unlock()
+	if len(fm.manifestNextStaticPub) != 32 {
+		return nil, 0
+	}
+	return append([]byte(nil), fm.manifestNextStaticPub...), fm.manifestNextKeyGrace
+}
+
+// ManifestUpdateNotice returns a user-facing notice-only update string when a verified signed manifest
+// advertises a strictly newer semver than currentVersion (§6.4; never auto-downloads or installs).
+func (fm *FailoverManager) ManifestUpdateNotice(currentVersion string) string {
+	if fm == nil {
+		return ""
+	}
+	fm.mu.Lock()
+	latest := fm.manifestLatestVersion
+	relURL := fm.manifestReleaseURL
+	fm.mu.Unlock()
+	if latest == "" || helix_crypto.CompareSemver(latest, currentVersion) <= 0 {
+		return ""
+	}
+	if relURL != "" {
+		return fmt.Sprintf("Доступно обновление v%s: %s", latest, relURL)
+	}
+	return fmt.Sprintf("Доступно обновление v%s", latest)
 }
 
 // ManifestAnonPQWire returns (epoch, ek, true) only when the server has explicitly advertised BOTH

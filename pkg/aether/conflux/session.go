@@ -128,6 +128,7 @@ type Session struct {
 	rxNextAtomic      atomic.Uint64 // lock-free mirror of rxNext-1
 	rxSeen            map[uint64]struct{}
 	rxSinceAck        atomic.Int32
+	rxBytesSinceAck   atomic.Int64
 	ackDirty          atomic.Bool
 	lastUserTrafficNs atomic.Int64
 

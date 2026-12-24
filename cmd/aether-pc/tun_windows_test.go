@@ -1287,3 +1287,106 @@ func TestMailCarrierDNSTimeoutAndRouteExclusion(t *testing.T) {
 		t.Fatalf("updated timeout=%v, want %v", got, mailCarrierDNSTimeout)
 	}
 }
+
+type fakeWinTun struct {
+	tun.Tun
+	startErr error
+	closed   atomic.Bool
+}
+
+func (f *fakeWinTun) Name() (string, error)       { return winTunName, nil }
+func (f *fakeWinTun) Read(p []byte) (int, error)  { return 0, io.EOF }
+func (f *fakeWinTun) Write(p []byte) (int, error) { return len(p), nil }
+func (f *fakeWinTun) Close() error                { f.closed.Store(true); return nil }
+func (f *fakeWinTun) Start() error                { return f.startErr }
+
+type fakeWinStack struct {
+	startErr error
+	closed   atomic.Bool
+}
+
+func (f *fakeWinStack) Start() error        { return f.startErr }
+func (f *fakeWinStack) Close() error        { f.closed.Store(true); return nil }
+func (f *fakeWinStack) ResetNetwork()       {}
+func (f *fakeWinStack) UpdateRouteOptions(tun.Options) error { return nil }
+
+func TestStartWinTunWithPolicyStrictModeKillSwitch(t *testing.T) {
+	baseOpts := tun.Options{
+		Name:         winTunName,
+		AutoRoute:    true,
+		StrictRoute:  true,
+		Inet4Address: []netip.Prefix{tunIPv4Prefix},
+	}
+	wfpErr := errors.New("FwpmEngineOpen0 failed: BFE service unavailable")
+
+	// 1. strictMode=false: gracefully falls back to StrictRoute=false (reduced protection).
+	var callsNonStrict []bool
+	fac1 := winTunFactory{
+		newTun: func(opts tun.Options) (tun.Tun, error) {
+			callsNonStrict = append(callsNonStrict, opts.StrictRoute)
+			if opts.StrictRoute {
+				return &fakeWinTun{startErr: wfpErr}, nil
+			}
+			return &fakeWinTun{}, nil
+		},
+		newStack: func(string, tun.StackOptions) (tun.Stack, error) {
+			return &fakeWinStack{}, nil
+		},
+	}
+	raw1, st1, eff1, err := startWinTunWithPolicy(context.Background(), baseOpts, false, nil, nil, "", fac1, nil)
+	if err != nil {
+		t.Fatalf("non-strict fallback unexpectedly failed: %v", err)
+	}
+	_ = st1.Close()
+	_ = raw1.Close()
+	if eff1.StrictRoute {
+		t.Fatal("expected StrictRoute=false after WFP fallback in non-strict mode")
+	}
+	if len(callsNonStrict) != 2 || !callsNonStrict[0] || callsNonStrict[1] {
+		t.Fatalf("unexpected non-strict call sequence: %v", callsNonStrict)
+	}
+
+	// 2. strictMode=true (E2 Kill Switch): MUST FAIL CLOSED on WFP error and NEVER retry StrictRoute=false!
+	var callsStrict []bool
+	fac2 := winTunFactory{
+		newTun: func(opts tun.Options) (tun.Tun, error) {
+			callsStrict = append(callsStrict, opts.StrictRoute)
+			if opts.StrictRoute {
+				return &fakeWinTun{startErr: wfpErr}, nil
+			}
+			return &fakeWinTun{}, nil
+		},
+		newStack: func(string, tun.StackOptions) (tun.Stack, error) {
+			return &fakeWinStack{}, nil
+		},
+	}
+	_, _, _, err = startWinTunWithPolicy(context.Background(), baseOpts, true, nil, nil, "", fac2, nil)
+	if !errors.Is(err, ErrStrictModeWFPFailed) {
+		t.Fatalf("strictMode=true MUST fail closed with ErrStrictModeWFPFailed, got: %v", err)
+	}
+	if len(callsStrict) != 1 || !callsStrict[0] {
+		t.Fatalf("strictMode=true illegally attempted non-strict fallback! calls=%v", callsStrict)
+	}
+
+	// 3. strictMode=true succeeds cleanly when WFP StrictRoute works!
+	fac3 := winTunFactory{
+		newTun: func(opts tun.Options) (tun.Tun, error) {
+			if !opts.StrictRoute {
+				return nil, errors.New("StrictRoute must remain true")
+			}
+			return &fakeWinTun{}, nil
+		},
+		newStack: func(string, tun.StackOptions) (tun.Stack, error) {
+			return &fakeWinStack{}, nil
+		},
+	}
+	raw3, st3, eff3, err := startWinTunWithPolicy(context.Background(), baseOpts, true, nil, nil, "", fac3, nil)
+	if err != nil {
+		t.Fatalf("strictMode=true with healthy WFP failed: %v", err)
+	}
+	_ = st3.Close()
+	_ = raw3.Close()
+	if !eff3.StrictRoute {
+		t.Fatal("expected eff3.StrictRoute=true")
+	}
+}

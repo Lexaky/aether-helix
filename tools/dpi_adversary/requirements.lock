@@ -1,0 +1,5 @@
+# Exact Python dependencies for reproducible Aether-Helix DPI/ML evaluation (IMPROVEMENT_PLAN_V2 §A2)
+numpy==2.5.0
+scipy==1.18.0
+scikit-learn==1.9.0
+torch==2.12.1

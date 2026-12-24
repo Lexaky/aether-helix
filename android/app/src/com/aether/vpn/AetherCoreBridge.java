@@ -39,6 +39,7 @@ public final class AetherCoreBridge {
     private static final String TUN_SOCK_NAME = "aether_tun.sock";
     private static final String CRONET_SOCK_NAME = "aether_cronet.sock";
     private static final String TOKEN_FILE_NAME = "aether_api.token";
+    private static final String NET_PROFILES_FILE_NAME = "aether_net_profiles.json";
 
     private static java.lang.Process coreProcess;
     private static volatile String cachedToken = "";
@@ -55,6 +56,10 @@ public final class AetherCoreBridge {
 
     public static String getCronetSockPath(Context ctx) {
         return new File(ctx.getNoBackupFilesDir(), CRONET_SOCK_NAME).getAbsolutePath();
+    }
+
+    public static String getNetProfilesPath(Context ctx) {
+        return new File(ctx.getNoBackupFilesDir(), NET_PROFILES_FILE_NAME).getAbsolutePath();
     }
 
     /**
@@ -188,7 +193,8 @@ public final class AetherCoreBridge {
                     bin,
                     "-api-sock", apiSock,
                     "-tun-sock", tunSock,
-                    "-cronet-sock", cronetSock
+                    "-cronet-sock", cronetSock,
+                    "-net-profiles", getNetProfilesPath(ctx)
             );
             pb.environment().put("AETHER_API_TOKEN", token);
             pb.environment().put("GOMEMLIMIT", "48MiB");

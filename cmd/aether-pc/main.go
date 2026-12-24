@@ -452,6 +452,7 @@ func (a *AppState) Shutdown() {
 	defer a.lifecycleMu.Unlock()
 	a.disconnectLocked()
 	if a.engine != nil {
+		a.engine.CloseDialLog()
 		a.engine.CloseTelemetry()
 		if a.engine.Diag != nil {
 			a.engine.Diag.Close()
@@ -464,6 +465,8 @@ func main() {
 	cfgFile := flag.String("config", "", "Путь к aether-config.json (по умолчанию рядом с exe)")
 	telemetryDirFlag := flag.String("telemetry-dir", "off", "Папка R0-сборщика полевых трасс ('off' = выкл по умолчанию, 'auto' = <dir>/telemetry)")
 	diagLogFlag := flag.String("diag-log", "", "Опциональный JSONL-файл диагностики на диске (пусто = только в памяти, без записи на диск)")
+	dialLogFlag := flag.String("dial-log", "", "Опциональный локальный JSONL-журнал решений дозвона C1 (пусто = выкл по умолчанию)")
+	dialBanditFlag := flag.String("dial-bandit", "off", "Режим контекстного бандита C4: off (по умолчанию) | shadow | active")
 	autoConnect := flag.Bool("connect", false, "Автоматически подключиться при старте")
 	enableTun := flag.Bool("tun", false, "Включить Windows L3 TUN при старте (требуются права Администратора)")
 	enableSysProxy := flag.Bool("sysproxy", false, "Включить Windows System Proxy при старте")
@@ -480,6 +483,14 @@ func main() {
 
 	diagPath := strings.TrimSpace(*diagLogFlag)
 	eng := core.NewClientEngineWithDiag(diagPath)
+	// C2: Persist local salted per-network profiles across restarts (0600, never exported).
+	_ = eng.AttachNetworkProfileStore(filepath.Join(filepath.Dir(cfgPath), "aether-net-profiles.json"))
+	if dlp := strings.TrimSpace(*dialLogFlag); dlp != "" {
+		if derr := eng.SetDialLogPath(dlp); derr != nil {
+			eng.Logf("WARN: dial-log init failed (%s): %v", dlp, derr)
+		}
+	}
+	eng.SetDialBanditMode(core.NormalizeDialBanditMode(*dialBanditFlag))
 	telDir := strings.TrimSpace(*telemetryDirFlag)
 	if strings.EqualFold(telDir, "auto") {
 		telDir = filepath.Join(filepath.Dir(cfgPath), "telemetry")

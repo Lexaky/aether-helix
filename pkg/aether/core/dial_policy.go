@@ -3,6 +3,10 @@ package core
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -95,7 +99,10 @@ type DialPolicy struct {
 	now func() time.Time
 
 	netSalt        [32]byte
+	storePath      string
+	storeRecoveries int64
 	currentNetKey  string
+	lastErrPhase   string
 	netProfiles    map[string]NetworkProfile
 	preferredSNI   string // Restored working SNI for current network (if present in candidates)
 	preferredMode  string
@@ -132,6 +139,194 @@ func NewDialPolicy(nowFn func() time.Time) *DialPolicy {
 	}
 	_, _ = rand.Read(p.netSalt[:])
 	return p
+}
+
+// persistedNetworkStore is the local 0600 JSON format stored on disk (§C2).
+// NEVER serialized into aether:// URIs or diag.Bundle exports.
+type persistedNetworkStore struct {
+	Version  int                       `json:"version"`
+	SaltHex  string                    `json:"salt_hex"`
+	Profiles map[string]NetworkProfile `json:"profiles"`
+}
+
+// AttachStore attaches a local 0600 file backing DialPolicy's salted network salt and
+// learned per-network profiles across restarts (§C2).
+// Missing files start cleanly; corrupt/truncated files fail open to a fresh empty state
+// without blocking startup.
+func (p *DialPolicy) AttachStore(path string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.storePath = strings.TrimSpace(path)
+	if p.storePath == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(p.storePath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		// Unreadable store must not prevent startup (§C2.4).
+		p.storeRecoveries++
+		return nil
+	}
+	var st persistedNetworkStore
+	if err := json.Unmarshal(raw, &st); err != nil || st.Version != 1 {
+		// Corrupt JSON: reset cleanly to empty state with fresh salt (§C2.4).
+		p.storeRecoveries++
+		_, _ = rand.Read(p.netSalt[:])
+		p.netProfiles = make(map[string]NetworkProfile, 8)
+		return nil
+	}
+	saltBytes, err := hex.DecodeString(strings.TrimSpace(st.SaltHex))
+	if err != nil || len(saltBytes) != 32 {
+		p.storeRecoveries++
+		_, _ = rand.Read(p.netSalt[:])
+		p.netProfiles = make(map[string]NetworkProfile, 8)
+		return nil
+	}
+	copy(p.netSalt[:], saltBytes)
+	now := p.now()
+	loaded := make(map[string]NetworkProfile, len(st.Profiles))
+	for k, prof := range st.Profiles {
+		if k == "" || now.After(prof.ExpiresAt) {
+			continue
+		}
+		loaded[k] = prof
+	}
+	// Enforce hard cap of defaultMaxNetworkProfiles (32) keeping most recently updated entries.
+	if len(loaded) > defaultMaxNetworkProfiles {
+		type kv struct {
+			k string
+			t time.Time
+		}
+		arr := make([]kv, 0, len(loaded))
+		for k, v := range loaded {
+			arr = append(arr, kv{k: k, t: v.UpdatedAt})
+		}
+		sort.Slice(arr, func(i, j int) bool { return arr[i].t.After(arr[j].t) })
+		trimmed := make(map[string]NetworkProfile, defaultMaxNetworkProfiles)
+		for i := 0; i < defaultMaxNetworkProfiles; i++ {
+			trimmed[arr[i].k] = loaded[arr[i].k]
+		}
+		loaded = trimmed
+	}
+	p.netProfiles = loaded
+	if p.currentNetKey != "" {
+		p.restoreProfileLocked(p.currentNetKey, now)
+	}
+	return nil
+}
+
+func (p *DialPolicy) persistLocked() {
+	if p.storePath == "" {
+		return
+	}
+	now := p.now()
+	live := make(map[string]NetworkProfile, len(p.netProfiles))
+	for k, v := range p.netProfiles {
+		if !now.After(v.ExpiresAt) {
+			live[k] = v
+		}
+	}
+	st := persistedNetworkStore{
+		Version:  1,
+		SaltHex:  hex.EncodeToString(p.netSalt[:]),
+		Profiles: live,
+	}
+	data, err := json.Marshal(st)
+	if err != nil {
+		return
+	}
+	dir := filepath.Dir(p.storePath)
+	if dir != "" && dir != "." {
+		_ = os.MkdirAll(dir, 0700)
+	}
+	tmp, err := os.CreateTemp(dir, ".aether-netprof-*")
+	if err != nil {
+		return
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return
+	}
+	_ = tmp.Sync()
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return
+	}
+	_ = os.Chmod(tmpName, 0600)
+	if err := os.Rename(tmpName, p.storePath); err != nil {
+		_ = os.Remove(tmpName)
+	}
+}
+
+// CurrentNetKey returns the current local salted BLAKE3 network key (empty if unbound).
+func (p *DialPolicy) CurrentNetKey() string {
+	p.mu.Lock()
+	k := p.currentNetKey
+	p.mu.Unlock()
+	return k
+}
+
+// LastErrPhase returns the most recent dial error phase observed by DialPolicy.
+func (p *DialPolicy) LastErrPhase() string {
+	p.mu.Lock()
+	ph := p.lastErrPhase
+	p.mu.Unlock()
+	return ph
+}
+
+// StoreRecoveries returns how many times a corrupt/unreadable profile store was safely reset.
+func (p *DialPolicy) StoreRecoveries() int64 {
+	p.mu.Lock()
+	v := p.storeRecoveries
+	p.mu.Unlock()
+	return v
+}
+
+// AllowedArms returns the policy-filtered user-allowed dial arms for the current network state
+// together with the currently remembered working arm (if active and not in cooldown).
+func (p *DialPolicy) AllowedArms(candidates []string, cfg Config, carrier string) ([]DialArm, *DialArm) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := p.now()
+	mode := p.desyncModeLocked(cfg.DesyncMode)
+	pq := cfg.OuterPQ && !p.forceClassicOuterPQ
+	if len(candidates) == 0 && cfg.SNI != "" {
+		candidates = []string{cfg.SNI}
+	}
+	allowed := make([]DialArm, 0, len(candidates))
+	for _, sni := range candidates {
+		if !now.Before(p.sniCooldown[strings.ToLower(sni)]) {
+			allowed = append(allowed, DialArm{
+				SNI:        sni,
+				Carrier:    carrier,
+				DesyncMode: mode,
+				OuterPQ:    pq,
+			})
+		}
+	}
+	if len(allowed) == 0 && len(candidates) > 0 {
+		allowed = append(allowed, DialArm{
+			SNI:        candidates[0],
+			Carrier:    carrier,
+			DesyncMode: mode,
+			OuterPQ:    pq,
+		})
+	}
+	var working *DialArm
+	if p.preferredSNI != "" && !now.Before(p.sniCooldown[strings.ToLower(p.preferredSNI)]) {
+		for i := range allowed {
+			if strings.EqualFold(allowed[i].SNI, p.preferredSNI) {
+				armCopy := allowed[i]
+				working = &armCopy
+				break
+			}
+		}
+	}
+	return allowed, working
 }
 
 // NetworkKey returns the local salted BLAKE3-128 hex key for a raw local network identity.
@@ -390,6 +585,7 @@ func (p *DialPolicy) saveProfileLocked(now time.Time, workingSNI, desyncMode, ca
 		UpdatedAt:             now,
 		ExpiresAt:             now.Add(defaultNetworkProfileTTL),
 	}
+	p.persistLocked()
 }
 
 func (p *DialPolicy) restoreProfileLocked(netKey string, now time.Time) bool {
@@ -480,6 +676,7 @@ func (p *DialPolicy) Observe(ev DialEvent) DialDecision {
 		}
 
 	case DialEventDialSuccess:
+		p.lastErrPhase = ""
 		p.pqTimeoutStreak = 0
 		p.desyncTimeoutStreak = 0
 		p.lastPQStrikeAttempt = 0
@@ -510,6 +707,11 @@ func (p *DialPolicy) Observe(ev DialEvent) DialDecision {
 		}
 
 	case DialEventDialTimeout:
+		if ev.Phase != "" {
+			p.lastErrPhase = string(ev.Phase)
+		} else {
+			p.lastErrPhase = "timeout"
+		}
 		// §2.2: Never blame SNI, desync, or OuterPQ when TCP connect itself failed before ClientHello!
 		if ev.Phase == reality.DialPhaseTCPConnect {
 			return DialDecision{
@@ -604,6 +806,11 @@ func (p *DialPolicy) Observe(ev DialEvent) DialDecision {
 		return dec
 
 	case DialEventClientHelloRST:
+		if ev.Phase != "" {
+			p.lastErrPhase = string(ev.Phase)
+		} else {
+			p.lastErrPhase = "client_hello_sent"
+		}
 		if ev.Phase == reality.DialPhaseTCPConnect {
 			return DialDecision{
 				IgnoreForSNI:    true,

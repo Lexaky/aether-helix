@@ -115,12 +115,16 @@ type FlowMeta struct {
 	ControlSource string `json:"control_source,omitempty"`
 	Target        string `json:"target,omitempty"`
 	SNI           string `json:"sni,omitempty"`
+	PairID        string `json:"pair_id,omitempty"`
+	Arm           string `json:"arm,omitempty"`
+	Order         string `json:"order,omitempty"`
 }
 
 // FlowRecord is the complete wire-tap JSONL record for one live TCP flow.
 type FlowRecord struct {
 	FlowID               string           `json:"flow_id"`
 	Meta                 FlowMeta         `json:"meta"`
+	PostHSRecordIdx      *int             `json:"post_hs_record_idx,omitempty"`
 	StartUnixUs          int64            `json:"start_unix_us"`
 	DurationUs           int64            `json:"duration_us"`
 	C2SBytes             int64            `json:"c2s_bytes"`
@@ -613,6 +617,10 @@ type WireTap struct {
 	connsMu sync.Mutex
 	conns   map[net.Conn]struct{}
 
+	activeMu  sync.Mutex
+	activeRec *FlowRecord
+	activeRL  *sync.Mutex
+
 	seq  atomic.Int64
 	wg   sync.WaitGroup
 	stop chan struct{}
@@ -716,6 +724,24 @@ func (w *WireTap) acceptLoop() {
 	}
 }
 
+// MarkActiveHandshakeDone stamps the exact TLS handshake boundary index directly from
+// the client TLS state machine (IMPROVEMENT_PLAN_V2 §A3.6 — never relies on <=96B guessing).
+func (w *WireTap) MarkActiveHandshakeDone() {
+	w.activeMu.Lock()
+	rec := w.activeRec
+	rl := w.activeRL
+	w.activeMu.Unlock()
+	if rec == nil || rl == nil {
+		return
+	}
+	rl.Lock()
+	if rec.PostHSRecordIdx == nil {
+		idx := len(rec.TLSRecords)
+		rec.PostHSRecordIdx = &idx
+	}
+	rl.Unlock()
+}
+
 func (w *WireTap) handleConn(cli net.Conn, meta FlowMeta, flowID string) {
 	w.trackConn(cli, true)
 	defer func() {
@@ -746,6 +772,18 @@ func (w *WireTap) handleConn(cli net.Conn, meta FlowMeta, flowID string) {
 		StartUnixUs: tStart.UnixMicro(),
 	}
 	var recMu sync.Mutex
+	w.activeMu.Lock()
+	w.activeRec = rec
+	w.activeRL = &recMu
+	w.activeMu.Unlock()
+	defer func() {
+		w.activeMu.Lock()
+		if w.activeRec == rec {
+			w.activeRec = nil
+			w.activeRL = nil
+		}
+		w.activeMu.Unlock()
+	}()
 
 	pipeDir := func(src, dst net.Conn, dir string) {
 		parser := &tlsStreamParser{dir: dir}

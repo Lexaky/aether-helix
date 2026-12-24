@@ -1,38 +1,23 @@
 package core
 
 import (
-	"bytes"
 	"context"
-	"crypto/rand"
-	"crypto/sha256"
-	"crypto/tls"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net"
-	"net/http"
-	"runtime"
-	"strings"
-	"sync"
-	"sync/atomic"
-	"time"
-
-	"golang.org/x/crypto/chacha20poly1305"
-	"golang.org/x/net/http2"
 	"proto-lab/pkg/aether/anytls_tcp"
 	"proto-lab/pkg/aether/conflux"
 	"proto-lab/pkg/aether/diag"
-	"proto-lab/pkg/aether/h2connect"
-	"proto-lab/pkg/aether/helix_crypto"
-	"proto-lab/pkg/aether/mail_carrier"
-	"proto-lab/pkg/aether/netguise_huma"
 	"proto-lab/pkg/aether/netutil"
 	"proto-lab/pkg/aether/reality"
 	"proto-lab/pkg/aether/telemetry"
 	"proto-lab/pkg/aether/udpsidecar"
 	"proto-lab/pkg/aether/version"
-	"proto-lab/pkg/aether/xhttp_carrier"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 )
 
 // ExternalLegDialer allows platform layers (e.g. Android :vpn CronetCarrier over Unix socket)
@@ -53,47 +38,49 @@ type ProbeReport struct {
 
 // EngineStatus is serialized to the PC Web Dashboard & Android Material UI.
 type EngineStatus struct {
-	Running          bool         `json:"running"`
-	ActiveCarrier    CarrierMode  `json:"active_carrier"`
-	Configured       CarrierMode  `json:"configured_carrier"`
-	StealthProfile   string       `json:"stealth_profile,omitempty"`
-	DesyncMode       string       `json:"desync_mode,omitempty"`
-	StallEscalations int64        `json:"stall_escalations,omitempty"`
-	ServerHost        string       `json:"server_host"`
-	ActiveEndpoint    string       `json:"active_endpoint,omitempty"`
-	ActiveTier        string       `json:"active_tier,omitempty"`
-	EndpointCount     int          `json:"endpoint_count,omitempty"`
-	SocksAddr         string       `json:"socks_addr"`
-	HTTPAddr         string       `json:"http_addr"`
-	TxBytes          int64        `json:"tx_bytes"`
-	RxBytes          int64        `json:"rx_bytes"`
-	ActiveConns      int64        `json:"active_conns"`
-	TotalConns       int64        `json:"total_conns"`
-	DirectConns       int64        `json:"direct_conns,omitempty"`
-	SplitTunnel       bool         `json:"split_tunnel,omitempty"`
-	UDPRelay          bool         `json:"udp_relay"`
-	UDPFastPathActive bool         `json:"udp_fast_path_active,omitempty"`
-	UDPFastPathRTTMs  int64        `json:"udp_fast_path_rtt_ms,omitempty"`
-	UDPActiveSessions int64        `json:"udp_active_sessions,omitempty"`
-	Failovers         int64        `json:"failovers"`
-	UptimeSec        int64        `json:"uptime_sec"`
-	HelixCarrier     string       `json:"helix_carrier,omitempty"`
-	HelixLegs        int          `json:"helix_legs,omitempty"`
-	HelixHandovers   int64        `json:"helix_handovers,omitempty"`
-	HelixRotations   int64        `json:"helix_rotations,omitempty"`
-	HelixZeroRTT     int64        `json:"helix_zero_rtt,omitempty"`
-	HelixCover       int64        `json:"helix_cover_cells,omitempty"`
-	HelixPQEpochs    uint32       `json:"helix_pq_epochs,omitempty"`
-	HelixSPQREpochs  uint32       `json:"helix_spqr_epochs,omitempty"`
-	HelixRLNCRec     int64        `json:"helix_rlnc_recovered,omitempty"`
-	HelixSTORMP0     int64        `json:"helix_storm_p0_mirrored,omitempty"`
-	FECSent          int64        `json:"fec_sent,omitempty"`
-	FECRecovered     int64        `json:"fec_recovered,omitempty"`
-	Version          string                    `json:"version,omitempty"`
-	LastConnectErr   string                    `json:"last_connect_err,omitempty"`
-	LastProbe        *ProbeReport              `json:"last_probe,omitempty"`
-	Telemetry        *telemetry.CollectorStats `json:"telemetry,omitempty"`
-	Logs             []string                  `json:"logs"`
+	Running           bool                      `json:"running"`
+	ActiveCarrier     CarrierMode               `json:"active_carrier"`
+	Configured        CarrierMode               `json:"configured_carrier"`
+	StealthProfile    string                    `json:"stealth_profile,omitempty"`
+	DesyncMode        string                    `json:"desync_mode,omitempty"`
+	StallEscalations  int64                     `json:"stall_escalations,omitempty"`
+	ServerHost        string                    `json:"server_host"`
+	ActiveEndpoint    string                    `json:"active_endpoint,omitempty"`
+	ActiveTier        string                    `json:"active_tier,omitempty"`
+	EndpointCount     int                       `json:"endpoint_count,omitempty"`
+	SocksAddr         string                    `json:"socks_addr"`
+	HTTPAddr          string                    `json:"http_addr"`
+	TxBytes           int64                     `json:"tx_bytes"`
+	RxBytes           int64                     `json:"rx_bytes"`
+	ActiveConns       int64                     `json:"active_conns"`
+	TotalConns        int64                     `json:"total_conns"`
+	DirectConns       int64                     `json:"direct_conns,omitempty"`
+	SplitTunnel       bool                      `json:"split_tunnel,omitempty"`
+	UDPRelay          bool                      `json:"udp_relay"`
+	UDPFastPathActive bool                      `json:"udp_fast_path_active,omitempty"`
+	UDPFastPathRTTMs  int64                     `json:"udp_fast_path_rtt_ms,omitempty"`
+	UDPActiveSessions int64                     `json:"udp_active_sessions,omitempty"`
+	Failovers         int64                     `json:"failovers"`
+	UptimeSec         int64                     `json:"uptime_sec"`
+	HelixCarrier      string                    `json:"helix_carrier,omitempty"`
+	HelixLegs         int                       `json:"helix_legs,omitempty"`
+	HelixHandovers    int64                     `json:"helix_handovers,omitempty"`
+	HelixRotations    int64                     `json:"helix_rotations,omitempty"`
+	HelixZeroRTT      int64                     `json:"helix_zero_rtt,omitempty"`
+	HelixCover        int64                     `json:"helix_cover_cells,omitempty"`
+	HelixPQEpochs     uint32                    `json:"helix_pq_epochs,omitempty"`
+	HelixSPQREpochs   uint32                    `json:"helix_spqr_epochs,omitempty"`
+	HelixRLNCRec      int64                     `json:"helix_rlnc_recovered,omitempty"`
+	HelixSTORMP0      int64                     `json:"helix_storm_p0_mirrored,omitempty"`
+	FECSent           int64                     `json:"fec_sent,omitempty"`
+	FECRecovered      int64                     `json:"fec_recovered,omitempty"`
+	Version           string                    `json:"version,omitempty"`
+	LastConnectErr    string                    `json:"last_connect_err,omitempty"`
+	LastConnectReason string                    `json:"last_connect_reason,omitempty"` // §7.1 plain-language diagnostic reason
+	UpdateNotice      string                    `json:"update_notice,omitempty"`       // §6.4 notice-only signed update banner
+	LastProbe         *ProbeReport              `json:"last_probe,omitempty"`
+	Telemetry         *telemetry.CollectorStats `json:"telemetry,omitempty"`
+	Logs              []string                  `json:"logs"`
 }
 
 type dialAttemptCtxKey struct{}
@@ -149,10 +136,21 @@ type ClientEngine struct {
 	failoverMgr atomic.Pointer[FailoverManager]
 	stopGen     atomic.Uint64
 
-	// Single-mutex dial state machine & local salted per-network memory (IMPROVEMENT_PLAN §2.4-§2.6)
-	policy          *DialPolicy
-	udpAttachActive atomic.Bool
-	lastConnectErr  string
+	// Single-mutex dial state machine & local salted per-network memory (IMPROVEMENT_PLAN §2.4-§2.6, V2 §C1-§C4)
+	policy            *DialPolicy
+	dialLogMu         sync.Mutex
+	dialLog           *DialDecisionLogger
+	bandit            *DialBandit
+	banditMode        atomic.Value // DialBanditMode ("off" | "shadow" | "active")
+	lastConnMu        sync.Mutex
+	lastConnArm       DialArm
+	lastConnAt        time.Time
+	lastConnAttempt   uint64
+	carrierWinsMu     sync.Mutex
+	carrierWins       map[string]int64
+	udpAttachActive   atomic.Bool
+	lastConnectErr    string
+	lastConnectReason string
 
 	// Telemetry
 	txBytes           atomic.Int64
@@ -165,10 +163,10 @@ type ClientEngine struct {
 	udpActiveSessions atomic.Int64
 	splitRouter       atomic.Pointer[SplitRouter]
 
-	lastProbe     *ProbeReport
-	probeCancelMu sync.Mutex
-	probeSeq      int
-	probeCancels  map[int]context.CancelFunc
+	lastProbe            *ProbeReport
+	probeCancelMu        sync.Mutex
+	probeSeq             int
+	probeCancels         map[int]context.CancelFunc
 	logMu                sync.Mutex
 	logs                 []string
 	Diag                 *diag.Recorder
@@ -184,9 +182,12 @@ func NewClientEngine() *ClientEngine {
 
 func NewClientEngineWithDiag(diagLogPath string) *ClientEngine {
 	eng := &ClientEngine{
-		policy: NewDialPolicy(nil),
-		Diag:   diag.NewRecorder("client", diagLogPath),
+		policy:      NewDialPolicy(nil),
+		bandit:      NewDialBandit(nil, nil),
+		carrierWins: make(map[string]int64, 6),
+		Diag:        diag.NewRecorder("client", diagLogPath),
 	}
+	eng.banditMode.Store(string(DialBanditOff))
 	eng.udpRelayEnabled.Store(true)
 	return eng
 }
@@ -197,6 +198,173 @@ func (e *ClientEngine) DialPolicy() *DialPolicy {
 		e.policy = NewDialPolicy(nil)
 	}
 	return e.policy
+}
+
+// AttachNetworkProfileStore attaches a local 0600 file backing DialPolicy's salted
+// per-network profiles across restarts (§C2).
+func (e *ClientEngine) AttachNetworkProfileStore(path string) error {
+	return e.DialPolicy().AttachStore(path)
+}
+
+// SetDialLogPath enables opt-in local JSONL dial decision logging at path (§C1).
+// Pass empty string to disable file logging.
+func (e *ClientEngine) SetDialLogPath(path string) error {
+	e.dialLogMu.Lock()
+	prev := e.dialLog
+	if strings.TrimSpace(path) == "" {
+		e.dialLog = nil
+		e.dialLogMu.Unlock()
+		if prev != nil {
+			_ = prev.Close()
+		}
+		return nil
+	}
+	l, err := NewDialDecisionLogger(path)
+	if err != nil {
+		e.dialLogMu.Unlock()
+		return err
+	}
+	e.dialLog = l
+	e.dialLogMu.Unlock()
+	if prev != nil {
+		_ = prev.Close()
+	}
+	return nil
+}
+
+// SetDialLogHook attaches an in-memory synchronous observer to the dial decision logger (useful in tests & CI).
+func (e *ClientEngine) SetDialLogHook(fn func(DialDecisionRecord)) {
+	e.dialLogMu.Lock()
+	if e.dialLog == nil {
+		e.dialLog, _ = NewDialDecisionLogger("")
+	}
+	l := e.dialLog
+	e.dialLogMu.Unlock()
+	l.SetHook(fn)
+}
+
+// CloseDialLog flushes and closes any open opt-in dial decision log file.
+func (e *ClientEngine) CloseDialLog() {
+	e.dialLogMu.Lock()
+	l := e.dialLog
+	e.dialLog = nil
+	e.dialLogMu.Unlock()
+	if l != nil {
+		_ = l.Close()
+	}
+}
+
+// DialBandit returns the engine's contextual Thompson-sampling dial bandit (§C4).
+func (e *ClientEngine) DialBandit() *DialBandit {
+	if e.bandit == nil {
+		e.bandit = NewDialBandit(nil, nil)
+	}
+	return e.bandit
+}
+
+// SetDialBanditMode configures bandit rollout mode: "off" (default), "shadow", or "active" (§C4).
+func (e *ClientEngine) SetDialBanditMode(mode DialBanditMode) {
+	e.banditMode.Store(string(NormalizeDialBanditMode(string(mode))))
+}
+
+// DialBanditMode returns the active bandit rollout mode.
+func (e *ClientEngine) DialBanditMode() DialBanditMode {
+	if v, ok := e.banditMode.Load().(string); ok && v != "" {
+		return NormalizeDialBanditMode(v)
+	}
+	return DialBanditOff
+}
+
+// CarrierWinCounts returns a copy of physical carrier win counters observed by this engine (§8.2).
+func (e *ClientEngine) CarrierWinCounts() map[string]int64 {
+	e.carrierWinsMu.Lock()
+	defer e.carrierWinsMu.Unlock()
+	out := make(map[string]int64, len(e.carrierWins))
+	for k, v := range e.carrierWins {
+		out[k] = v
+	}
+	return out
+}
+
+func (e *ClientEngine) recordCarrierWin(carrier string) {
+	if carrier == "" {
+		return
+	}
+	e.carrierWinsMu.Lock()
+	if e.carrierWins == nil {
+		e.carrierWins = make(map[string]int64, 6)
+	}
+	e.carrierWins[carrier]++
+	e.carrierWinsMu.Unlock()
+}
+
+func (e *ClientEngine) currentNetType() string {
+	if col := e.getTelemetry(); col != nil {
+		if nt := col.NetType(); nt != "" {
+			return nt
+		}
+	}
+	return "unknown"
+}
+
+func (e *ClientEngine) recordDialDecision(
+	attemptID uint64,
+	dctx DialContext,
+	allowed []DialArm,
+	chosen DialArm,
+	choiceProb float64,
+	selectorMode string,
+	shadowArm *DialArm,
+	shadowProb float64,
+	ttfbMs int64,
+	dialErr error,
+) {
+	success := dialErr == nil
+	phaseStr := ""
+	errClass := ""
+	if dialErr != nil {
+		if ph, ok := reality.ErrorDialPhase(dialErr); ok {
+			phaseStr = string(ph)
+		}
+		errClass = diag.ClassifyError(dialErr)
+	}
+	// Always feed outcome back to bandit so shadow/active posteriors stay calibrated.
+	e.DialBandit().Observe(dctx, chosen, DialOutcome{
+		Success: success,
+		TTFBMs:  ttfbMs,
+	})
+	if success {
+		e.lastConnMu.Lock()
+		e.lastConnArm = chosen
+		e.lastConnAt = time.Now()
+		e.lastConnAttempt = attemptID
+		e.lastConnMu.Unlock()
+		e.recordCarrierWin(chosen.Carrier)
+	}
+
+	e.dialLogMu.Lock()
+	dl := e.dialLog
+	e.dialLogMu.Unlock()
+	if dl == nil {
+		return
+	}
+	dl.Log(DialDecisionRecord{
+		AttemptID:    attemptID,
+		NetType:      dctx.NetType,
+		NetKey:       dctx.NetKey,
+		HourUTC:      dctx.HourUTC,
+		LastErrPhase: dctx.LastErrPhase,
+		AllowedArms:  allowed,
+		ChosenArm:    chosen,
+		ChoiceProb:   choiceProb,
+		SelectorMode: selectorMode,
+		ShadowArm:    shadowArm,
+		ShadowProb:   shadowProb,
+		EndPhase:     formatEndPhase(success, phaseStr, dialErr),
+		Success:      success,
+		TTFBMs:       ttfbMs,
+		ErrClass:     errClass,
+	})
 }
 
 // SetTelemetry attaches (or replaces) an R0 field telemetry collector on the client engine.
@@ -332,485 +500,6 @@ func (e *ClientEngine) Logf(format string, args ...any) {
 	e.logMu.Unlock()
 }
 
-// CurrentDesyncMode returns the active Reality desync mode via DialPolicy:
-// level 0 = reality.DesyncNone, level 1 = reality.DesyncTLSRecSoft, level >= 2 = reality.DesyncTLSRec.
-func (e *ClientEngine) CurrentDesyncMode() string {
-	e.mu.Lock()
-	base := e.cfg.DesyncMode
-	e.mu.Unlock()
-	return e.DialPolicy().CurrentDesyncMode(base)
-}
-
-func initialDesyncLevel(mode string) int32 {
-	switch NormalizeDesyncMode(mode) {
-	case DesyncPresetTLSRecSoft:
-		return 1
-	case DesyncPresetTLSRec:
-		return 2
-	default:
-		return 0
-	}
-}
-
-// validateServerPins strictly validates configured ServerStaticPub (spub) and ServerCertPin (certpin)
-// so malformed or corrupted pinning parameters ALWAYS fail closed instead of silently downgrading to PSK-only (CODE-P1-07).
-func validateServerPins(cfg Config) (spub []byte, certPin string, err error) {
-	if raw := strings.TrimSpace(cfg.ServerStaticPub); raw != "" {
-		spub, err = DecodeKey32(raw)
-		if err != nil || len(spub) != 32 {
-			if err == nil {
-				err = fmt.Errorf("expected 32-byte key, got %d bytes", len(spub))
-			}
-			return nil, "", fmt.Errorf("invalid server_static_pub (spub): %w", err)
-		}
-	}
-	if raw := strings.TrimSpace(cfg.ServerCertPin); raw != "" {
-		pinBytes, perr := DecodeKey32(raw)
-		if perr != nil || len(pinBytes) != 32 {
-			if perr == nil {
-				perr = fmt.Errorf("expected 32-byte SHA-256 pin, got %d bytes", len(pinBytes))
-			}
-			return nil, "", fmt.Errorf("invalid cert_pin: %w", perr)
-		}
-		certPin = raw
-	}
-	return spub, certPin, nil
-}
-
-func (e *ClientEngine) buildRealityDialOptions(cfg Config) (reality.DialOptions, error) {
-	spub, certPin, err := validateServerPins(cfg)
-	if err != nil {
-		return reality.DialOptions{}, err
-	}
-	shortID, err := ParseShortID(cfg.ShortID)
-	if err != nil {
-		return reality.DialOptions{}, err
-	}
-	var wrapWire func(net.Conn, reality.WireDialInfo) net.Conn
-	if col := e.getTelemetry(); col != nil {
-		stealthProf := NormalizeStealthProfile(cfg.StealthProfile)
-		wrapWire = func(raw net.Conn, info reality.WireDialInfo) net.Conn {
-			carrier := "h2"
-			if info.Direct {
-				carrier = "direct"
-			}
-			return col.WrapConn(raw, telemetry.TapOptions{
-				Meta: telemetry.FlowMeta{
-					Label:      "helix_client",
-					Carrier:    carrier,
-					Profile:    stealthProf,
-					Workload:   "live_vpn",
-					SNI:        info.SNI,
-					DesyncMode: info.DesyncMode,
-					OuterPQ:    info.OuterPQ,
-				},
-				ServerSide: false,
-				KeepSNI:    true,
-			})
-		}
-	}
-	return reality.DialOptions{
-		ServerCertPin:   certPin,
-		ServerStaticPub: spub,
-		ShortID:         shortID,
-		MultiUserAuth:   cfg.MultiUserAuth && shortID != ([8]byte{}),
-		DialContext:     e.getOuterDialer(),
-		WrapWireConn:    wrapWire,
-		DesyncMode:      e.CurrentDesyncMode(),
-		OSProfile:       reality.OSProfileAuto,
-		DisableOuterPQ:  !cfg.OuterPQ || e.DialPolicy().ForceClassicOuterPQ(),
-	}, nil
-}
-
-// dialSNICandidates returns the ordered SNI list for Reality outer dials.
-// Merges cfg.SNI, cfg.AltSNIs, and any live Signed Server Statement AltSNIs (fm.ManifestAltSNIs()).
-// When cfg.AltSNIs is empty and cfg.SNI is part of reality.DefaultDonors (e.g. a saved legacy
-// URI with en.wikipedia.org), the other DefaultDonors SNIs are automatically appended so a
-// silent ISP SNI blackhole recovers cleanly without manual URI edits.
-func (e *ClientEngine) dialSNICandidates(cfg Config) []string {
-	var manifestSNIs []string
-	if fm := e.getFailoverManager(); fm != nil {
-		manifestSNIs = fm.ManifestAltSNIs()
-	}
-	candidates := make([]string, 0, 1+len(cfg.AltSNIs)+len(manifestSNIs)+len(reality.DefaultDonors))
-	seen := make(map[string]struct{}, 16)
-	addSNI := func(raw string) {
-		s := strings.TrimSpace(raw)
-		if s == "" {
-			return
-		}
-		low := strings.ToLower(s)
-		if _, dup := seen[low]; dup {
-			return
-		}
-		seen[low] = struct{}{}
-		candidates = append(candidates, s)
-	}
-	addSNI(cfg.SNI)
-	for _, alt := range cfg.AltSNIs {
-		addSNI(alt)
-	}
-	for _, malt := range manifestSNIs {
-		addSNI(malt)
-	}
-	if !cfg.MultiUserAuth && len(cfg.AltSNIs) == 0 && len(manifestSNIs) == 0 && cfg.SNI != "" {
-		primaryLow := strings.ToLower(strings.TrimSpace(cfg.SNI))
-		inDefaultPool := false
-		defaultHosts := make([]string, 0, len(reality.DefaultDonors))
-		for _, d := range reality.DefaultDonors {
-			h := d
-			if parsed, _, err := net.SplitHostPort(d); err == nil && parsed != "" {
-				h = parsed
-			}
-			defaultHosts = append(defaultHosts, h)
-			if strings.EqualFold(h, primaryLow) {
-				inDefaultPool = true
-			}
-		}
-		if inDefaultPool {
-			for _, h := range defaultHosts {
-				addSNI(h)
-			}
-		}
-	}
-	if len(candidates) > 1 && strings.TrimSpace(cfg.ShortID) != "" {
-		if uid, err := ParseShortID(cfg.ShortID); err == nil && uid != ([8]byte{}) {
-			var epoch uint64
-			if fm := e.getFailoverManager(); fm != nil {
-				epoch = fm.ManifestEpoch()
-			}
-			// Stage 5 (R7 Block-A-Mole, IMPROVEMENT_PLAN §4.1):
-			// Enforce strict k-anonymous subset containment for multi-user URIs!
-			// Never append the full remaining pool behind the user's k-subset; instead,
-			// restrict active candidates to DeriveUserSNISubset(pool, uid, epoch, k=8)
-			// and rotate fresh subsets solely via SignedServerStatement epoch updates.
-			if cfg.MultiUserAuth {
-				if len(manifestSNIs) > 0 {
-					candidates = reality.DeriveUserSNISubset(candidates, uid, epoch, reality.DefaultUserSNISubsetSize)
-				} else if len(candidates) > reality.DefaultUserSNISubsetSize {
-					candidates = reality.DeriveUserSNISubset(candidates, uid, epoch, reality.DefaultUserSNISubsetSize)
-				}
-			} else if len(cfg.AltSNIs) > 0 || len(manifestSNIs) > 0 {
-				candidates = reality.OrderUserSNIsWithFallback(candidates, uid, epoch, reality.DefaultUserSNISubsetSize)
-			} else if len(candidates) > 2 {
-				tail := reality.OrderUserSNIsWithFallback(candidates[1:], uid, epoch, reality.DefaultUserSNISubsetSize)
-				candidates = append([]string{candidates[0]}, tail...)
-			}
-		}
-	}
-	return candidates
-}
-
-// currentDialSNI returns the active SNI via DialPolicy, respecting per-network remembered
-// working SNI, active rotation index, and failure cooldowns.
-func (e *ClientEngine) currentDialSNI(cfg Config) string {
-	candidates := e.dialSNICandidates(cfg)
-	return e.DialPolicy().CurrentSNI(candidates, cfg.SNI)
-}
-
-func (e *ClientEngine) onHealthyRealityDial(cfg Config) {
-	e.onHealthyRealityDialWithMeta(cfg, e.currentDialSNI(cfg), "direct")
-}
-
-func (e *ClientEngine) onHealthyRealityDialWithMeta(cfg Config, sni, carrier string) {
-	p := e.DialPolicy()
-	p.Observe(DialEvent{
-		Kind:           DialEventDialSuccess,
-		SNI:            sni,
-		DesyncMode:     p.CurrentDesyncMode(cfg.DesyncMode),
-		BaseDesyncMode: cfg.DesyncMode,
-		OuterPQ:        cfg.OuterPQ && !p.ForceClassicOuterPQ(),
-		ConfigOuterPQ:  cfg.OuterPQ,
-		Carrier:        carrier,
-		Candidates:     e.dialSNICandidates(cfg),
-	})
-}
-
-func isDialTimeoutErr(err error) bool {
-	if err == nil || errors.Is(err, context.Canceled) {
-		return false
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return true
-	}
-	var ne net.Error
-	if errors.As(err, &ne) && ne.Timeout() {
-		return true
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "timeout") || strings.Contains(msg, "deadline exceeded")
-}
-
-// handleSNITimeoutRotation rotates SNI via DialPolicy when a ClientHello hits a silent ISP/TSPU SNI blackhole.
-func (e *ClientEngine) handleSNITimeoutRotation(failedSNI string, dialErr error) {
-	e.mu.Lock()
-	cfg := e.cfg
-	e.mu.Unlock()
-
-	candidates := e.dialSNICandidates(cfg)
-	if len(candidates) <= 1 {
-		return
-	}
-	p := e.DialPolicy()
-	dec := p.Observe(DialEvent{
-		Kind:           DialEventDialTimeout,
-		Phase:          reality.DialPhaseClientHelloSent,
-		SNI:            failedSNI,
-		DesyncMode:     reality.DesyncNone, // rotation-only path; fragmentation/PQ streaks handled in onRealityDialTimeout
-		BaseDesyncMode: cfg.DesyncMode,
-		OuterPQ:        false,
-		ConfigOuterPQ:  cfg.OuterPQ,
-		Candidates:     candidates,
-	})
-	if !dec.RotatedSNI {
-		return
-	}
-	e.logSNITimeoutRotation(cfg, failedSNI, dec.NextSNI, dec.NextDesyncMode, dec.ForceClassicPQ, dialErr)
-}
-
-func (e *ClientEngine) logSNITimeoutRotation(cfg Config, failedSNI, nextSNI, mode string, forceClassic bool, dialErr error) {
-	e.Logf("ClientHello timed out on sni=%s (possible TSPU SNI blackhole: %v) -> rotating next dial to sni=%s",
-		failedSNI, dialErr, nextSNI)
-	if col := e.getTelemetry(); col != nil {
-		errStr := ""
-		if dialErr != nil {
-			errStr = dialErr.Error()
-		}
-		pq := cfg.OuterPQ && !forceClassic
-		col.RecordEvent(telemetry.DPIEvent{
-			Kind:       "sni_timeout_rotate",
-			Carrier:    "helix",
-			SNI:        failedSNI,
-			DesyncMode: mode,
-			OuterPQ:    &pq,
-			ErrClass:   diag.ClassifyError(dialErr),
-			Error:      errStr,
-			Detail: map[string]any{
-				"failed_sni": failedSNI,
-				"next_sni":   nextSNI,
-			},
-		})
-	}
-	if e.Diag != nil {
-		errStr := ""
-		if dialErr != nil {
-			errStr = dialErr.Error()
-		}
-		e.Diag.Record(diag.Event{
-			Level:   "warn",
-			Carrier: "helix",
-			Kind:    "sni_timeout_rotate",
-			Error:   errStr,
-			Detail: map[string]any{
-				"failed_sni": failedSNI,
-				"next_sni":   nextSNI,
-			},
-		})
-	}
-}
-
-// handleFastTorstEscalation immediately escalates outer Reality desync on ClientHello TCP RST / abrupt EOF
-// via DialPolicy without waiting for StallBreaker.
-func (e *ClientEngine) handleFastTorstEscalation(dialErr error) {
-	e.mu.Lock()
-	cfg := e.cfg
-	e.mu.Unlock()
-	candidates := e.dialSNICandidates(cfg)
-	prevSNI := e.DialPolicy().CurrentSNI(candidates, cfg.SNI)
-	phase, _ := reality.ErrorDialPhase(dialErr)
-
-	dec := e.DialPolicy().Observe(DialEvent{
-		Kind:           DialEventClientHelloRST,
-		Phase:          phase,
-		SNI:            prevSNI,
-		BaseDesyncMode: cfg.DesyncMode,
-		ConfigOuterPQ:  cfg.OuterPQ,
-		Candidates:     candidates,
-	})
-	if dec.IgnoreForSNI {
-		return
-	}
-	if dec.FragSuppressed {
-		e.Logf("Fast torst (fragmentation suppressed): ClientHello RST/EOF -> keeping 1-segment DesyncNone, rotating SNI %s -> %s (err=%v)",
-			prevSNI, dec.NextSNI, dialErr)
-		return
-	}
-	e.Logf("Fast torst: ClientHello RST/EOF -> escalating next dial to desync=%s (level=%d, sni=%s, err=%v)",
-		dec.NextDesyncMode, dec.NextDesyncLevel, dec.NextSNI, dialErr)
-	if col := e.getTelemetry(); col != nil {
-		errStr := ""
-		if dialErr != nil {
-			errStr = dialErr.Error()
-		}
-		pq := cfg.OuterPQ && !dec.ForceClassicPQ
-		col.RecordEvent(telemetry.DPIEvent{
-			Kind:       "torst_escalate",
-			Carrier:    "helix",
-			SNI:        prevSNI,
-			DesyncMode: dec.NextDesyncMode,
-			OuterPQ:    &pq,
-			ErrClass:   diag.ClassifyError(dialErr),
-			Error:      errStr,
-			Detail: map[string]any{
-				"desync_level": dec.NextDesyncLevel,
-				"next_sni":     dec.NextSNI,
-			},
-		})
-	}
-	if e.Diag != nil {
-		errStr := ""
-		if dialErr != nil {
-			errStr = dialErr.Error()
-		}
-		e.Diag.Record(diag.Event{
-			Level:   "warn",
-			Carrier: "helix",
-			Kind:    "torst_escalate",
-			Error:   errStr,
-			Detail: map[string]any{
-				"desync_level": dec.NextDesyncLevel,
-				"desync_mode":  dec.NextDesyncMode,
-				"next_sni":     dec.NextSNI,
-			},
-		})
-	}
-}
-
-// handleStallEscalation escalates next Reality dials ONLY on genuine early TSPU curtains via DialPolicy.
-func (e *ClientEngine) handleStallEscalation(legID uint64, carrier string, txBytes, ackedBytes, rxBytes int64, curtain bool) {
-	e.mu.Lock()
-	cfg := e.cfg
-	e.mu.Unlock()
-	candidates := e.dialSNICandidates(cfg)
-	prevSNI := e.DialPolicy().CurrentSNI(candidates, cfg.SNI)
-
-	kind := DialEventEarlyCurtain
-	if !curtain {
-		kind = DialEventCongestionStall
-	}
-	dec := e.DialPolicy().Observe(DialEvent{
-		Kind:           kind,
-		SNI:            prevSNI,
-		BaseDesyncMode: cfg.DesyncMode,
-		ConfigOuterPQ:  cfg.OuterPQ,
-		Carrier:        carrier,
-		Candidates:     candidates,
-		AckedBytes:     ackedBytes,
-		RxBytes:        rxBytes,
-		Curtain:        curtain,
-	})
-
-	if dec.Reason == "congestion_stall_no_escalation" {
-		e.Logf("Leg congestion stall (leg=%d carrier=%s tx=%dB acked=%dB rx=%dB curtain=%v) -> replacing leg on same SNI=%s without desync escalation",
-			legID, carrier, txBytes, ackedBytes, rxBytes, curtain, prevSNI)
-		if col := e.getTelemetry(); col != nil {
-			pq := cfg.OuterPQ && !dec.ForceClassicPQ
-			col.RecordEvent(telemetry.DPIEvent{
-				Kind:       "leg_congestion_stall",
-				Carrier:    carrier,
-				SNI:        prevSNI,
-				DesyncMode: dec.NextDesyncMode,
-				OuterPQ:    &pq,
-				TxBytes:    txBytes,
-				RxBytes:    rxBytes,
-				ErrClass:   "congestion_stall",
-				Detail: map[string]any{
-					"leg_id":      legID,
-					"curtain":     curtain,
-					"acked_bytes": ackedBytes,
-					"rx_bytes":    rxBytes,
-				},
-			})
-		}
-		if e.Diag != nil {
-			e.Diag.Record(diag.Event{
-				Level:   "info",
-				Carrier: "helix",
-				Kind:    "leg_congestion_stall",
-				Detail: map[string]any{
-					"leg_id":      legID,
-					"leg_carrier": carrier,
-					"tx_bytes":    txBytes,
-					"acked_bytes": ackedBytes,
-					"rx_bytes":    rxBytes,
-					"curtain":     curtain,
-					"sni":         prevSNI,
-				},
-			})
-		}
-		return
-	}
-
-	if dec.ThrottledBurn {
-		if dec.Reason == "ip_curtain_throttle_30s" {
-			e.Logf("IP-curtain/whitelist backoff active (leg=%d burst=%d tx=%dB acked=%dB rx=%dB) -> holding SNI=%s without burning pool",
-				legID, dec.BurstCount, txBytes, ackedBytes, rxBytes, prevSNI)
-			if col := e.getTelemetry(); col != nil {
-				pq := cfg.OuterPQ && !dec.ForceClassicPQ
-				col.RecordEvent(telemetry.DPIEvent{
-					Kind:       "ip_curtain_backoff",
-					Carrier:    carrier,
-					SNI:        prevSNI,
-					DesyncMode: dec.NextDesyncMode,
-					OuterPQ:    &pq,
-					TxBytes:    txBytes,
-					RxBytes:    rxBytes,
-					ErrClass:   "ip_curtain_backoff",
-					Detail: map[string]any{
-						"leg_id":      legID,
-						"burst_count": dec.BurstCount,
-						"acked_bytes": ackedBytes,
-						"rx_bytes":    rxBytes,
-					},
-				})
-			}
-		}
-		return
-	}
-
-	e.Logf("StallBreaker triggered (leg=%d carrier=%s tx=%dB acked=%dB rx=%dB curtain=%v) -> escalating next dial to desync=%s (level=%d, sni=%s)",
-		legID, carrier, txBytes, ackedBytes, rxBytes, curtain, dec.NextDesyncMode, dec.NextDesyncLevel, dec.NextSNI)
-	if col := e.getTelemetry(); col != nil {
-		pq := cfg.OuterPQ && !dec.ForceClassicPQ
-		col.RecordEvent(telemetry.DPIEvent{
-			Kind:       "stall_escalate",
-			Carrier:    carrier,
-			SNI:        prevSNI,
-			DesyncMode: dec.NextDesyncMode,
-			OuterPQ:    &pq,
-			TxBytes:    txBytes,
-			RxBytes:    rxBytes,
-			ErrClass:   "stall_16kb",
-			Detail: map[string]any{
-				"leg_id":       legID,
-				"curtain":      curtain,
-				"acked_bytes":  ackedBytes,
-				"rx_bytes":     rxBytes,
-				"desync_level": dec.NextDesyncLevel,
-				"next_sni":     dec.NextSNI,
-			},
-		})
-	}
-	if e.Diag != nil {
-		e.Diag.Record(diag.Event{
-			Level:   "warn",
-			Carrier: "helix",
-			Kind:    "stall_escalate",
-			Detail: map[string]any{
-				"leg_id":       legID,
-				"leg_carrier":  carrier,
-				"tx_bytes":     txBytes,
-				"acked_bytes":  ackedBytes,
-				"rx_bytes":     rxBytes,
-				"curtain":      curtain,
-				"desync_level": dec.NextDesyncLevel,
-				"desync_mode":  dec.NextDesyncMode,
-				"next_sni":     dec.NextSNI,
-			},
-		})
-	}
-}
-
 // TriggerNetworkHandover proactively refreshes active Helix legs on mobile Wi-Fi <-> LTE roaming.
 func (e *ClientEngine) TriggerNetworkHandover() {
 	e.DialPolicy().ResetCurtainCounters()
@@ -837,7 +526,13 @@ func (e *ClientEngine) Status() EngineStatus {
 	st := e.startedAt
 	pr := e.lastProbe
 	lastConnErr := e.lastConnectErr
+	lastConnReason := e.lastConnectReason
 	e.mu.Unlock()
+
+	updateNotice := ""
+	if fm := e.getFailoverManager(); fm != nil {
+		updateNotice = fm.ManifestUpdateNotice(version.Version)
+	}
 
 	e.logMu.Lock()
 	logsCopy := append([]string(nil), e.logs...)
@@ -898,6 +593,8 @@ func (e *ClientEngine) Status() EngineStatus {
 	return EngineStatus{
 		Version:           version.Version,
 		LastConnectErr:    lastConnErr,
+		LastConnectReason: lastConnReason,
+		UpdateNotice:      updateNotice,
 		Running:           running,
 		ActiveCarrier:     ac,
 		Configured:        cfg.Carrier,
@@ -909,11 +606,11 @@ func (e *ClientEngine) Status() EngineStatus {
 		ActiveTier:        activeTier,
 		EndpointCount:     epCount,
 		SocksAddr:         cfg.SocksAddr,
-		HTTPAddr:         cfg.HTTPAddr,
-		TxBytes:          e.txBytes.Load(),
-		RxBytes:          e.rxBytes.Load(),
-		ActiveConns:      e.activeConns.Load(),
-		TotalConns:       e.totalConns.Load(),
+		HTTPAddr:          cfg.HTTPAddr,
+		TxBytes:           e.txBytes.Load(),
+		RxBytes:           e.rxBytes.Load(),
+		ActiveConns:       e.activeConns.Load(),
+		TotalConns:        e.totalConns.Load(),
 		DirectConns:       e.directConns.Load(),
 		SplitTunnel:       cfg.SplitTunnel,
 		UDPRelay:          e.udpRelayEnabled.Load(),
@@ -921,166 +618,23 @@ func (e *ClientEngine) Status() EngineStatus {
 		UDPFastPathRTTMs:  udpFastRTTMs,
 		UDPActiveSessions: e.udpActiveSessions.Load(),
 		Failovers:         e.failovers.Load(),
-		UptimeSec:        up,
-		HelixCarrier:     hCar,
-		HelixLegs:        hLegs,
-		HelixHandovers:   hHO,
-		HelixRotations:   hRot,
-		HelixZeroRTT:     h0RTT,
-		HelixCover:       hCov,
-		HelixPQEpochs:    hEp,
-		HelixSPQREpochs:  hSPQR,
-		HelixRLNCRec:     hRLNC,
-		HelixSTORMP0:     hSTORM,
-		FECSent:          fecS,
-		FECRecovered:     fecR,
-		LastProbe:        pr,
-		Telemetry:        telStats,
-		Logs:             logsCopy,
+		UptimeSec:         up,
+		HelixCarrier:      hCar,
+		HelixLegs:         hLegs,
+		HelixHandovers:    hHO,
+		HelixRotations:    hRot,
+		HelixZeroRTT:      h0RTT,
+		HelixCover:        hCov,
+		HelixPQEpochs:     hEp,
+		HelixSPQREpochs:   hSPQR,
+		HelixRLNCRec:      hRLNC,
+		HelixSTORMP0:      hSTORM,
+		FECSent:           fecS,
+		FECRecovered:      fecR,
+		LastProbe:         pr,
+		Telemetry:         telStats,
+		Logs:              logsCopy,
 	}
-}
-
-// RunSelfProbe tests Reality TCP/HTTPS (+ optional UDP carriers in full_carriers builds) against the server.
-// Only invoked on explicit user-triggered diagnostics (never auto-fired on CarrierAuto Start, DPI-P0-7).
-func (e *ClientEngine) RunSelfProbe(cfg Config) ProbeReport {
-	e.mu.Lock()
-	parent := e.runCtx
-	e.mu.Unlock()
-	if parent == nil {
-		parent = context.Background()
-	}
-	return e.RunSelfProbeContext(parent, cfg)
-}
-
-// RunSelfProbeContext runs explicit Self-Probe diagnostics bound to parent ctx so Stop() cancels in-flight probes (MEM-P2-1).
-func (e *ClientEngine) RunSelfProbeContext(parent context.Context, cfg Config) ProbeReport {
-	rep := ProbeReport{CheckedAt: time.Now().Format(time.RFC3339), Recommended: string(CarrierHelix)}
-	if parent == nil {
-		parent = context.Background()
-	}
-	if _, err := e.buildRealityDialOptions(cfg); err != nil {
-		e.Logf("Self-Probe rejected (invalid pins): %v", err)
-		return rep
-	}
-	tcpAddr := fmt.Sprintf("%s:%d", cfg.ServerHost, cfg.TCPPort)
-	sni := e.currentDialSNI(cfg)
-
-	e.Logf("Self-Probe: testing Reality TCP/HTTPS (%s, SNI=%s)...", tcpAddr, sni)
-	t0 := time.Now()
-	probeKey := sha256.Sum256([]byte("aether-selfprobe-" + cfg.PSK))
-	aead, _ := chacha20poly1305.New(probeKey[:])
-	nonce := make([]byte, 12)
-	_, _ = rand.Read(nonce)
-	ct := aead.Seal(nonce, nonce, []byte("AETHER-PROBE-V1"), nil)
-	tr := &http2.Transport{
-		DialTLSContext: func(ctx context.Context, network, _ string, _ *tls.Config) (net.Conn, error) {
-			return e.dialRealityConn(ctx, cfg, tcpAddr, sni, false)
-		},
-	}
-	defer tr.CloseIdleConnections()
-
-	probeCtx, cancel := context.WithTimeout(parent, 6*time.Second)
-	e.probeCancelMu.Lock()
-	e.probeSeq++
-	probeID := e.probeSeq
-	if e.probeCancels == nil {
-		e.probeCancels = make(map[int]context.CancelFunc)
-	}
-	e.probeCancels[probeID] = cancel
-	e.probeCancelMu.Unlock()
-	defer func() {
-		e.probeCancelMu.Lock()
-		delete(e.probeCancels, probeID)
-		e.probeCancelMu.Unlock()
-		cancel()
-	}()
-	cli := &http.Client{Transport: tr, Timeout: 6 * time.Second}
-	if req, rerr := http.NewRequestWithContext(probeCtx, http.MethodPost, fmt.Sprintf("https://%s/api/v1/probe", sni), bytes.NewReader(ct)); rerr == nil {
-		req.Header.Set("Content-Type", "application/octet-stream")
-		if resp, err := cli.Do(req); err == nil {
-			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-			resp.Body.Close()
-			if len(body) > 12+chacha20poly1305.Overhead {
-				if dec, err := aead.Open(nil, body[:12], body[12:], nil); err == nil && string(dec) == "AETHER-OK-V1" {
-					rep.TCPProbeOK = true
-					rep.TCPRTTMs = float64(time.Since(t0).Milliseconds())
-				}
-			}
-		}
-	}
-
-	if probeCtx.Err() == nil {
-		e.probeOptCarriers(cfg, &rep)
-	}
-
-	e.mu.Lock()
-	e.lastProbe = &rep
-	e.mu.Unlock()
-	e.Logf("Self-Probe done: TCP=%v(%.0fms) MASQUE=%v(%.0fms) Obscura=%v(%.0fms) -> %s",
-		rep.TCPProbeOK, rep.TCPRTTMs, rep.MasqueOK, rep.MasqueRTTMs, rep.ObscuraOK, rep.ObscuraRTTMs, rep.Recommended)
-	if e.Diag != nil {
-		e.Diag.Record(diag.Event{
-			Carrier: "probe",
-			Kind:    "self_probe",
-			Detail: map[string]any{
-				"tcp_ok":      rep.TCPProbeOK,
-				"tcp_ms":      rep.TCPRTTMs,
-				"masque_ok":   rep.MasqueOK,
-				"masque_ms":   rep.MasqueRTTMs,
-				"obscura_ok":  rep.ObscuraOK,
-				"obscura_ms":  rep.ObscuraRTTMs,
-				"recommended": rep.Recommended,
-			},
-		})
-	}
-	return rep
-}
-
-// ProbeMailCarrierContext verifies IMAP login, capabilities (IDLE/LITERAL+/UIDPLUS),
-// folder resolution, and a signed draft write->read->delete round-trip using the active outer dialer.
-func (e *ClientEngine) ProbeMailCarrierContext(parent context.Context, cfg Config) (*mail_carrier.ProbeResult, error) {
-	if parent == nil {
-		parent = context.Background()
-	}
-	mcfg := cfg.MailCarrierConfig()
-	mcfg.DialContext = e.getOuterDialer()
-	mcfg.Logf = e.Logf
-
-	pctx, cancel := context.WithTimeout(parent, 20*time.Second)
-	defer cancel()
-	res, err := mail_carrier.Probe(pctx, mcfg, true)
-	if err != nil {
-		e.Logf("Mail-Probe FAIL (%s / %s): %v", mcfg.ServerAddr, mcfg.Username, err)
-	} else {
-		e.Logf("Mail-Probe OK (%s, connect=%.0fms, draftRTT=%.0fms, tx=%s, rx=%s, caps=[%s])",
-			res.ServerAddr, res.ConnectMs, res.DraftRTTMs, res.TxFolder, res.RxFolder, res.Capabilities)
-	}
-	if e.Diag != nil {
-		ev := diag.Event{
-			Carrier: "mail",
-			Kind:    "mail_probe",
-			Target:  mcfg.ServerAddr,
-			Detail: map[string]any{
-				"provider":      mcfg.Provider,
-				"ok":            res != nil && res.OK,
-				"connect_ms":    0.0,
-				"draft_rtt_ms":  0.0,
-				"capabilities":  "",
-				"single_folder": res != nil && res.SingleFolder,
-			},
-		}
-		if res != nil {
-			ev.Detail["connect_ms"] = res.ConnectMs
-			ev.Detail["draft_rtt_ms"] = res.DraftRTTMs
-			ev.Detail["capabilities"] = res.Capabilities
-		}
-		if err != nil {
-			ev.Level = "warn"
-			ev.Error = err.Error()
-		}
-		e.Diag.Record(ev)
-	}
-	return res, err
 }
 
 func (e *ClientEngine) Start(cfg Config) error {
@@ -1131,6 +685,7 @@ func (e *ClientEngine) Start(cfg Config) error {
 	e.runCtx = runCtx
 	e.runCancel = runCancel
 	e.lastConnectErr = ""
+	e.lastConnectReason = ""
 	e.mu.Unlock()
 	e.sessMu.Lock()
 	e.failoverMgr.Store(NewFailoverManager(cfg))
@@ -1252,7 +807,7 @@ func (e *ClientEngine) Start(cfg Config) error {
 					if fn := e.getOuterDialer(); fn != nil {
 						return fn(dctx, network, addr)
 					}
-					return netutil.NewNoMPTCPDialer(10 * time.Second).DialContext(dctx, network, addr)
+					return netutil.NewNoMPTCPDialer(10*time.Second).DialContext(dctx, network, addr)
 				},
 				OSProfile: osProf,
 			})
@@ -1381,1524 +936,4 @@ func (e *ClientEngine) stopLocked() {
 	if wasRunning {
 		e.Logf("Aether disconnected cleanly.")
 	}
-}
-
-func (e *ClientEngine) onRealityDialTimeout(ctx context.Context, cfg Config, sni string, rOpts reality.DialOptions, dialErr error) {
-	phase, _ := reality.ErrorDialPhase(dialErr)
-	dec := e.DialPolicy().Observe(DialEvent{
-		Kind:           DialEventDialTimeout,
-		AttemptID:      dialAttemptIDFromContext(ctx),
-		Phase:          phase,
-		SNI:            sni,
-		DesyncMode:     rOpts.DesyncMode,
-		BaseDesyncMode: cfg.DesyncMode,
-		OuterPQ:        !rOpts.DisableOuterPQ,
-		ConfigOuterPQ:  cfg.OuterPQ,
-		Candidates:     e.dialSNICandidates(cfg),
-	})
-	if dec.IgnoreForSNI {
-		e.Logf("TCP connect timed out before ClientHello (%v) -> leaving SNI/desync/PQ unchanged (endpoint-level failure)", dialErr)
-		return
-	}
-	if dec.RotatedSNI {
-		e.logSNITimeoutRotation(cfg, sni, dec.NextSNI, dec.NextDesyncMode, dec.ForceClassicPQ, dialErr)
-	}
-	if dec.RevertedFrag {
-		e.Logf("Fragmented ClientHello (%s) timed out (possible TSPU multi-segment drop) -> reverting to 1-segment DesyncNone and suppressing fragmentation on this network",
-			rOpts.DesyncMode)
-		if e.Diag != nil {
-			e.Diag.Record(diag.Event{
-				Level:   "warn",
-				Carrier: "helix",
-				Kind:    "desync_fallback_single_seg",
-				Error:   dialErr.Error(),
-				Detail: map[string]any{
-					"prev_desync_mode": rOpts.DesyncMode,
-					"sni":              sni,
-				},
-			})
-		}
-	}
-	if dec.TriggeredPQFall {
-		e.Logf("Outer PQ ClientHello timed out (%v); switching to 1-segment Chrome X25519 + inner HLX9 ML-KEM-768", dialErr)
-		if col := e.getTelemetry(); col != nil {
-			pq := false
-			col.RecordEvent(telemetry.DPIEvent{
-				Kind:       "pq_fallback_classical",
-				Carrier:    "helix",
-				SNI:        sni,
-				DesyncMode: rOpts.DesyncMode,
-				OuterPQ:    &pq,
-				ErrClass:   diag.ClassifyError(dialErr),
-				Error:      dialErr.Error(),
-			})
-		}
-	}
-}
-
-func (e *ClientEngine) dialRealityConn(ctx context.Context, cfg Config, addr, sni string, direct bool) (net.Conn, error) {
-	rOpts, err := e.buildRealityDialOptions(cfg)
-	if err != nil {
-		return nil, err
-	}
-	conn, err := reality.DialRealityWithOptions(ctx, addr, sni, cfg.PSK, direct, rOpts)
-	if err == nil {
-		carrier := "h2connect"
-		if direct {
-			carrier = "direct"
-		}
-		e.onHealthyRealityDialWithMeta(cfg, sni, carrier)
-	} else {
-		phase, hasPhase := reality.ErrorDialPhase(err)
-		if hasPhase && phase == reality.DialPhaseTCPConnect {
-			return nil, err
-		}
-		if ctx.Err() == nil && reality.IsClientHelloRSTOrEOF(err) {
-			e.handleFastTorstEscalation(err)
-		} else if isDialTimeoutErr(err) {
-			e.onRealityDialTimeout(ctx, cfg, sni, rOpts, err)
-		}
-	}
-	return conn, err
-}
-
-func (e *ClientEngine) dialSingleHelixCarrier(ctx context.Context, cfg Config, c string) (io.ReadWriteCloser, error) {
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	addr := fmt.Sprintf("%s:%d", cfg.ServerHost, cfg.TCPPort)
-	sni := e.currentDialSNI(cfg)
-	rOpts, err := e.buildRealityDialOptions(cfg)
-	if err != nil {
-		return nil, err
-	}
-
-	// CODE-P0-06: Never fire Android Cronet against raw-IP or self-signed Reality servers.
-	if c == "cronet" && !IsCronetEligible(cfg) {
-		return nil, fmt.Errorf("cronet leg disabled for non-WebPKI endpoint %q", cfg.ServerHost)
-	}
-
-	// Check registered platform-external leg dialers first (e.g. Android CronetCarrier)
-	e.mu.Lock()
-	extFn := e.extDialers[c]
-	e.mu.Unlock()
-	if extFn != nil {
-		return extFn(ctx, cfg)
-	}
-
-	if c == "direct" {
-		dctx, cancel := context.WithTimeout(ctx, 4*time.Second)
-		conn, derr := e.dialRealityConn(dctx, cfg, addr, sni, true)
-		cancel()
-		if derr != nil {
-			return nil, derr
-		}
-		// Phase B (ZTB v2 Bridge): Skip Hop-1 outer EKM wrapping when relaying through an untrusted
-		// domestic bridge so E2E HLX9 X-Wing (pinned strictly to ExitStaticPub) completes cleanly!
-		if strings.TrimSpace(cfg.ExitStaticPub) != "" || strings.TrimSpace(cfg.ExitPSK) != "" {
-			return conn, nil
-		}
-		// Stage 2: Bind outer Reality TLS 1.3 RFC 5705 EKM directly into inner HLX9 handshake.
-		return reality.WrapEKMConn(conn), nil
-	}
-	if c == "h2connect" {
-		conn, derr := h2connect.DialRealityWithOptions(ctx, addr, sni, cfg.PSK, h2connect.DialOptions{
-			RealityOpts:       rOpts,
-			DisguiseHeaders:   true,
-			EnableDataPadding: true,
-			HandshakeTimeout:  5 * time.Second,
-		})
-		if derr != nil {
-			phase, hasPhase := reality.ErrorDialPhase(derr)
-			if !hasPhase || phase != reality.DialPhaseTCPConnect {
-				if ctx.Err() == nil && reality.IsClientHelloRSTOrEOF(derr) {
-					e.handleFastTorstEscalation(derr)
-				} else if isDialTimeoutErr(derr) {
-					e.onRealityDialTimeout(ctx, cfg, sni, rOpts, derr)
-				}
-			}
-		} else {
-			e.onHealthyRealityDialWithMeta(cfg, sni, "h2connect")
-		}
-		return conn, derr
-	}
-	if c == "mail" {
-		mcfg := cfg.MailCarrierConfig()
-		mcfg.DialContext = e.getOuterDialer()
-		mcfg.Logf = e.Logf
-		return mail_carrier.Dial(ctx, mcfg)
-	}
-	if c == "xhttp" {
-		downHost := strings.TrimSpace(cfg.XHTTPDownHost)
-		if downHost != "" && !strings.Contains(downHost, ":") {
-			downHost = fmt.Sprintf("%s:%d", downHost, cfg.TCPPort)
-		}
-		var anonEp uint64
-		var anonEK []byte
-		if fm := e.getFailoverManager(); fm != nil {
-			if ep, ek, ok := fm.ManifestAnonPQWire(); ok {
-				anonEp = ep
-				anonEK = ek
-			}
-		}
-		st, xerr := xhttp_carrier.Dial(ctx, xhttp_carrier.DialOptions{
-			BasePath:           cfg.XHTTPPath,
-			UploadHost:         addr,
-			DownloadHost:       downHost,
-			SNI:                sni,
-			DialIP:             cfg.XHTTPDialIP,
-			PSK:                cfg.PSK,
-			UserID:             rOpts.ShortID,
-			MultiUserAuth:      rOpts.MultiUserAuth,
-			ServerStaticPub:    rOpts.ServerStaticPub,
-			AnonPQEpoch:        anonEp,
-			AnonPQEK:           anonEK,
-			DialContext:        rOpts.DialContext,
-			InsecureSkipVerify: cfg.XHTTPInsecureSkipVerify,
-			HandshakeTimeout:   8 * time.Second,
-		})
-		if xerr != nil && anonEp > 0 {
-			// If a long-offline client tried an evicted PQ anonymity epoch, clear cached epoch so retry re-syncs cleanly.
-			if fm := e.getFailoverManager(); fm != nil {
-				fm.ClearManifestAnonPQKey()
-			}
-		}
-		return st, xerr
-	}
-	var raw io.ReadWriteCloser
-	switch c {
-	case "anytls":
-		// CODE-P2-06: Per-leg ClientPool MUST NOT spawn idle background connections or stall Happy Eyeballs cancel.
-		pool := anytls_tcp.NewClientPoolWithOptions(addr, sni, cfg.PSK, anytls_tcp.PoolOptions{
-			RealityOpts:    rOpts,
-			EnableIdlePool: false,
-		})
-		st, serr := pool.OpenStream(ctx)
-		if serr != nil {
-			pool.Close()
-			err = serr
-		} else {
-			raw = &anytlsOwnedStream{ReadWriteCloser: st, pool: pool}
-		}
-	case "huma":
-		raw = netguise_huma.DialWithOptions(addr, sni, cfg.PSK, netguise_huma.ClientOptions{
-			RealityOpts: rOpts,
-		})
-	default:
-		raw, err = e.dialOptHelixCarrier(ctx, cfg, c)
-	}
-	if err != nil {
-		return nil, err
-	}
-	// CODE-P2-06: Bind ctx cancellation immediately so losing Happy Eyeballs legs (including Huma) abort promptly.
-	stopCtx := context.AfterFunc(ctx, func() { _ = raw.Close() })
-	wd := time.AfterFunc(8*time.Second, func() { _ = raw.Close() })
-	err = WriteHelixLegHeader(raw)
-	if err == nil {
-		err = ReadConnectReply(raw)
-	}
-	wd.Stop()
-	stopCtx()
-	if err == nil && ctx.Err() != nil {
-		err = ctx.Err()
-	}
-	if err != nil {
-		_ = raw.Close()
-		return nil, err
-	}
-	return raw, nil
-}
-
-// happyEyeballsStagger bounds how long dialHelixLeg waits for the primary carrier before
-// starting a staggered fallback race. Set >= 1800ms so Reality's emulated DonorTLSms (~150-350ms)
-// + DAITA pacing never triggers a telltale spurious 2nd TCP/TLS socket that aborts mid-handshake
-// (DPI-P0-NEW-01), while an early error on leg 1 still triggers immediate failover.
-const happyEyeballsStagger = 1800 * time.Millisecond
-
-// dialHelixLeg implements N19 Happy Eyeballs (RFC 8305) staggered carrier race (max 2 concurrent attempts).
-func (e *ClientEngine) dialHelixLeg(cfg Config, preferred string) (io.ReadWriteCloser, string, error) {
-	baseOrder := defaultHelixOrder(preferred)
-	e.mu.Lock()
-	var customExt []string
-	hasCronet := false
-	for name := range e.extDialers {
-		if name == "cronet" {
-			hasCronet = true
-			continue
-		}
-		customExt = append(customExt, name)
-	}
-	runCtx := e.runCtx
-	e.mu.Unlock()
-	if runCtx == nil {
-		runCtx = context.Background()
-	}
-
-	// Whitelist Mail Mode strict isolation: NEVER race Happy Eyeballs against Cronet, direct TCP,
-	// or any custom external dialer (zero non-IMAP packets even when ServerHost is a domain/empty).
-	var order []string
-	if preferred == "mail" {
-		order = []string{"mail"}
-	} else {
-		// CODE-P0-06: Gate Android Cronet strictly to eligible WebPKI domain/CDN endpoints
-		// (never against raw-IP Reality self-signed servers, and never stealing Happy Eyeballs slot 1 from h2connect!).
-		cronetAllowed := hasCronet && IsCronetEligible(cfg)
-		order = make([]string, 0, len(baseOrder)+len(customExt)+1)
-		if preferred == "cronet" && cronetAllowed {
-			order = append(order, "cronet")
-			order = append(order, baseOrder...)
-			order = append(order, customExt...)
-		} else if len(baseOrder) >= 2 {
-			// Slot 0: primary (direct), Slot 1: h2connect (uTLS Chrome 133 + Reality + EKM)
-			order = append(order, baseOrder[0], baseOrder[1])
-			order = append(order, customExt...)
-			if cronetAllowed {
-				order = append(order, "cronet")
-			}
-			order = append(order, baseOrder[2:]...)
-		} else {
-			order = append(order, baseOrder...)
-			order = append(order, customExt...)
-			if cronetAllowed {
-				order = append(order, "cronet")
-			}
-		}
-	}
-
-	initialSNI := e.currentDialSNI(cfg)
-	type dialRes struct {
-		conn    io.ReadWriteCloser
-		carrier string
-		err     error
-	}
-	ctx, cancel := context.WithCancel(withDialAttemptID(runCtx, e.DialPolicy().NextAttemptID()))
-	resCh := make(chan dialRes, 2)
-	launched := 1
-	go func(c string) {
-		conn, err := e.dialSingleHelixCarrier(ctx, cfg, c)
-		resCh <- dialRes{conn: conn, carrier: c, err: err}
-	}(order[0])
-
-	var lastErr error
-	stagger := happyEyeballsStagger
-	timer := time.NewTimer(stagger)
-	completed := 0
-	for completed < launched {
-		select {
-		case r := <-resCh:
-			completed++
-			if r.err == nil && r.conn != nil {
-				timer.Stop()
-				cancel()
-				if completed < launched {
-					go func() {
-						if r2 := <-resCh; r2.conn != nil {
-							_ = r2.conn.Close()
-						}
-					}()
-				}
-				return r.conn, r.carrier, nil
-			}
-			lastErr = r.err
-			if launched == 1 && len(order) >= 2 {
-				timer.Stop()
-				launched = 2
-				go func(c string) {
-					conn, err := e.dialSingleHelixCarrier(ctx, cfg, c)
-					resCh <- dialRes{conn: conn, carrier: c, err: err}
-				}(order[1])
-			}
-		case <-timer.C:
-			if launched == 1 && len(order) >= 2 {
-				launched = 2
-				go func(c string) {
-					conn, err := e.dialSingleHelixCarrier(ctx, cfg, c)
-					resCh <- dialRes{conn: conn, carrier: c, err: err}
-				}(order[1])
-			}
-		}
-	}
-	timer.Stop()
-	cancel()
-
-	// If a silent TSPU SNI blackhole rotated activeSNIIdx away from initialSNI, immediately
-	// retry the fastest zero-overhead "direct" leg on the newly rotated SNI(s) before slow fallbacks!
-	if curSNI := e.currentDialSNI(cfg); curSNI != "" && !strings.EqualFold(curSNI, initialSNI) {
-		maxRot := len(e.dialSNICandidates(cfg)) - 1
-		if maxRot > 3 {
-			maxRot = 3
-		}
-		for i := 0; i < maxRot; i++ {
-			if runCtx.Err() != nil {
-				return nil, "", runCtx.Err()
-			}
-			rotCtx := withDialAttemptID(runCtx, e.DialPolicy().NextAttemptID())
-			conn, err := e.dialSingleHelixCarrier(rotCtx, cfg, "direct")
-			if err == nil {
-				return conn, "direct", nil
-			}
-			lastErr = err
-		}
-	}
-
-	if len(order) > 2 {
-		for _, c := range order[2:] {
-			if runCtx.Err() != nil {
-				return nil, "", runCtx.Err()
-			}
-			conn, err := e.dialSingleHelixCarrier(runCtx, cfg, c)
-			if err == nil {
-				return conn, c, nil
-			}
-			lastErr = err
-		}
-	}
-	return nil, "", fmt.Errorf("all helix physical carriers failed: %w", lastErr)
-}
-
-type anytlsOwnedStream struct {
-	io.ReadWriteCloser
-	pool *anytls_tcp.ClientPool
-}
-
-func (a *anytlsOwnedStream) Close() error {
-	err := a.ReadWriteCloser.Close()
-	a.pool.Close()
-	return err
-}
-
-func (e *ClientEngine) getFailoverManager() *FailoverManager {
-	return e.failoverMgr.Load()
-}
-
-// NotifyNetworkChange clears failover/SNI cooldowns and resets desync/OuterPQ state
-// for an anonymous physical network transition (e.g. Android Wi-Fi <-> LTE).
-func (e *ClientEngine) NotifyNetworkChange() {
-	e.NotifyNetworkIdentity("")
-}
-
-// NotifyNetworkIdentity notifies DialPolicy of the active local network identity (§2.4, §2.5).
-// The identity is hashed locally with an ephemeral/local salt and NEVER exported.
-// Same-network route flaps preserve learned working state; switching to a different network
-// resets transient state and restores that network's remembered working profile if available.
-func (e *ClientEngine) NotifyNetworkIdentity(rawIdentity string) {
-	e.mu.Lock()
-	cfg := e.cfg
-	e.mu.Unlock()
-	dec := e.DialPolicy().Observe(DialEvent{
-		Kind:            DialEventNetworkChanged,
-		BaseDesyncMode:  cfg.DesyncMode,
-		ConfigOuterPQ:   cfg.OuterPQ,
-		Candidates:      e.dialSNICandidates(cfg),
-		NetworkIdentity: rawIdentity,
-	})
-	if !dec.SameNetworkFlap {
-		if fm := e.getFailoverManager(); fm != nil {
-			fm.ResetCooldowns()
-		}
-	}
-}
-
-func (e *ClientEngine) makeOuterUDPDialer() func(ctx context.Context, addr string) (*net.UDPConn, error) {
-	outer := e.getOuterDialer()
-	if outer == nil {
-		return nil
-	}
-	return func(ctx context.Context, addr string) (*net.UDPConn, error) {
-		c, err := outer(ctx, "udp", addr)
-		if err != nil {
-			return nil, err
-		}
-		if uc, ok := c.(*net.UDPConn); ok {
-			return uc, nil
-		}
-		_ = c.Close()
-		raddr, rerr := net.ResolveUDPAddr("udp", addr)
-		if rerr != nil {
-			return nil, rerr
-		}
-		return net.DialUDP("udp", nil, raddr)
-	}
-}
-
-func (e *ClientEngine) dialSessionForEndpoint(baseCfg Config, fm *FailoverManager, epIdx int, ep EndpointConfig) (*conflux.Session, error) {
-	epCfg := baseCfg.ConfigForEndpoint(ep)
-	exitSpubStr := ep.EffectiveExitStaticPub(baseCfg)
-	exitPSK := ep.EffectiveExitPSK(baseCfg)
-
-	var exitSpubBytes []byte
-	if exitSpubStr != "" {
-		var err error
-		exitSpubBytes, err = DecodeKey32(exitSpubStr)
-		if err != nil {
-			return nil, fmt.Errorf("endpoint %s invalid exit_static_pub: %w", ep.Name, err)
-		}
-	}
-
-	mpCfg := conflux.DefaultMultiPathConfig()
-	mpCfg.StealthProfile = NormalizeStealthProfile(epCfg.StealthProfile)
-	mpCfg.XMUX = conflux.DefaultXMUXConfig()
-	mpCfg.OnStall = func(ev conflux.StallEvent) {
-		e.handleStallEscalation(ev.LegID, ev.Carrier, ev.TxBytes, ev.AckedBytes, ev.RxBytes, ev.CurtainDetected)
-		if fm != nil {
-			curIdx, _ := fm.Active()
-			_ = fm.RecordOutcome(curIdx, false, 0)
-		}
-	}
-	if e.lowMemoryMode.Load() || (runtime.GOOS == "linux" && (runtime.GOARCH == "arm64" || runtime.GOARCH == "arm")) {
-		mpCfg.TargetLegs = 1
-		mpCfg.MaxLegs = 4
-		mpCfg.LowMemoryMode = true
-		mpCfg.SessionReceiveWindow = 8 << 20
-		mpCfg.MaxSessionRxBytes = 16 << 20
-	}
-
-	normStealth := NormalizeStealthProfile(epCfg.StealthProfile)
-	hOpts := helix_crypto.Options{
-		ServerStaticPub:          exitSpubBytes,
-		RequireExplicitServerKey: exitSpubStr != "",
-		StealthProfile:           normStealth,
-		EnableScheduleDriven:     normStealth == StealthDAITAMax,
-	}
-	if epCfg.MultiUserAuth && fm != nil {
-		if ep, ek, ok := fm.ManifestAnonPQWire(); ok {
-			if uid, uerr := ParseShortID(epCfg.ShortID); uerr == nil && uid != ([8]byte{}) {
-				hOpts.AnonPQUserID = uid
-				hOpts.AnonPQEpoch = ep
-				hOpts.AnonPQEK = ek
-			}
-		}
-	}
-
-	preferred := "direct"
-	if epCfg.Carrier == CarrierMail {
-		preferred = "mail"
-	} else if epCfg.Carrier == CarrierXHTTP || NormalizeTier(ep.Tier) == TierCDN {
-		preferred = "xhttp"
-	} else if epCfg.Carrier == CarrierCronet {
-		preferred = "cronet"
-	}
-	if preferred == "mail" {
-		// Whitelist IMAP Drafts profile: 1 persistent Conflux leg backed by multi-lane parallel
-		// IMAP APPEND workers inside mail_carrier, zero XMUX stream-reuse/time/byte rotations,
-		// zero decoy Maybenot drafts, generous 45s timeouts, and a 4 MiB stream window.
-		mpCfg.TargetLegs = 1
-		mpCfg.MaxLegs = 1
-		mpCfg.RotateInterval = 0
-		mpCfg.RotateBytes = 0
-		mpCfg.XMUX = conflux.XMUXConfig{Enabled: false}
-		mpCfg.EnableMaybenot = false
-		mpCfg.EnableSplitPath = false
-		mpCfg.EnableCrossPathRLNC = false
-		mpCfg.EnableSTORM = false
-		mpCfg.RTOMin = 3 * time.Second
-		mpCfg.PongTimeout = 45 * time.Second
-		mpCfg.StallTimeout = 45 * time.Second
-		mpCfg.OnStall = nil
-		if mpCfg.StreamReceiveWindow < 4<<20 {
-			mpCfg.StreamReceiveWindow = 4 << 20
-		}
-	}
-
-	curIdx := epIdx
-	curEp := ep
-	curEpCfg := epCfg
-	curPref := preferred
-	var legStateMu sync.Mutex
-
-	return conflux.NewClientSessionWithConfig(exitPSK, hOpts, mpCfg, func() (io.ReadWriteCloser, string, error) {
-		legStateMu.Lock()
-		idx := curIdx
-		dialCfg := curEpCfg
-		pref := curPref
-		legStateMu.Unlock()
-
-		tDial := time.Now()
-		conn, carrier, derr := e.dialHelixLeg(dialCfg, pref)
-		if derr == nil {
-			if fm != nil {
-				fm.RecordOutcome(idx, true, float64(time.Since(tDial).Microseconds())/1000.0)
-			}
-			return conn, carrier, nil
-		}
-
-		if fm != nil && baseCfg.Carrier != CarrierMail {
-			fm.RecordOutcome(idx, false, 0)
-			// Phase B Zero-Drop Same-Exit Continuity: if an alternate endpoint (e.g., RU ZTB v2 Bridge)
-			// reaches the EXACT same ExitStaticPub, attach a live Conflux leg via the alternate route!
-			if altIdx, altEp, ok := fm.SameExitAlternate(); ok {
-				altCfg := baseCfg.ConfigForEndpoint(altEp)
-				altPref := "direct"
-				if altCfg.Carrier == CarrierMail {
-					altPref = "mail"
-				} else if altCfg.Carrier == CarrierXHTTP || NormalizeTier(altEp.Tier) == TierCDN {
-					altPref = "xhttp"
-				}
-				tAlt := time.Now()
-				altConn, altCarrier, altErr := e.dialHelixLeg(altCfg, altPref)
-				if altErr == nil {
-					fm.RecordOutcome(altIdx, true, float64(time.Since(tAlt).Microseconds())/1000.0)
-					if changed, _ := fm.SetActive(altIdx); changed {
-						e.failovers.Add(1)
-						e.Logf("Phase B Zero-Drop Same-Exit failover: %s (%s) -> %s (%s) [Conflux session preserved!]",
-							curEp.Name, curEp.Tier, altEp.Name, altEp.Tier)
-					}
-					legStateMu.Lock()
-					curIdx = altIdx
-					curEp = altEp
-					curEpCfg = altCfg
-					curPref = altPref
-					legStateMu.Unlock()
-					return altConn, altCarrier, nil
-				}
-				fm.RecordOutcome(altIdx, false, 0)
-			}
-		}
-		return nil, "", derr
-	})
-}
-
-// ensureHelix initializes or reuses the Helix-Conflux session using single-flight dialing
-// OUTSIDE e.sessMu so Status(), Stop(), and concurrent callers never block on WAN RTT (AUD-20).
-func (e *ClientEngine) ensureHelix() (*conflux.Session, error) {
-	return e.ensureHelixContext(context.Background())
-}
-
-func (e *ClientEngine) ensureHelixContext(ctx context.Context) (*conflux.Session, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	e.sessMu.Lock()
-	if e.helixSess != nil && !e.helixSess.IsClosed() {
-		hs := e.helixSess
-		e.sessMu.Unlock()
-		return hs, nil
-	}
-	if fl := e.helixFlight; fl != nil {
-		e.sessMu.Unlock()
-		select {
-		case <-fl.done:
-			return fl.sess, fl.err
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-	fl := &helixDialFlight{done: make(chan struct{})}
-	e.helixFlight = fl
-	gen := e.stopGen.Load()
-	fm := e.failoverMgr.Load()
-	e.sessMu.Unlock()
-
-	e.mu.Lock()
-	cfg := e.cfg
-	runCtx := e.runCtx
-	e.mu.Unlock()
-	if runCtx == nil {
-		runCtx = context.Background()
-	}
-	if fm == nil {
-		fm = NewFailoverManager(cfg)
-	}
-
-	activeIdx, activeEp := fm.Active()
-	activeEpCfg := cfg.ConfigForEndpoint(activeEp)
-	if _, _, pinErr := validateServerPins(activeEpCfg); pinErr != nil {
-		e.sessMu.Lock()
-		if e.helixFlight == fl {
-			e.helixFlight = nil
-		}
-		e.sessMu.Unlock()
-		fl.err = pinErr
-		close(fl.done)
-		return nil, fl.err
-	}
-
-	// Run single-flight session setup in a background goroutine so a caller whose ctx cancels
-	// (e.g. Android DNS Reset()) returns immediately without blocking on WAN RTT!
-	go func() {
-		t0 := time.Now()
-		usedIdx, usedEp := activeIdx, activeEp
-		sess, err := e.dialSessionForEndpoint(cfg, fm, activeIdx, activeEp)
-
-		// Phase B Event-Driven Tiered Failover: only when primary fails AND multiple endpoints exist,
-		// run bounded tiered burst probe (Stage 1 direct -> Stage 2 cdn -> Stage 3 bridge) without 20s beacons!
-		// Never fail over out of strict Whitelist Mail mode onto direct VPS/CDN endpoints.
-		if err != nil && fm.Count() > 1 && runCtx.Err() == nil && cfg.Carrier != CarrierMail {
-			fm.RecordOutcome(activeIdx, false, 0)
-			bestIdx, bestEp, bestRTT, selErr := fm.SelectBestEndpoint(runCtx, activeIdx, func(pCtx context.Context, _ int, cand EndpointConfig) (time.Duration, error) {
-				pt0 := time.Now()
-				candCfg := cfg.ConfigForEndpoint(cand)
-				pref := "direct"
-				if candCfg.Carrier == CarrierMail {
-					pref = "mail"
-				} else if candCfg.Carrier == CarrierXHTTP || NormalizeTier(cand.Tier) == TierCDN {
-					pref = "xhttp"
-				}
-				c, cerr := e.dialSingleHelixCarrier(pCtx, candCfg, pref)
-				if cerr != nil {
-					return 0, cerr
-				}
-				_ = c.Close()
-				return time.Since(pt0), nil
-			})
-			if selErr == nil && bestIdx >= 0 {
-				if changed, _ := fm.SetActive(bestIdx); changed {
-					e.failovers.Add(1)
-					e.Logf("Phase B Tiered Failover: %s (%s) -> %s (%s, probe=%dms)",
-						activeEp.Name, activeEp.Tier, bestEp.Name, bestEp.Tier, bestRTT.Milliseconds())
-				}
-				usedIdx, usedEp = bestIdx, bestEp
-				sess, err = e.dialSessionForEndpoint(cfg, fm, usedIdx, usedEp)
-			}
-		}
-		durMs := float64(time.Since(t0).Milliseconds())
-
-		e.sessMu.Lock()
-		if e.helixFlight == fl {
-			e.helixFlight = nil
-		}
-		if err == nil {
-			if e.stopGen.Load() != gen {
-				e.sessMu.Unlock()
-				_ = sess.Close()
-				fl.err = errors.New("engine stopped during helix session setup")
-				close(fl.done)
-				return
-			}
-			e.helixSess = sess
-			fl.sess = sess
-			if e.udpSidecar != nil {
-				_ = e.udpSidecar.Close()
-				e.udpSidecar = nil
-			}
-		} else {
-			fl.err = err
-		}
-		e.sessMu.Unlock()
-		close(fl.done)
-
-		if err == nil {
-			// v8.1: Install E2E Conflux control-plane extension handler for:
-			//   - CmdManifest (0x0E): Signed Server Statement (Swell ePrint 2026/2924) auto-updating pool/SNIs!
-			//   - CmdUDPMigrate (0x0F): Stork direct-UDP connection migration (arXiv:2610.06179) from Stage 2/3!
-			exitSpubB, _ := DecodeKey32(usedEp.EffectiveExitStaticPub(cfg))
-			exitPSK := usedEp.EffectiveExitPSK(cfg)
-			sess.SetControlExtensionHandler(func(targetSess *conflux.Session, cmd byte, payload []byte) {
-				switch cmd {
-				case conflux.CmdManifest:
-					stmt, uerr := helix_crypto.UnmarshalSignedStatement(payload)
-					if uerr != nil {
-						return
-					}
-					if applied, m, aerr := fm.ApplySignedManifest(stmt, exitSpubB); aerr == nil && applied {
-						e.Logf("Aether-Manifest v8.1 applied signed statement (epoch=%d, endpoints=%d, altSNIs=%d, caps=%v)",
-							m.Epoch, len(m.Endpoints), len(m.AltSNIs), m.Capabilities)
-					}
-				case conflux.CmdUDPMigrate:
-					// Whitelist Mail mode must NEVER send direct UDP packets to the VPS IP!
-					if usedEp.Carrier == CarrierMail || cfg.Carrier == CarrierMail {
-						return
-					}
-					if (!cfg.UDPFastPath && cfg.UDPBulkPacingMbps <= 0) || NormalizeStealthProfile(cfg.StealthProfile) == StealthDAITAMax {
-						return
-					}
-					// Direct tier already attaches UDP-Sidecar directly via wantUDP; skip redundant
-					// Stork migration race on Direct unless no direct attach is active and UDP is down!
-					if NormalizeTier(usedEp.Tier) == TierDirect && e.udpAttachActive.Load() {
-						return
-					}
-					offer, oerr := udpsidecar.UnmarshalMigrationOffer(payload)
-					if oerr != nil {
-						return
-					}
-					e.sessMu.Lock()
-					alreadyHealthy := e.udpSidecar != nil && e.udpSidecar.Healthy()
-					stillCurrent := e.stopGen.Load() == gen && e.helixSess == targetSess
-					e.sessMu.Unlock()
-					if !stillCurrent || alreadyHealthy {
-						return
-					}
-					if !e.udpAttachActive.CompareAndSwap(false, true) {
-						return
-					}
-					defer e.udpAttachActive.Store(false)
-					mCtx, mCancel := context.WithTimeout(runCtx, 2*time.Second)
-					defer mCancel()
-					uc, rtt, merr := udpsidecar.AttachMigratedClient(mCtx, offer, targetSess, udpsidecar.ClientOptions{
-						ServerStaticPub: exitSpubB,
-						FallbackKey:     exitPSK,
-						EnableFEC:       true,
-						SendCPSWarmup:   true,
-						DialUDP:         e.makeOuterUDPDialer(),
-					})
-					if merr != nil {
-						return
-					}
-					e.sessMu.Lock()
-					if e.stopGen.Load() != gen || e.helixSess != targetSess {
-						e.sessMu.Unlock()
-						_ = uc.Close()
-						return
-					}
-					if e.udpSidecar != nil {
-						_ = e.udpSidecar.Close()
-					}
-					e.udpSidecar = uc
-					e.sessMu.Unlock()
-					e.Logf("Stork v8.1 migrated UDP fast-path directly to Exit %s/udp (rtt=%dms, SW-RLNC+Olympus)",
-						offer.DirectAddr(), rtt.Milliseconds())
-				}
-			})
-
-			// Phase C: Optionally attach lightweight stateless Helix-UDP-Sidecar (LWO/CPS + SW-RLNC + Olympus bulk)
-			// on direct endpoints when enabled and NOT in DAITA-Max stealth profile!
-			wantUDP := (cfg.UDPFastPath || cfg.UDPBulkPacingMbps > 0) &&
-				NormalizeStealthProfile(cfg.StealthProfile) != StealthDAITAMax &&
-				NormalizeTier(usedEp.Tier) == TierDirect &&
-				usedEp.Carrier != CarrierMail &&
-				cfg.Carrier != CarrierMail
-			if wantUDP && e.udpAttachActive.CompareAndSwap(false, true) {
-				uPort := usedEp.UDPPort
-				if uPort == 0 {
-					uPort = cfg.UDPSidecarPort
-				}
-				if uPort == 0 {
-					uPort = usedEp.TCPPort
-				}
-				uAddr := fmt.Sprintf("%s:%d", usedEp.ServerHost, uPort)
-				spubB, _ := DecodeKey32(usedEp.EffectiveExitStaticPub(cfg))
-				go func(targetSess *conflux.Session, addr string, spub []byte, fallbackKey string, expectedGen uint64) {
-					defer e.udpAttachActive.Store(false)
-					pCtx, pCancel := context.WithTimeout(runCtx, 2*time.Second)
-					defer pCancel()
-					uc, uerr := udpsidecar.AttachClient(pCtx, addr, targetSess, udpsidecar.ClientOptions{
-						ServerStaticPub: spub,
-						FallbackKey:     fallbackKey,
-						EnableFEC:       true,
-						SendCPSWarmup:   true,
-						DialUDP:         e.makeOuterUDPDialer(),
-					})
-					if uerr != nil {
-						return
-					}
-					e.sessMu.Lock()
-					if e.stopGen.Load() != expectedGen || e.helixSess != targetSess {
-						e.sessMu.Unlock()
-						_ = uc.Close()
-						return
-					}
-					if e.udpSidecar != nil {
-						_ = e.udpSidecar.Close()
-					}
-					e.udpSidecar = uc
-					e.sessMu.Unlock()
-					if uc.Healthy() {
-						e.Logf("Phase C Helix-UDP-Sidecar active on %s/udp (rtt=%dms, LWO+GF256-FEC, brutal=%dMbps)",
-							addr, uc.RTT().Milliseconds(), cfg.UDPBulkPacingMbps)
-					} else {
-						e.Logf("Phase C Helix-UDP-Sidecar probed %s/udp -> blocked/unreachable; seamless TCP fallback active", addr)
-					}
-				}(sess, uAddr, spubB, usedEp.EffectiveExitPSK(cfg), gen)
-			}
-		}
-
-		if err != nil {
-			e.mu.Lock()
-			e.lastConnectErr = err.Error()
-			e.mu.Unlock()
-			if e.Diag != nil {
-				e.Diag.Record(diag.Event{Level: "error", Carrier: "helix", Kind: "session_err", DurationMs: durMs, Error: err.Error()})
-			}
-			return
-		}
-		e.mu.Lock()
-		e.lastConnectErr = ""
-		e.mu.Unlock()
-		e.Logf("Aether-Helix v8.0 ready (HLX9/HLC9 Canonical X-Wing | Endpoint=%s[%s] via [%s], sid=%s, %.0fms)",
-			usedEp.Name, usedEp.Tier, sess.ActiveCarrier(), sess.IDHex[:8], durMs)
-		if e.Diag != nil {
-			e.Diag.Record(diag.Event{
-				Carrier:    "helix",
-				Kind:       "session_ok",
-				SessionID:  sess.IDHex[:8],
-				DurationMs: durMs,
-				Detail: map[string]any{
-					"pq":              "X-Wing(X25519+Kemeleon-ML-KEM-768)",
-					"multipath":       true,
-					"via":             sess.ActiveCarrier(),
-					"endpoint":        usedEp.Name,
-					"tier":            usedEp.Tier,
-					"stealth_profile": cfg.StealthProfile,
-				},
-			})
-		}
-	}()
-
-	select {
-	case <-fl.done:
-		return fl.sess, fl.err
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-}
-
-func (e *ClientEngine) ensureAnyTLS() (*anytls_tcp.ClientPool, error) {
-	e.sessMu.Lock()
-	defer e.sessMu.Unlock()
-	if e.anytlsPool != nil {
-		return e.anytlsPool, nil
-	}
-	e.mu.Lock()
-	cfg := e.cfg
-	e.mu.Unlock()
-	rOpts, err := e.buildRealityDialOptions(cfg)
-	if err != nil {
-		return nil, err
-	}
-	e.anytlsPool = anytls_tcp.NewClientPoolWithOptions(fmt.Sprintf("%s:%d", cfg.ServerHost, cfg.TCPPort), e.currentDialSNI(cfg), cfg.PSK, anytls_tcp.PoolOptions{
-		RealityOpts:    rOpts,
-		EnableIdlePool: true,
-	})
-	return e.anytlsPool, nil
-}
-
-// ActiveAnyTLSPaddingMD5 returns the MD5 digest of the active AnyTLS v2 PaddingScheme (if initialized).
-func (e *ClientEngine) ActiveAnyTLSPaddingMD5() string {
-	e.sessMu.Lock()
-	pool := e.anytlsPool
-	e.sessMu.Unlock()
-	if pool == nil {
-		return ""
-	}
-	return pool.PaddingSchemeMD5()
-}
-
-// nextFailoverCarrier defines safe failover transitions.
-// AUD-01: NEVER silently downgrade from CarrierHelix to unencrypted CarrierAnyTLS or CarrierHuma!
-func nextFailoverCarrier(c CarrierMode) (CarrierMode, bool) {
-	switch c {
-	case CarrierMasque:
-		return CarrierHelix, true
-	case CarrierObscura:
-		return CarrierHelix, true
-	default:
-		return "", false
-	}
-}
-
-// SplitRouter returns the active immutable SplitRouter for the current engine session.
-func (e *ClientEngine) SplitRouter() *SplitRouter {
-	return e.splitRouter.Load()
-}
-
-// DialDirectContext opens a direct (non-tunneled) TCP connection to target, used by Split Tunneling.
-func (e *ClientEngine) DialDirectContext(ctx context.Context, target string) (io.ReadWriteCloser, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	t0 := time.Now()
-	d := netutil.DisableMultipathTCPDialer(&net.Dialer{
-		Timeout:   8 * time.Second,
-		KeepAlive: 30 * time.Second,
-	})
-	conn, err := d.DialContext(ctx, "tcp", target)
-	durMs := float64(time.Since(t0).Milliseconds())
-	if err != nil {
-		if e.Diag != nil {
-			e.Diag.Record(diag.Event{Level: "warn", Carrier: "direct", Kind: "stream_err", Target: target, DurationMs: durMs, Error: err.Error()})
-		}
-		return nil, err
-	}
-	e.directConns.Add(1)
-	if e.Diag != nil {
-		e.Diag.Record(diag.Event{Carrier: "direct", Kind: "stream_ok", Target: target, DurationMs: durMs})
-	}
-	// Stage 3 R0: Passively capture anonymized TLS record shapes on direct Split-Tunnel HTTPS flows
-	// (KeepSNI=false -> ZERO user browsing domains/URLs ever written; non-TLS silently dropped).
-	if col := e.getTelemetry(); col != nil {
-		if _, port, perr := net.SplitHostPort(target); perr == nil && (port == "443" || port == "8443") {
-			return col.WrapConn(conn, telemetry.TapOptions{
-				Meta: telemetry.FlowMeta{
-					Label:         "benign_direct",
-					Carrier:       "direct_tls",
-					Profile:       "benign",
-					Workload:      "real_direct",
-					ControlSource: "split_direct",
-				},
-				ServerSide: false,
-				KeepSNI:    false,
-				DropNonTLS: true,
-			}), nil
-		}
-	}
-	return conn, nil
-}
-
-// DialTarget opens a proxied (or split-tunnel direct) TCP connection to `target` ("host:port").
-func (e *ClientEngine) DialTarget(target string) (io.ReadWriteCloser, error) {
-	return e.DialTargetContext(context.Background(), target)
-}
-
-// DialTargetContext opens a proxied (or split-tunnel direct) TCP connection to `target` ("host:port") respecting ctx cancellation (MEM-P1-5).
-func (e *ClientEngine) DialTargetContext(ctx context.Context, target string) (io.ReadWriteCloser, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	e.totalConns.Add(1)
-	if sr := e.splitRouter.Load(); sr != nil && sr.MatchTarget(target) == RouteDirect {
-		return e.DialDirectContext(ctx, target)
-	}
-	e.mu.Lock()
-	cfg := e.cfg
-	carrier := e.activeCarrier
-	e.mu.Unlock()
-
-	openAndConnect := func(c CarrierMode) (io.ReadWriteCloser, bool, error) {
-		if ctx.Err() != nil {
-			return nil, false, ctx.Err()
-		}
-		var st io.ReadWriteCloser
-		var err error
-		switch c {
-		case CarrierHelix:
-			hs, derr := e.ensureHelixContext(ctx)
-			if derr != nil {
-				return nil, ctx.Err() == nil, derr
-			}
-			if ctx.Err() != nil {
-				return nil, false, ctx.Err()
-			}
-			// Phase C (Mode 2): When UDPBulkPacingMbps > 0 and UDP-Sidecar is healthy,
-			// route streams over Brutal-paced reliable UDP (with instant fallback to TCP Conflux)!
-			if cfg.UDPBulkPacingMbps > 0 {
-				e.sessMu.Lock()
-				uc := e.udpSidecar
-				e.sessMu.Unlock()
-				if uc != nil && uc.Healthy() {
-					if bst, berr := uc.OpenBulkStream(cfg.UDPBulkPacingMbps); berr == nil {
-						if werr := WriteConnectHeader(bst, target); werr == nil {
-							if rerr := ReadConnectReply(bst); rerr == nil {
-								return bst, false, nil
-							}
-						}
-						_ = bst.Close()
-					}
-				}
-			}
-			st, err = hs.OpenStreamWithTarget(target)
-			if err != nil {
-				expired := hs.SessionExpired()
-				e.sessMu.Lock()
-				if e.helixSess == hs {
-					_ = hs.Close()
-					e.helixSess = nil
-				}
-				e.sessMu.Unlock()
-				// v8.1.1: If the prior Helix session auto-closed (e.g. server idle eviction / restart),
-				// transparently reconnect a fresh Conflux session ONCE instead of failing over to slower carriers!
-				if ctx.Err() == nil && (expired || hs.IsClosed()) {
-					if fresh, ferr := e.ensureHelixContext(ctx); ferr == nil {
-						if st2, serr := fresh.OpenStreamWithTarget(target); serr == nil {
-							return st2, false, nil
-						}
-					}
-				}
-				return nil, true, err
-			}
-			if ctx.Err() != nil {
-				_ = st.Close()
-				return nil, false, ctx.Err()
-			}
-			return st, false, nil
-
-		case CarrierMasque, CarrierObscura:
-			st, err = e.openOptStream(c)
-			if err != nil {
-				return nil, true, err
-			}
-
-		case CarrierAnyTLS:
-			pool, perr := e.ensureAnyTLS()
-			if perr != nil {
-				return nil, false, perr
-			}
-			st, err = pool.OpenStream(ctx)
-			if err != nil {
-				return nil, ctx.Err() == nil, err
-			}
-
-		case CarrierHuma:
-			rOpts, rerr := e.buildRealityDialOptions(cfg)
-			if rerr != nil {
-				return nil, false, rerr
-			}
-			st = netguise_huma.DialWithOptions(fmt.Sprintf("%s:%d", cfg.ServerHost, cfg.TCPPort), e.currentDialSNI(cfg), cfg.PSK, netguise_huma.ClientOptions{
-				RealityOpts: rOpts,
-			})
-		default:
-			return nil, false, fmt.Errorf("unknown carrier %s", c)
-		}
-
-		deadline := 7 * time.Second
-		if c == CarrierHuma {
-			deadline = 12 * time.Second
-		}
-		if dl, ok := st.(interface{ SetDeadline(time.Time) error }); ok {
-			_ = dl.SetDeadline(time.Now().Add(deadline))
-		}
-		stopCtx := context.AfterFunc(ctx, func() { _ = st.Close() })
-		watchdog := time.AfterFunc(deadline, func() { _ = st.Close() })
-		err = WriteConnectHeader(st, target)
-		if err == nil {
-			err = ReadConnectReply(st)
-		}
-		watchdog.Stop()
-		stopCtx()
-		if err == nil && ctx.Err() != nil {
-			err = ctx.Err()
-		}
-		if err != nil {
-			_ = st.Close()
-			isCarrierErr := ctx.Err() == nil && !bytes.Contains([]byte(err.Error()), []byte("remote dial rejected"))
-			if isCarrierErr {
-				e.resetOptCarrierOnErr(c)
-			}
-			return nil, isCarrierErr, err
-		}
-		if dl, ok := st.(interface{ SetDeadline(time.Time) error }); ok {
-			_ = dl.SetDeadline(time.Time{})
-		}
-		return st, false, nil
-	}
-
-	t0 := time.Now()
-	st, isCarrierErr, err := openAndConnect(carrier)
-	for err != nil && isCarrierErr && cfg.Carrier == CarrierAuto {
-		if e.Diag != nil {
-			e.Diag.Record(diag.Event{Level: "error", Carrier: string(carrier), Kind: "stream_err", Target: target, DurationMs: float64(time.Since(t0).Milliseconds()), Error: err.Error()})
-		}
-		next, ok := nextFailoverCarrier(carrier)
-		if !ok {
-			break
-		}
-		e.failovers.Add(1)
-		e.Logf("Carrier [%s] failed (%v) -> safe failover to [%s]", carrier, err, next)
-		if e.Diag != nil {
-			e.Diag.Record(diag.Event{Level: "warn", Carrier: string(carrier), Kind: "failover", Target: target, Error: err.Error(), Detail: map[string]any{"to": next}})
-		}
-		e.mu.Lock()
-		e.activeCarrier = next
-		e.mu.Unlock()
-		carrier = next
-		st, isCarrierErr, err = openAndConnect(carrier)
-	}
-	if err != nil {
-		if e.Diag != nil {
-			e.Diag.Record(diag.Event{Level: "error", Carrier: string(carrier), Kind: "stream_err", Target: target, DurationMs: float64(time.Since(t0).Milliseconds()), Error: err.Error()})
-		}
-		return nil, err
-	}
-	if e.Diag != nil {
-		e.Diag.Record(diag.Event{Carrier: string(carrier), Kind: "stream_ok", Target: target, DurationMs: float64(time.Since(t0).Milliseconds())})
-	}
-	return st, nil
-}
-
-// FetchServerDiag queries the remote server's authenticated /api/v1/diag endpoint over verified Reality HTTP/2
-// using an RFC 5705 EKM + nonce-bound HMAC token (AUD-01: zero static tokens transmitted before TLS verification).
-func (e *ClientEngine) FetchServerDiag(cfg Config) (*diag.Snapshot, error) {
-	e.mu.Lock()
-	parent := e.runCtx
-	e.mu.Unlock()
-	if parent == nil {
-		parent = context.Background()
-	}
-	return e.FetchServerDiagContext(parent, cfg)
-}
-
-// FetchServerDiagContext queries /api/v1/diag bound to parent ctx so UI/Stop cancellation aborts promptly (M-24).
-func (e *ClientEngine) FetchServerDiagContext(parent context.Context, cfg Config) (*diag.Snapshot, error) {
-	if parent == nil {
-		parent = context.Background()
-	}
-	tcpAddr := fmt.Sprintf("%s:%d", cfg.ServerHost, cfg.TCPPort)
-	sni := e.currentDialSNI(cfg)
-	dctx, cancel := context.WithTimeout(parent, 10*time.Second)
-	defer cancel()
-
-	tlsConn, err := e.dialRealityConn(dctx, cfg, tcpAddr, sni, false)
-	if err != nil {
-		return nil, err
-	}
-	defer tlsConn.Close()
-
-	ekm, err := extractConnEKM(tlsConn, DiagEKMLabel, nil, 32)
-	if err != nil {
-		return nil, fmt.Errorf("diag ekm: %w", err)
-	}
-	nonceHex, err := GenerateDiagNonce()
-	if err != nil {
-		return nil, err
-	}
-	tr := &http2.Transport{}
-	cc, err := tr.NewClientConn(tlsConn)
-	if err != nil {
-		return nil, fmt.Errorf("diag h2 conn: %w", err)
-	}
-	defer cc.Close()
-
-	req, err := http.NewRequestWithContext(dctx, http.MethodGet, fmt.Sprintf("https://%s/api/v1/diag", sni), nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("X-Aether-Diag-Nonce", nonceHex)
-	req.Header.Set("X-Aether-Diag-HMAC", ComputeDiagEKMHMAC(cfg.PSK, ekm, nonceHex, http.MethodGet, "/api/v1/diag"))
-
-	resp, err := cc.RoundTrip(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("server diag HTTP %d", resp.StatusCode)
-	}
-	var snap diag.Snapshot
-	if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
-		return nil, fmt.Errorf("server diag decode: %w", err)
-	}
-	return &snap, nil
-}
-
-// BuildDiagBundle creates a unified PC + Server diagnostic bundle with automatic cross-side correlation.
-func (e *ClientEngine) BuildDiagBundle(cfg Config) diag.Bundle {
-	return e.BuildDiagBundleContext(context.Background(), cfg)
-}
-
-// BuildDiagBundleContext creates a unified PC + Server diagnostic bundle respecting ctx cancellation (M-24).
-func (e *ClientEngine) BuildDiagBundleContext(ctx context.Context, cfg Config) diag.Bundle {
-	cliSnap := e.Diag.Snapshot()
-	bundle := diag.Bundle{
-		ExportedAt: time.Now().Format(time.RFC3339),
-		Client:     cliSnap,
-	}
-	if cfg.ServerHost != "" && cfg.PSK != "" {
-		srvSnap, err := e.FetchServerDiagContext(ctx, cfg)
-		if err != nil {
-			bundle.ServerFetchErr = err.Error()
-		} else {
-			bundle.Server = srvSnap
-		}
-	}
-	bundle.Correlated = diag.CorrelateSnapshots(&bundle.Client, bundle.Server)
-	return bundle
-}
-
-// CarrierTestResult holds a single carrier's automated stress-test output.
-type CarrierTestResult struct {
-	Carrier     string  `json:"carrier"`
-	ConnectOK   bool    `json:"connect_ok"`
-	ConnectMs   float64 `json:"connect_ms"`
-	ExampleOK   bool    `json:"example_ok"`
-	ExampleMs   float64 `json:"example_ms"`
-	InstagramOK bool    `json:"instagram_ok"`
-	InstagramMs float64 `json:"instagram_ms"`
-	ParallelOK  int     `json:"parallel_ok"`
-	ParallelTot int     `json:"parallel_total"`
-	KeepaliveOK bool    `json:"keepalive_5s_ok"`
-	Error       string  `json:"error,omitempty"`
-}
-
-// RunDiagnosticSelfTest exercises Helix v7.5, AnyTLS v2, and NetGuise-Huma v2 (+ optional UDP in full_carriers builds).
-func (e *ClientEngine) RunDiagnosticSelfTest(cfg Config) []CarrierTestResult {
-	e.mu.Lock()
-	parent := e.runCtx
-	e.mu.Unlock()
-	if parent == nil {
-		parent = context.Background()
-	}
-	return e.RunDiagnosticSelfTestContext(parent, cfg)
-}
-
-// RunDiagnosticSelfTestContext runs the carrier diagnostic matrix bound to parent ctx (M-24).
-func (e *ClientEngine) RunDiagnosticSelfTestContext(parent context.Context, cfg Config) []CarrierTestResult {
-	if parent == nil {
-		parent = context.Background()
-	}
-	e.Logf("Diag Self-Test: starting carrier matrix (Helix v7.6 / AnyTLS v2 / NetGuise-Huma v2)...")
-	results := make([]CarrierTestResult, 0, 3)
-
-	fetchTLS := func(open func() (io.ReadWriteCloser, error), host string) (bool, float64, error) {
-		if parent.Err() != nil {
-			return false, 0, parent.Err()
-		}
-		t0 := time.Now()
-		st, err := open()
-		if err != nil {
-			return false, float64(time.Since(t0).Milliseconds()), err
-		}
-		defer st.Close()
-		stopParent := context.AfterFunc(parent, func() { _ = st.Close() })
-		defer stopParent()
-		wd := time.AfterFunc(15*time.Second, func() { _ = st.Close() })
-		defer wd.Stop()
-		err = WriteConnectHeader(st, host+":443")
-		if err == nil {
-			err = ReadConnectReply(st)
-		}
-		if err != nil {
-			return false, float64(time.Since(t0).Milliseconds()), err
-		}
-		// AUD-35: enforce real system certificate verification for external HTTPS test targets.
-		tc := tls.Client(rwcConn{st}, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
-		_ = tc.SetDeadline(time.Now().Add(12 * time.Second))
-		if err := tc.Handshake(); err != nil {
-			return false, float64(time.Since(t0).Milliseconds()), err
-		}
-		_, _ = fmt.Fprintf(tc, "GET / HTTP/1.1\r\nHost: %s\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n", host)
-		buf := make([]byte, 512)
-		n, err := tc.Read(buf)
-		_ = tc.Close()
-		ms := float64(time.Since(t0).Milliseconds())
-		if n > 0 && bytes.HasPrefix(buf[:n], []byte("HTTP/")) {
-			return true, ms, nil
-		}
-		if err == nil {
-			err = fmt.Errorf("non-HTTP response (%d bytes)", n)
-		}
-		return false, ms, err
-	}
-
-	// CODE-P1-07: Validate ServerStaticPub and ServerCertPin fail-closed before running any carrier test.
-	spubBytes, _, pinErr := validateServerPins(cfg)
-	rOpts, optErr := e.buildRealityDialOptions(cfg)
-	if pinErr != nil {
-		optErr = pinErr
-	}
-
-	// 1. Aether-Helix v7.5
-	{
-		res := CarrierTestResult{Carrier: "helix", ParallelTot: 3}
-		t0 := time.Now()
-		var hs *conflux.Session
-		var err error
-		if optErr != nil {
-			err = optErr
-		} else if parent.Err() != nil {
-			err = parent.Err()
-		} else {
-			testMP := conflux.DefaultMultiPathConfig()
-			testMP.StealthProfile = NormalizeStealthProfile(cfg.StealthProfile)
-			hs, err = conflux.NewClientSessionWithConfig(cfg.PSK, helix_crypto.Options{
-				ServerStaticPub:          spubBytes,
-				RequireExplicitServerKey: strings.TrimSpace(cfg.ServerStaticPub) != "",
-				StealthProfile:           NormalizeStealthProfile(cfg.StealthProfile),
-			}, testMP, func() (io.ReadWriteCloser, string, error) {
-				return e.dialHelixLeg(cfg, "direct")
-			})
-		}
-		res.ConnectMs = float64(time.Since(t0).Milliseconds())
-		if err != nil {
-			res.Error = err.Error()
-		} else {
-			res.ConnectOK = true
-			fetchZeroRTT := func(host string) (bool, float64, error) {
-				if parent.Err() != nil {
-					return false, 0, parent.Err()
-				}
-				t1 := time.Now()
-				st, oerr := hs.OpenStreamWithTarget(host + ":443")
-				if oerr != nil {
-					return false, float64(time.Since(t1).Milliseconds()), oerr
-				}
-				defer st.Close()
-				stopParent := context.AfterFunc(parent, func() { _ = st.Close() })
-				defer stopParent()
-				wd := time.AfterFunc(15*time.Second, func() { _ = st.Close() })
-				defer wd.Stop()
-				tc := tls.Client(rwcConn{st}, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
-				if err := tc.Handshake(); err != nil {
-					return false, float64(time.Since(t1).Milliseconds()), err
-				}
-				_, _ = fmt.Fprintf(tc, "GET / HTTP/1.1\r\nHost: %s\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n", host)
-				buf := make([]byte, 512)
-				n, rerr := tc.Read(buf)
-				_ = tc.Close()
-				ms := float64(time.Since(t1).Milliseconds())
-				if n > 0 && bytes.HasPrefix(buf[:n], []byte("HTTP/")) {
-					return true, ms, nil
-				}
-				if rerr == nil {
-					rerr = fmt.Errorf("non-HTTP response (%d bytes)", n)
-				}
-				return false, ms, rerr
-			}
-			var e1, e2 error
-			res.ExampleOK, res.ExampleMs, e1 = fetchZeroRTT("example.com")
-			res.InstagramOK, res.InstagramMs, e2 = fetchZeroRTT("www.instagram.com")
-			var wg sync.WaitGroup
-			var okCnt atomic.Int32
-			for i := 0; i < 3; i++ {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					if ok, _, _ := fetchZeroRTT("example.com"); ok {
-						okCnt.Add(1)
-					}
-				}()
-			}
-			wg.Wait()
-			res.ParallelOK = int(okCnt.Load())
-			res.KeepaliveOK, _, _ = fetchZeroRTT("example.com")
-			if e1 != nil {
-				res.Error = "example: " + e1.Error()
-			} else if e2 != nil {
-				res.Error = "instagram: " + e2.Error()
-			}
-			_ = hs.Close()
-		}
-		results = append(results, res)
-	}
-
-	// 2. AnyTLS v2
-	{
-		res := CarrierTestResult{Carrier: "anytls", ParallelTot: 3}
-		if optErr != nil {
-			res.Error = optErr.Error()
-		} else if parent.Err() != nil {
-			res.Error = parent.Err().Error()
-		} else {
-			pool := anytls_tcp.NewClientPoolWithOptions(fmt.Sprintf("%s:%d", cfg.ServerHost, cfg.TCPPort), cfg.SNI, cfg.PSK, anytls_tcp.PoolOptions{
-				RealityOpts:    rOpts,
-				EnableIdlePool: false,
-			})
-			open := func() (io.ReadWriteCloser, error) { return pool.OpenStream(parent) }
-			var e1, e2 error
-			res.ExampleOK, res.ExampleMs, e1 = fetchTLS(open, "example.com")
-			res.ConnectOK = res.ExampleOK
-			res.ConnectMs = res.ExampleMs
-			res.InstagramOK, res.InstagramMs, e2 = fetchTLS(open, "www.instagram.com")
-			var wg sync.WaitGroup
-			var okCnt atomic.Int32
-			for i := 0; i < 3; i++ {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					if ok, _, _ := fetchTLS(open, "example.com"); ok {
-						okCnt.Add(1)
-					}
-				}()
-			}
-			wg.Wait()
-			res.ParallelOK = int(okCnt.Load())
-			res.KeepaliveOK, _, _ = fetchTLS(open, "example.com")
-			if e1 != nil {
-				res.Error = "example: " + e1.Error()
-			} else if e2 != nil {
-				res.Error = "instagram: " + e2.Error()
-			}
-			pool.Close()
-		}
-		results = append(results, res)
-	}
-
-	// 3. NetGuise-Huma v2 (AUD-33: real parallel check instead of hardcoded ParallelOK=3)
-	{
-		res := CarrierTestResult{Carrier: "huma", ParallelTot: 3}
-		if optErr != nil {
-			res.Error = optErr.Error()
-		} else {
-			open := func() (io.ReadWriteCloser, error) {
-				return netguise_huma.DialWithOptions(fmt.Sprintf("%s:%d", cfg.ServerHost, cfg.TCPPort), cfg.SNI, cfg.PSK, netguise_huma.ClientOptions{
-					RealityOpts: rOpts,
-				}), nil
-			}
-			var e1, e2 error
-			res.ExampleOK, res.ExampleMs, e1 = fetchTLS(open, "example.com")
-			res.ConnectOK = res.ExampleOK
-			res.ConnectMs = res.ExampleMs
-			res.InstagramOK, res.InstagramMs, e2 = fetchTLS(open, "www.instagram.com")
-			var wg sync.WaitGroup
-			var okCnt atomic.Int32
-			for i := 0; i < 3; i++ {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					if ok, _, _ := fetchTLS(open, "example.com"); ok {
-						okCnt.Add(1)
-					}
-				}()
-			}
-			wg.Wait()
-			res.ParallelOK = int(okCnt.Load())
-			res.KeepaliveOK, _, _ = fetchTLS(open, "example.com")
-			if e1 != nil {
-				res.Error = "example: " + e1.Error()
-			} else if e2 != nil {
-				res.Error = "instagram: " + e2.Error()
-			}
-		}
-		results = append(results, res)
-	}
-
-	results = append(results, e.optSelfTest(cfg, fetchTLS)...)
-	e.Logf("Diag Self-Test finished across %d carriers", len(results))
-	return results
-}
-
-type rwcConn struct{ io.ReadWriteCloser }
-
-func (rwcConn) LocalAddr() net.Addr                { return &net.TCPAddr{} }
-func (rwcConn) RemoteAddr() net.Addr               { return &net.TCPAddr{} }
-func (rwcConn) SetDeadline(t time.Time) error      { return nil }
-func (rwcConn) SetReadDeadline(t time.Time) error  { return nil }
-func (rwcConn) SetWriteDeadline(t time.Time) error { return nil }
-
-// Bridge dials `target` through the active Aether carrier (or directly if matched by Split Tunneling)
-// and splices it bidirectionally with `local`, updating live TX/RX/ActiveConns counters (used by Android TUN stack).
-func (e *ClientEngine) Bridge(local io.ReadWriteCloser, target string) {
-	defer local.Close()
-	e.mu.Lock()
-	runCtx := e.runCtx
-	e.mu.Unlock()
-	if runCtx == nil {
-		runCtx = context.Background()
-	}
-	remote, err := e.DialTargetContext(runCtx, target)
-	if err != nil {
-		return
-	}
-	defer remote.Close()
-	e.activeConns.Add(1)
-	defer e.activeConns.Add(-1)
-	pipeBidirectionalContext(runCtx, local, remote, &e.txBytes, &e.rxBytes)
-}
-
-// BridgeDirect dials `target` directly (bypassing the Helix tunnel) and splices it bidirectionally with `local`
-// (used by Android TUN when DNS-IP or TLS-SNI Split Tunneling selects direct bypass).
-func (e *ClientEngine) BridgeDirect(local io.ReadWriteCloser, target string) {
-	defer local.Close()
-	e.mu.Lock()
-	runCtx := e.runCtx
-	e.mu.Unlock()
-	if runCtx == nil {
-		runCtx = context.Background()
-	}
-	e.totalConns.Add(1)
-	remote, err := e.DialDirectContext(runCtx, target)
-	if err != nil {
-		return
-	}
-	defer remote.Close()
-	e.activeConns.Add(1)
-	defer e.activeConns.Add(-1)
-	pipeBidirectionalContext(runCtx, local, remote, &e.txBytes, &e.rxBytes)
 }

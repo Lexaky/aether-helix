@@ -49,11 +49,12 @@ public class MainActivity extends Activity {
     public static final String EXTRA_AUTO_CONNECT = "com.aether.vpn.AUTO_CONNECT";
     private static final int REQ_VPN = 4201;
     private static final int REQ_NOTIF = 4202;
+    private static final int REQ_QR_SCAN = 4203;
     private static final String DEFAULT_SNI = "github.com";
 
     private static final String[] CARRIER_KEYS = {"auto", "mail", "helix", "anytls", "obscura", "huma", "masque"};
     private static final String[] CARRIER_LABELS = {
-            "AUTO — Aether-Helix v8.2.7 (HLXA PQ-FS + R5 Chain + R7 Sub + R8 Parity)",
+            "AUTO — Aether-Helix v8.3.0 (HLXA PQ-FS + R5 Chain + R7 Sub + R8 Parity)",
             "MAIL — БС-Почта (белые списки через черновики IMAP: Яндекс / Rambler / Mail.ru)",
             "HELIX — v7.5 Direct + H2Connect + Cronet + MultiPath + cmdDATAGRAM",
             "ANYTLS — AnyTLS v2 (Reality Chrome 133+ + PaddingScheme)",
@@ -91,8 +92,8 @@ public class MainActivity extends Activity {
             AetherConfigStore.STEALTH_DAITA_MAX
     };
     private static final String[] STEALTH_LABELS = {
-            "Balanced — ≤15% BWO, 0 мс задержка (рекомендовано)",
-            "DAITA-Max — Maybenot-v2 + SAC (~2.2× BWO, макс. анти-ML)"
+            "Balanced — ~11% BWO, 0 мс задержка, B2 уменьш. ACK (рекомендовано)",
+            "DAITA-Max (эксперимент/устар., +188% трафика без доказанной защиты от ML)"
     };
 
     private static final String[] DESYNC_KEYS = {
@@ -106,8 +107,8 @@ public class MainActivity extends Activity {
             "TLSRec — 2-record сплит внутри SNI"
     };
 
-    private TextView tvStatusBadge, tvCarrierBadge, tvStats, tvProbeResult, tvLogs;
-    private Button btnConnect, btnProbe, btnMailProbe, btnQuickTile, btnBattery;
+    private TextView tvStatusBadge, tvCarrierBadge, tvStats, tvNoticeBanner, tvProbeResult, tvLogs;
+    private Button btnConnect, btnProbe, btnMailProbe, btnQuickTile, btnBattery, btnKillSwitch;
     private EditText etUri, etHost, etTcpPort, etQuicPort, etRtcPort, etPsk, etSni, etQuicSni, etVideoPpf;
     private EditText etServerStaticPub, etCertPin;
     private EditText etMailUser, etMailPass, etMailImapAddr, etMailFolder, etMailChannel;
@@ -185,18 +186,36 @@ public class MainActivity extends Activity {
         buildUi();
         loadSavedConfig();
         // AUD-28: Cronet HttpEngine is initialized exclusively inside :vpn AetherVpnService, never in UI!
-        handleAutoConnectIntent(getIntent());
+        handleIncomingIntent(getIntent());
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        handleAutoConnectIntent(intent);
+        handleIncomingIntent(intent);
     }
 
-    private void handleAutoConnectIntent(Intent intent) {
-        if (intent != null && intent.getBooleanExtra(EXTRA_AUTO_CONNECT, false)) {
+    private void handleIncomingIntent(Intent intent) {
+        if (intent == null) return;
+        String action = intent.getAction();
+        String incoming = null;
+        if (Intent.ACTION_VIEW.equals(action) && intent.getData() != null) {
+            incoming = VpnLifecycleController.extractAetherUri(intent.getDataString());
+        } else if (Intent.ACTION_SEND.equals(action)) {
+            incoming = VpnLifecycleController.extractAetherUri(intent.getStringExtra(Intent.EXTRA_TEXT));
+        }
+        if (incoming != null && !incoming.isEmpty()) {
+            final String extracted = incoming;
+            intent.setAction(null);
+            intent.setData(null);
+            uiHandler.postDelayed(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                etUri.setText(extracted);
+                onImportUri();
+            }, 200);
+        }
+        if (intent.getBooleanExtra(EXTRA_AUTO_CONNECT, false)) {
             intent.removeExtra(EXTRA_AUTO_CONNECT);
             uiHandler.postDelayed(() -> {
                 if (!currentlyRunning) onToggleConnect();
@@ -277,7 +296,7 @@ public class MainActivity extends Activity {
 
         // Title header
         TextView title = new TextView(this);
-        title.setText("Aether-Helix v8.2.7");
+        title.setText("Aether-Helix v8.3.0");
         title.setTextColor(Color.parseColor("#F8FAFC"));
         title.setTextSize(22);
         title.setTypeface(Typeface.DEFAULT_BOLD);
@@ -326,51 +345,79 @@ public class MainActivity extends Activity {
         tvStats.setPadding(0, dp(10), 0, dp(12));
         statusCard.addView(tvStats);
 
+        // §7.1 plain-language diagnostic reason & §6.4 notice-only signed update banner
+        tvNoticeBanner = new TextView(this);
+        tvNoticeBanner.setTextColor(Color.parseColor("#FDE68A"));
+        tvNoticeBanner.setTextSize(12);
+        tvNoticeBanner.setPadding(dp(10), dp(8), dp(10), dp(8));
+        tvNoticeBanner.setBackground(cardBg(Color.parseColor("#1E293B"), 8, Color.parseColor("#475569")));
+        LinearLayout.LayoutParams nbLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        nbLp.bottomMargin = dp(10);
+        tvNoticeBanner.setLayoutParams(nbLp);
+        tvNoticeBanner.setVisibility(View.GONE);
+        statusCard.addView(tvNoticeBanner);
+
         btnConnect = makeButton("ПОДКЛЮЧИТЬ VPN", "#0D9488", "#FFFFFF");
         btnConnect.setOnClickListener(v -> onToggleConnect());
         statusCard.addView(btnConnect);
 
-        // Quick Settings Tile + Background Battery Unrestriction buttons
+        // Quick Settings Tile + Background Battery Unrestriction + Always-On Kill Switch (§7.3)
         LinearLayout quickRow = new LinearLayout(this);
         quickRow.setOrientation(LinearLayout.HORIZONTAL);
-        btnQuickTile = makeButton("Плитка в шторку", "#1E293B", "#E2E8F0");
+        btnQuickTile = makeButton("Плитка", "#1E293B", "#E2E8F0");
         btnBattery = makeButton("Фон: Батарея", "#1E293B", "#FCD34D");
+        btnKillSwitch = makeButton("Kill Switch", "#1E293B", "#7DD3FC");
         LinearLayout.LayoutParams qLp1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         qLp1.topMargin = dp(8);
-        qLp1.rightMargin = dp(5);
+        qLp1.rightMargin = dp(4);
         btnQuickTile.setLayoutParams(qLp1);
-        LinearLayout.LayoutParams qLp2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        LinearLayout.LayoutParams qLp2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.25f);
         qLp2.topMargin = dp(8);
-        qLp2.leftMargin = dp(5);
+        qLp2.leftMargin = dp(4);
+        qLp2.rightMargin = dp(4);
         btnBattery.setLayoutParams(qLp2);
+        LinearLayout.LayoutParams qLp3 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        qLp3.topMargin = dp(8);
+        qLp3.leftMargin = dp(4);
+        btnKillSwitch.setLayoutParams(qLp3);
         btnQuickTile.setOnClickListener(v -> onAddQuickTile());
         btnBattery.setOnClickListener(v -> onRequestIgnoreBattery());
+        btnKillSwitch.setOnClickListener(v -> onOpenVpnKillSwitchSettings());
         quickRow.addView(btnQuickTile);
         quickRow.addView(btnBattery);
+        quickRow.addView(btnKillSwitch);
         statusCard.addView(quickRow);
         root.addView(statusCard);
 
-        // URI Import/Export Card
+        // URI Import/Export Card (§7.5 QR deep-link & scanner support)
         LinearLayout uriCard = makeCard();
-        uriCard.addView(makeSectionLabel("Быстрый импорт / экспорт aether://"));
-        etUri = makeInput("Вставьте aether://... URI с сервера", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        uriCard.addView(makeSectionLabel("Быстрый импорт / QR / экспорт aether://"));
+        etUri = makeInput("Вставьте aether://... URI с сервера или отсканируйте QR", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         uriCard.addView(etUri);
 
         LinearLayout uriBtns = new LinearLayout(this);
         uriBtns.setOrientation(LinearLayout.HORIZONTAL);
         Button btnImport = makeButton("Импорт URI", "#1E40AF", "#FFFFFF");
-        Button btnCopy = makeButton("Копировать URI", "#334155", "#E2E8F0");
-        LinearLayout.LayoutParams half = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        Button btnQr = makeButton("QR-код", "#0F766E", "#FFFFFF");
+        Button btnCopy = makeButton("Копировать", "#334155", "#E2E8F0");
+        LinearLayout.LayoutParams half = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f);
         half.topMargin = dp(8);
-        half.rightMargin = dp(6);
+        half.rightMargin = dp(4);
         btnImport.setLayoutParams(half);
+        LinearLayout.LayoutParams halfQr = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f);
+        halfQr.topMargin = dp(8);
+        halfQr.leftMargin = dp(4);
+        halfQr.rightMargin = dp(4);
+        btnQr.setLayoutParams(halfQr);
         LinearLayout.LayoutParams half2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         half2.topMargin = dp(8);
-        half2.leftMargin = dp(6);
+        half2.leftMargin = dp(4);
         btnCopy.setLayoutParams(half2);
         btnImport.setOnClickListener(v -> onImportUri());
+        btnQr.setOnClickListener(v -> onScanQrCode());
         btnCopy.setOnClickListener(v -> onCopyUri());
         uriBtns.addView(btnImport);
+        uriBtns.addView(btnQr);
         uriBtns.addView(btnCopy);
         uriCard.addView(uriBtns);
         root.addView(uriCard);
@@ -989,6 +1036,33 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void onOpenVpnKillSwitchSettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_VPN_SETTINGS));
+            Toast.makeText(
+                    this,
+                    "Откройте шестерёнку у «Aether Stealth» → включите «Постоянная VPN» и «Блокировать подключения без VPN»",
+                    Toast.LENGTH_LONG
+            ).show();
+        } catch (Exception e) {
+            Toast.makeText(this, "Откройте Настройки → Сеть и интернет → VPN → Aether Stealth → Постоянная VPN", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void onScanQrCode() {
+        try {
+            Intent scan = new Intent("com.google.zxing.client.android.SCAN");
+            scan.putExtra("SCAN_MODE", "QR_CODE_MODE");
+            startActivityForResult(scan, REQ_QR_SCAN);
+            return;
+        } catch (Exception ignored) {}
+        Toast.makeText(
+                this,
+                "Наведите обычную камеру телефона на QR-код с aether:// — ссылка откроется и импортируется прямо в Aether",
+                Toast.LENGTH_LONG
+        ).show();
+    }
+
     private void onRequestIgnoreBattery() {
         PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
         if (pm != null && pm.isIgnoringBatteryOptimizations(getPackageName())) {
@@ -1322,6 +1396,17 @@ public class MainActivity extends Activity {
         if (req == REQ_VPN && res == RESULT_OK && pendingConnectAfterVpn) {
             pendingConnectAfterVpn = false;
             launchVpnService();
+            return;
+        }
+        if (req == REQ_QR_SCAN && res == RESULT_OK && data != null) {
+            String raw = data.getStringExtra("SCAN_RESULT");
+            String uri = VpnLifecycleController.extractAetherUri(raw);
+            if (uri != null) {
+                etUri.setText(uri);
+                onImportUri();
+            } else {
+                Toast.makeText(this, "В QR-коде не найден aether:// URI", Toast.LENGTH_LONG).show();
+            }
         }
     }
 
@@ -1439,6 +1524,29 @@ public class MainActivity extends Activity {
                 cronetReady ? " | Cronet" : "",
                 telLine
         ));
+
+        String connectReason = st.optString("last_connect_reason", "").trim();
+        String updateNotice = st.optString("update_notice", "").trim();
+        if (tvNoticeBanner != null) {
+            if (!running && !connectReason.isEmpty()) {
+                tvNoticeBanner.setText("Диагностика: " + connectReason);
+                tvNoticeBanner.setTextColor(Color.parseColor("#FDE68A"));
+                tvNoticeBanner.setBackground(cardBg(Color.parseColor("#451A03"), 8, Color.parseColor("#B45309")));
+                tvNoticeBanner.setVisibility(View.VISIBLE);
+            } else if (!updateNotice.isEmpty()) {
+                tvNoticeBanner.setText(updateNotice);
+                tvNoticeBanner.setTextColor(Color.parseColor("#BAE6FD"));
+                tvNoticeBanner.setBackground(cardBg(Color.parseColor("#082F49"), 8, Color.parseColor("#0284C7")));
+                tvNoticeBanner.setVisibility(View.VISIBLE);
+            } else if (!running && lastErr != null && !lastErr.isEmpty()) {
+                tvNoticeBanner.setText("Ошибка: " + lastErr);
+                tvNoticeBanner.setTextColor(Color.parseColor("#FCA5A5"));
+                tvNoticeBanner.setBackground(cardBg(Color.parseColor("#450A0A"), 8, Color.parseColor("#991B1B")));
+                tvNoticeBanner.setVisibility(View.VISIBLE);
+            } else {
+                tvNoticeBanner.setVisibility(View.GONE);
+            }
+        }
 
         JSONArray logs = st.optJSONArray("logs");
         if (logs != null && logs.length() > 0) {

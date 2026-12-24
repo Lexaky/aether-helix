@@ -40,6 +40,12 @@ from sklearn.preprocessing import StandardScaler
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
+from controls import (  # noqa: E402
+    base_rate_adjusted_precision,
+    honest_tpr_at_fpr,
+    reproducibility_metadata,
+    run_negative_controls_suite,
+)
 from analyze_dpi import (  # noqa: E402
     FEATURE_NAMES_A,
     FEATURE_NAMES_B_EXTRA,
@@ -303,8 +309,12 @@ def eval_explicit_split(train_pos, train_neg, test_pos, test_neg, regime="A", sp
         clf.fit(X_tr, y_tr)
         probs = clf.predict_proba(X_te)[:, 1]
         m = bootstrap_metrics(y_te, probs)
-        m["precision_at_1_fpr_pct"] = precision_at_fpr(y_te, probs, 0.01)
-        m["precision_at_0_1_fpr_pct"] = precision_at_fpr(y_te, probs, 0.001)
+        m["precision_at_1_fpr_pct"] = (
+            precision_at_fpr(y_te, probs, 0.01) if isinstance(honest_tpr_at_fpr(y_te, probs, 0.01), float) else "insufficient_negatives"
+        )
+        m["precision_at_0_1_fpr_pct"] = (
+            precision_at_fpr(y_te, probs, 0.001) if isinstance(honest_tpr_at_fpr(y_te, probs, 0.001), float) else "insufficient_negatives"
+        )
         out_models[name] = m
         if name == "RandomForest":
             rf_imp = clf.feature_importances_
@@ -314,8 +324,12 @@ def eval_explicit_split(train_pos, train_neg, test_pos, test_neg, regime="A", sp
     X_seq_te = np.stack([extract_cnn_sequence(f, 128, use_timing=use_timing) for f in te_flows], axis=0)
     cnn_probs = train_eval_cnn_split(X_seq_tr, y_tr, X_seq_te, epochs=18)
     m_cnn = bootstrap_metrics(y_te, cnn_probs)
-    m_cnn["precision_at_1_fpr_pct"] = precision_at_fpr(y_te, cnn_probs, 0.01)
-    m_cnn["precision_at_0_1_fpr_pct"] = precision_at_fpr(y_te, cnn_probs, 0.001)
+    m_cnn["precision_at_1_fpr_pct"] = (
+        precision_at_fpr(y_te, cnn_probs, 0.01) if isinstance(honest_tpr_at_fpr(y_te, cnn_probs, 0.01), float) else "insufficient_negatives"
+    )
+    m_cnn["precision_at_0_1_fpr_pct"] = (
+        precision_at_fpr(y_te, cnn_probs, 0.001) if isinstance(honest_tpr_at_fpr(y_te, cnn_probs, 0.001), float) else "insufficient_negatives"
+    )
     out_models["1D-CNN"] = m_cnn
 
     # Shortcut / leaky feature ranking strictly on held-out test set
@@ -408,7 +422,14 @@ def evaluate_stage3_splits(traces):
             for reg in ("A", "B")
         }
 
-    # Honest Tier-2 verdict across all evaluated splits
+    # §A1 Mandatory Negative Controls Gate: A/A + shuffled labels + B/B benign-source separation!
+    benign_by_src = defaultdict(list)
+    for f in benign:
+        benign_by_src[f.get("meta", {}).get("label", "benign")].append(f)
+    neg_controls = run_negative_controls_suite(helix_client if helix_client else helix, benign_by_src, regime="A", seed=SEED)
+    report["negative_controls"] = neg_controls
+
+    # Honest Tier-2 verdict across all evaluated splits (suppressed if controls flag confounded / invalid_pipeline!)
     worst_auc = 0.0
     any_eval = False
     for group in (report["cross_day"], report["cross_day_client_only"]):
@@ -425,11 +446,24 @@ def evaluate_stage3_splits(traces):
                     for m in v["models"].values():
                         worst_auc = max(worst_auc, float(m.get("roc_auc", 0.0)))
 
-    report["tier2_open_world_verdict"] = {
-        "evaluated": any_eval,
-        "worst_heldout_auc": round(worst_auc, 4) if any_eval else None,
-        "anti_ml_claim_supported": bool(any_eval and worst_auc < 0.65),
-    }
+    gate_status = neg_controls["gate_status"]
+    if gate_status != "valid":
+        report["tier2_open_world_verdict"] = {
+            "status": gate_status,
+            "verdict_suppressed": True,
+            "reason": "Negative control failed (collection-origin confounding or pipeline bias); do not interpret field AUC as an estimate of Helix distinguishability.",
+            "evaluated": any_eval,
+            "worst_heldout_auc_unadjusted": round(worst_auc, 4) if any_eval else None,
+            "anti_ml_claim_supported": False,
+        }
+    else:
+        report["tier2_open_world_verdict"] = {
+            "status": "valid",
+            "verdict_suppressed": False,
+            "evaluated": any_eval,
+            "worst_heldout_auc": round(worst_auc, 4) if any_eval else None,
+            "anti_ml_claim_supported": bool(any_eval and worst_auc < 0.65),
+        }
     return report
 
 
@@ -444,7 +478,12 @@ def main():
     ml_eval = evaluate_stage3_splits(traces)
 
     report = {
-        "schema_version": "r0-field-v8.2.2",
+        "schema_version": "r0-field-v8.3.0",
+        "reproducibility": reproducibility_metadata(
+            [m["file"] for m in manifest],
+            shipped_config={"outer_pq_default": False, "telemetry_default_off": True},
+            seed=SEED,
+        ),
         "hygiene": {
             "files_loaded": len(manifest),
             "traces_deduped": len(traces),

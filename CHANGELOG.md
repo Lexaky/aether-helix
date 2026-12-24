@@ -2,6 +2,36 @@
 
 All notable changes to Aether-Helix are documented in this file.
 
+## [8.3.0] - 2026-12-25
+
+### Added — Adaptive Censorship Evasion & Reproducible Evaluation (V2 Directions A, C)
+- **DPI Negative Controls & Honest FPR Reporting (`A1`, `A2`, `A4`):** added `tools/dpi_adversary/controls.py`, `tools/dpi_adversary/test_controls.py`, and `tools/dpi_adversary/requirements.lock`. Every ML evaluation now gates on B/B negative controls, A/A split sanity, label-shuffle control, group-disjoint CV (`pair_id`/`session_id`/`site`/`day_utc`), explicit TLS-state handshake boundaries, and Rule-of-Three minimum-sample enforcement (`insufficient_negatives` when `n_neg < 3 / alpha`). Re-checking Stage-3 field logs proved `benign_direct` vs `benign_open_world` B/B `AUC = 1.0000` (`gate_status: "confounded"`), invalidating un-paired field ML claims.
+- **Paired Interleaved Capture (`A3`):** added `tools/dpi_adversary/capture/paired.go` (`-mode=paired`) capturing Direct HTTP/2 and Reality-backed Helix against the exact same local TLS 1.3 + HTTP/2 server in randomized pair order with build-tag-only ablation toggles (`//go:build ablation`).
+- **Reusable 11-Scenario Censor Emulator (`C3`):** extracted `pkg/aether/censoremu` adding probabilistic loss (`DropProb`), time-of-day blocks (`BlockHoursUTC`), `(SNI, IP)` blocks (`BlockSNIIP`), 2nd-segment ClientHello drops, mid-session rule swaps, and 6 held-out censor scenarios.
+- **Local Dial Decision Log (`C1`), Persistent Per-Network Profiles (`C2`), and Opt-In Contextual Bandit (`C4`):**
+  - Opt-in local `0600` JSONL dial telemetry (`-dial-log`, OFF by default) logging structured `DialArm` / `DialDecisionRecord` including 60s early-drop follow-ups (`pkg/aether/core/dial_log.go`).
+  - Atomic `0600` persistence of salted `netProfiles` (`AttachStore`, 32-entry LRU, 24h TTL) across restarts on Windows (`aether-net-profiles.json`) and Android (`-net-profiles` in `getNoBackupFilesDir()`).
+  - Opt-in hierarchical discounted Beta Thompson-sampling `DialBandit` (`-dial-bandit=off|shadow|active`, default `off`, `pkg/aether/core/dial_bandit.go`). On 6 held-out censor scenarios (`docs/research/experiments/C4-2026-12-25.md`): `100.0%` success, extra dial attempts `-75.7%` vs `DialPolicy` (`1.033` vs `1.136`), p95 TTFB `-27.8%` (`130 ms` vs `180 ms`), cooled SNIs `-78.3%` (`5` vs `23`).
+
+### Changed — Empirically Driven Transport Simplification & Olympus RL-CC Parity (V2 Directions B, D)
+- **Deleted untraceable SAC morpher (`B4`):** 888-flow paired ablation (`docs/research/experiments/B1-B4-2026-12-25.md`) showed `sac_const` matched/beat `balanced` (`client_share_auc 0.8511` vs `0.8594`, `404.3` vs `409.1 recs/MB`, identical `~11.9%` BWO). Removed `pkg/aether/morph/sac_policy.go` and `pkg/aether/morph/sac_weights.go` (-21.3 KB weights + 140 B/stream scratch).
+- **Shipped B2 ACK/Control Record Reduction (`B2`):** reduced outer TLS records by `-18.3%` (`409.1 -> 334.3 recs/MB`) and bulk-download `c2s` record share by `-32.6%` (`0.2796 -> 0.1885`) at `+0.73%` p95 latency (`docs/research/experiments/B2-2026-12-25.md`).
+- **Honest B3 stop rule:** declined B3 anti-ML morphing because post-handshake `client_share_auc = 0.7897` (`> 0.65`) and `dir_only_auc = 1.0000` remain linearly distinguishable; marked `daita-max` (`+188.6%` BWO) experimental/deprecated in Windows TUI and Android UI (`§8.3`).
+- **Olympus RL-CC Go <-> Python Parity (`D`):** unified `burst_score` and canonical `DeliveryRatio = (1 - loss) / (1 + fecOH)` between `pkg/aether/udpsidecar/bulk_stream.go` and `tools/rlcc_train/train_olympus.py`, locked by 8 shared golden vectors (`tools/rlcc_train/golden_vectors.json`, `TestOlympusSharedGoldenVectors`).
+
+### Added — UX, Fail-Closed Strict Mode, Key Rotation & Engineering Hygiene (Plan §4.6, §6.4, §7.1–§7.6, §8.1–§8.4, V2 Direction E)
+- **Plain-language diagnostics (`§7.1`):** `core.ExplainConnectError` surfaced in `EngineStatus.LastConnectReason`, Windows TUI, and Android status banner.
+- **Zero-downtime server static key rotation & signed update notices (`§7.6`, `§6.4`):** backward-compatible `omitempty` `ServerManifest` fields (`next_spub`, `next_key_grace`, `latest_version`, `release_url` strictly `https://`), dual-key Reality + Helix server acceptance via `-prev-server-seed`, and notice-only update banner in TUI/Android (never auto-executes downloads).
+- **Fail-closed Kill Switch / Strict Mode (`E2`, `§7.2`, `§7.3`):** Windows `StrictMode` fails closed (`ErrStrictModeWFPFailed`) instead of downgrading when WFP `StrictRoute` fails; Android adds a direct Always-On VPN / Kill Switch settings shortcut button.
+- **QR / Deep-link import (`§7.5`):** Android `MainActivity` registers `aether://` & `aether-pool://` `ACTION_VIEW` + `ACTION_SEND` deep links and adds a QR scanner shortcut button.
+- **Hardened 1-command Linux installer (`§7.4`, `§4.6`):** added `tools/install_server.sh` (unprivileged `aether` user, `CAP_NET_BIND_SERVICE`, `NoNewPrivileges`, `ProtectSystem=strict`, `0600` config/users, `systemd` unit).
+- **Code health & test coverage (`E3`, `E4`, `E5`, `§8.1`):**
+  - `cmd/aether-server` test coverage increased from `16.1%` to `74.7%`.
+  - Split `pkg/aether/core/engine.go` (3,199 lines) into 4 cohesive files (`engine.go`, `engine_dial.go`, `engine_streams.go`, `engine_diag.go`) and `pkg/aether/core/server.go` (1,487 lines) into 4 cohesive files (`server.go`, `server_config.go`, `server_listeners.go`, `server_lifecycle.go`).
+  - Extracted pure-Java `VpnLifecycleController` + standalone JVM unit test suite (`android/test/com/aether/vpn/VpnLifecycleControllerTest.java`) wired into `.github/workflows/go-ci.yml` alongside `tools/dpi_adversary/test_controls.py`.
+
+---
+
 ## [8.2.8] - 2026-12-25
 
 ### Fixed — CI, Formal Verification & Supply Chain

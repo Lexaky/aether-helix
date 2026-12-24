@@ -1,6 +1,6 @@
-# Aether-Helix v8.1 Wire Format & Cryptographic Specification
+# Aether-Helix v8.3 Wire Format & Cryptographic Specification
 
-Status: **Draft v8.1.1 (Implementation-Aligned Reference)**  
+Status: **Draft v8.3.0 (Wire-Compatible with v8.1/v8.2)**  
 Canonical implementation: `pkg/aether/helix_crypto`, `pkg/aether/reality`, `pkg/aether/conflux`  
 Deterministic test vectors: [test_vectors.json](test_vectors.json) (verified by `pkg/aether/helix_crypto/spec_vectors_test.go`)
 
@@ -258,7 +258,7 @@ Plaintext (plainLen = 3 + len(payload) + padLen):
   ```
 - **Session Expiry Signal (`opAttachExpired = 0xA5`):** Returned by server when a client attempts to re-attach to an evicted session ID, forcing an immediate clean client session reset.
 - **Signed Server Statement (`CmdManifest = 0x0E`, R5 Hash-Chain + Witness Transparency):**
-  - Ed25519-signed JSON manifest (`Epoch` monotonic anti-rollback, alternate SNI pool, fallback endpoints, optional R4 `(anon_pq_epoch, anon_pq_ek)` epoch-rotated ML-KEM-768 anonymity key, and R5 `prev_hash` 32B BLAKE3 commitment to Epoch `N-1`'s canonical payload).
+  - Ed25519-signed JSON manifest (`Epoch` monotonic anti-rollback, alternate SNI pool, fallback endpoints, optional R4 `(anon_pq_epoch, anon_pq_ek)` epoch-rotated ML-KEM-768 anonymity key, R5 `prev_hash` 32B BLAKE3 commitment to Epoch `N-1`'s canonical payload, and backward-compatible v8.3.0 `omitempty` fields `next_spub` / `next_key_grace` for zero-downtime server static key rotation plus notice-only `latest_version` / `release_url` strictly enforcing `https://`).
   - Payload hash: `ManifestPayloadHash(pay) = BLAKE3_256("helix-manifest-chain-v82:" || pay)`.
   - Optional independent witness co-signatures (`witnesses`, capped at `<= 16`, deduplicated by 32B `WitnessPub`): Ed25519 signature over `"helix-manifest-witness-v82:" || SignerPub(32B) || Payload`.
   - Same-epoch conflicting payload triggers `ErrManifestEquivocation`; broken `prev_hash` triggers `ErrManifestChainBroken`; golden vector: `signed_manifest_chain` in `docs/spec/test_vectors.json`; fuzzed by `FuzzUnmarshalSignedStatement`.

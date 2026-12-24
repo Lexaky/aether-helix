@@ -24,6 +24,9 @@ func main() {
 	tunSock := flag.String("tun-sock", "", "Optional private Unix domain socket path to receive Android VpnService TUN fd via SCM_RIGHTS")
 	cronetSock := flag.String("cronet-sock", "", "Optional private Unix domain socket path for :vpn CronetCarrier bidirectional stream bridge")
 	telemetryDir := flag.String("telemetry-dir", "", "Optional Stage-3 R0 rotating JSONL field telemetry directory")
+	netProfilesPath := flag.String("net-profiles", "", "Optional private 0600 JSON store for C2 local salted per-network dial profiles")
+	dialLogPath := flag.String("dial-log", "", "Optional opt-in C1 local JSONL dial decision log (off by default)")
+	dialBanditMode := flag.String("dial-bandit", "off", "Optional C4 contextual dial bandit mode: off (default) | shadow | active")
 	flag.Parse()
 
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
@@ -39,6 +42,15 @@ func main() {
 
 	engine := core.NewClientEngine()
 	engine.SetLowMemoryMode(true)
+	if np := strings.TrimSpace(*netProfilesPath); np != "" {
+		_ = engine.AttachNetworkProfileStore(np)
+	}
+	if dlp := strings.TrimSpace(*dialLogPath); dlp != "" {
+		if err := engine.SetDialLogPath(dlp); err != nil {
+			log.Printf("[WARN] dial-log init failed (%s): %v", dlp, err)
+		}
+	}
+	engine.SetDialBanditMode(core.NormalizeDialBanditMode(*dialBanditMode))
 	outerDialer := newAndroidOuterDialer()
 	engine.SetOuterDialer(outerDialer.DialContext)
 	if td := strings.TrimSpace(*telemetryDir); td != "" {
@@ -86,6 +98,7 @@ func main() {
 	<-sig
 	tunMgr.Close()
 	engine.Stop()
+	engine.CloseDialLog()
 	engine.CloseTelemetry()
 	_ = srv.Close()
 	_ = ctrlLn.Close()

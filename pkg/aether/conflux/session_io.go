@@ -716,7 +716,7 @@ func (s *Session) dispatchOnePumpFrame(f muxFrame, isP0 bool, bulkDepth int) boo
 	}
 
 	// Step Maybenot-v2 / DAITA v2 machine on dispatched normal data (0 allocs!)
-	if s.cfg.EnableMaybenot && payLen > 0 {
+	if s.cfg.EnableMaybenot && !ablationDisableMaybenot() && payLen > 0 {
 		s.stepMaybenot(MaybenotEventNormalSent, payLen)
 	}
 
@@ -812,12 +812,15 @@ func (s *Session) txLegLoop(al *activeLeg) {
 					continue
 				}
 
+				// B2: Outbound frames always carry peerAck in header -> suppress redundant standalone cmdACK!
 				s.ackDirty.Store(false)
+				s.rxSinceAck.Store(0)
+				s.rxBytesSinceAck.Store(0)
 				payLen := len(f.payload)
 				if f.cmd == cmdDATA || f.cmd == cmdSYNData {
 					sentData = true
 				}
-				earlyFlush := f.earlyFlush && f.cmd != cmdDATAGRAM
+				earlyFlush := f.earlyFlush && f.cmd != cmdDATAGRAM && !ablationCoalesceEarly()
 				decoyPad := int(f.decoyPadSize)
 				var err error
 				if earlyFlush {
@@ -1155,8 +1158,16 @@ func (s *Session) ackTickerLoop() {
 		case <-t.C:
 			t.Reset(tickInt)
 			s.AckTickerWakeups.Add(1)
-			s.emitAckNow()
 			ticks++
+			// B2: Keep fast 15ms timer ACK when an out-of-order gap exists; on clean in-order flows
+			// piggyback ACKs on outbound frames and flush standalone timer ACKs every 90ms (6 ticks)
+			// to cut redundant outer TLS records by ~18% and save mobile battery!
+			s.rxMu.Lock()
+			hasGap := len(s.rxSeen) > 0
+			s.rxMu.Unlock()
+			if hasGap || ticks%6 == 0 {
+				s.emitAckNow()
+			}
 			// CODE-P0-3: Reliable window synchronization without idle wire chatter!
 			// Retries unadvertised credit, syncs after leg loss, and performs bounded follow-ups
 			// (~1.2s after last read -> strictly 0 frames during 30s idle!).
@@ -1429,7 +1440,9 @@ func (s *Session) rxLegLoop(al *activeLeg) {
 			}
 		}
 
-		if s.cfg.EnableMaybenot && len(f.payload) > 0 {
+		// B2.4: Suppress immediate post-server-record cover frames in balanced/adaptive profiles
+		// (only experimental daita-max emits rx-triggered Maybenot cover bursts).
+		if s.cfg.EnableMaybenot && !ablationDisableMaybenot() && s.cfg.StealthProfile == StealthProfileDAITAMax && len(f.payload) > 0 {
 			s.stepMaybenot(MaybenotEventNormalRecv, len(f.payload))
 		}
 
@@ -1471,13 +1484,20 @@ func (s *Session) ingestReceivedFrame(f muxFrame, viaRLNC bool) {
 	if !s.ackDirty.Swap(true) {
 		s.wakeAckLoop()
 	}
-	ackThreshold := int32(16)
 	if hasGap && isNew {
-		ackThreshold = 2 // M-11: prompt SACK feedback when an out-of-order gap exists!
-	}
-	if s.rxSinceAck.Add(1) >= ackThreshold {
-		s.rxSinceAck.Store(0)
-		s.emitAckNow()
+		// M-11 + B2: Keep prompt 2-packet SACK feedback whenever an out-of-order gap exists!
+		if s.rxSinceAck.Add(1) >= 2 {
+			s.rxSinceAck.Store(0)
+			s.rxBytesSinceAck.Store(0)
+			s.emitAckNow()
+		}
+	} else {
+		// B2: Volume-based standalone ACK cadence on clean in-order downloads (256 KiB threshold).
+		if s.rxBytesSinceAck.Add(int64(len(f.payload))) >= 256*1024 {
+			s.rxSinceAck.Store(0)
+			s.rxBytesSinceAck.Store(0)
+			s.emitAckNow()
+		}
 	}
 	if !isNew {
 		f.release()
@@ -1568,7 +1588,7 @@ func (s *Session) deliverFramePerStream(f muxFrame) {
 		}
 
 		st.deliverOrdered(f)
-		if triggerTLSCoverLen > 0 {
+		if triggerTLSCoverLen > 0 && !ablationDisableMaybenot() {
 			s.stepMaybenot(MaybenotEventTLSHandshake, triggerTLSCoverLen)
 		}
 		if shouldAccept {

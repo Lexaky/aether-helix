@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"lukechampine.com/blake3"
@@ -71,9 +73,42 @@ type ServerManifest struct {
 	DirectUDPPort   uint16             `json:"udp_port,omitempty"`
 	XHTTPPath       string             `json:"xhttp_path,omitempty"`
 	Capabilities     []string           `json:"caps,omitempty"`
-	AnonPQEpoch      uint64             `json:"anon_pq_epoch,omitempty"` // R4: active epoch ID for PQ masked-UserID key
-	AnonPQEK         []byte             `json:"anon_pq_ek,omitempty"`    // R4: 1184B ML-KEM-768 encapsulation key (ephemeral, rotated)
-	PrevManifestHash []byte             `json:"prev_hash,omitempty"`     // R5 (Swell ePrint 2026/2924): 32B BLAKE3 hash of previous epoch payload
+	AnonPQEpoch         uint64 `json:"anon_pq_epoch,omitempty"`  // R4: active epoch ID for PQ masked-UserID key
+	AnonPQEK            []byte `json:"anon_pq_ek,omitempty"`     // R4: 1184B ML-KEM-768 encapsulation key (ephemeral, rotated)
+	PrevManifestHash    []byte `json:"prev_hash,omitempty"`      // R5 (Swell ePrint 2026/2924): 32B BLAKE3 hash of previous epoch payload
+	NextServerStaticPub []byte `json:"next_spub,omitempty"`      // §7.6: 32B next X25519 static pubkey advertised before server key rotation
+	NextKeyGraceUntil   int64  `json:"next_key_grace,omitempty"` // §7.6: Unix timestamp until which both old and next static keys are accepted
+	LatestVersion       string `json:"latest_version,omitempty"` // §6.4: signed latest client semver for notice-only update banner
+	ReleaseURL          string `json:"release_url,omitempty"`    // §6.4: signed official https:// release URL (notice-only, never auto-installed)
+}
+
+// CompareSemver compares two dotted semver strings (e.g. "8.3.0" vs "8.2.8"),
+// returning +1 if a > b, -1 if a < b, or 0 if equal.
+func CompareSemver(a, b string) int {
+	parse := func(s string) [3]int {
+		s = strings.TrimPrefix(strings.TrimSpace(s), "v")
+		if idx := strings.IndexAny(s, "-+"); idx >= 0 {
+			s = s[:idx]
+		}
+		parts := strings.Split(s, ".")
+		var out [3]int
+		for i := 0; i < 3 && i < len(parts); i++ {
+			if n, err := strconv.Atoi(parts[i]); err == nil && n >= 0 {
+				out[i] = n
+			}
+		}
+		return out
+	}
+	pa, pb := parse(a), parse(b)
+	for i := 0; i < 3; i++ {
+		if pa[i] > pb[i] {
+			return 1
+		}
+		if pa[i] < pb[i] {
+			return -1
+		}
+	}
+	return 0
 }
 
 // WitnessSignature is an independent Ed25519 transparency co-signature over (SignerPub || Payload) (R5).
@@ -158,6 +193,12 @@ func SignServerManifest(priv ed25519.PrivateKey, m ServerManifest) (*SignedServe
 	}
 	if len(m.PrevManifestHash) != 0 && len(m.PrevManifestHash) != 32 {
 		return nil, ErrManifestChainBroken
+	}
+	if len(m.NextServerStaticPub) != 0 && len(m.NextServerStaticPub) != 32 {
+		return nil, errors.New("helix_crypto: NextServerStaticPub must be 32 bytes")
+	}
+	if m.ReleaseURL != "" && !strings.HasPrefix(m.ReleaseURL, "https://") {
+		return nil, errors.New("helix_crypto: ReleaseURL must use https://")
 	}
 	if m.AnonPQEpoch != 0 || len(m.AnonPQEK) != 0 {
 		if m.AnonPQEpoch == 0 || len(m.AnonPQEK) != mlkem.EncapsulationKeySize768 {
@@ -285,6 +326,12 @@ func VerifySignedManifestChain(
 	}
 	if len(m.PrevManifestHash) != 0 && len(m.PrevManifestHash) != 32 {
 		return ServerManifest{}, zeroHash, ErrManifestChainBroken
+	}
+	if len(m.NextServerStaticPub) != 0 && len(m.NextServerStaticPub) != 32 {
+		return ServerManifest{}, zeroHash, errors.New("helix_crypto: manifest NextServerStaticPub must be 32 bytes")
+	}
+	if m.ReleaseURL != "" && !strings.HasPrefix(m.ReleaseURL, "https://") {
+		return ServerManifest{}, zeroHash, errors.New("helix_crypto: manifest ReleaseURL must use https://")
 	}
 
 	nowUnix := opts.NowUnix

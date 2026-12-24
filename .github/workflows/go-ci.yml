@@ -91,3 +91,31 @@ jobs:
         run: |
           go install golang.org/x/vuln/cmd/govulncheck@latest
           govulncheck ./pkg/... ./cmd/...
+
+  android-java-and-ml-controls:
+    name: Android Java Unit Tests (E4) & DPI Negative Controls (A1/A2)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Run standalone Android VpnLifecycleController unit tests
+        run: |
+          mkdir -p /tmp/aether-java-test
+          javac -encoding UTF-8 -source 11 -target 11 -d /tmp/aether-java-test \
+            android/app/src/com/aether/vpn/VpnLifecycleController.java \
+            android/test/com/aether/vpn/VpnLifecycleControllerTest.java
+          java -ea -cp /tmp/aether-java-test com.aether.vpn.VpnLifecycleControllerTest
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run DPI negative-control & honest-FPR unit tests
+        run: |
+          python3 -m pip install --no-cache-dir numpy scikit-learn
+          python3 tools/dpi_adversary/test_controls.py -v

@@ -9,8 +9,9 @@ import (
 )
 
 func main() {
-	mode := flag.String("mode", "all", "Capture mode: all | handshake | probes | traces")
+	mode := flag.String("mode", "all", "Capture mode: all | handshake | probes | traces | v811_matched | paired | parity")
 	outDir := flag.String("out", filepath.Join("tools", "dpi_adversary", "data"), "Output directory for live wire captures")
+	pairs := flag.Int("pairs", 80, "Pairs per arm in -mode=paired (default 80)")
 	flag.Parse()
 
 	if err := os.MkdirAll(*outDir, 0755); err != nil {
@@ -42,6 +43,10 @@ func main() {
 	case "v811_matched":
 		if err := runV811MatchedCapture(*outDir); err != nil {
 			log.Fatalf("v811_matched capture failed: %v", err)
+		}
+	case "paired":
+		if err := runPairedCapture(*outDir, *pairs); err != nil {
+			log.Fatalf("paired capture failed: %v", err)
 		}
 	case "parity":
 		if err := runV811ParityOnly(*outDir); err != nil {

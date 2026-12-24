@@ -342,7 +342,7 @@ def simulate_packet_channel(
     params=None,
     steps: int = 120,
     dt_sec: float = 0.050,  # 50ms ACK telemetry epoch
-    target_mbps: float = 40.0,
+    target_mbps: float | None = None,
     precomputed_trace: Tuple[np.ndarray, np.ndarray] | None = None,
 ) -> Dict[str, float]:
     """
@@ -353,6 +353,10 @@ def simulate_packet_channel(
       - Realistic Block(K=6) vs Hybrid SW-RLNC(W) 0-RTT recovery model
       - Exact safety-shield logic matching pkg/aether/udpsidecar/rlcc.go!
     """
+    # Direction D3: Give every controller the exact same fair regime-matched target speed
+    # instead of hardcoded 40 Mbps (which artificially penalized Brutal on 12-20 Mbps regimes).
+    if target_mbps is None:
+        target_mbps = reg.bw_mbps * 1.15
     max_pkts = 360
     if precomputed_trace is None:
         ch_drops_all, jitters, q_u_all = _sample_ge_trace(reg, rng, steps, max_pkts=max_pkts)
@@ -430,7 +434,8 @@ def simulate_packet_channel(
 
         raw_loss = (src_lost + rep_lost) / max(1, n_total_pkts)
         bursty = max_burst >= 2
-        burst_score = 1.0 if max_burst >= 3 else (0.65 if max_burst == 2 else 0.0)
+        # Direction D1: Canonical burst_score (0.0 / 0.5 / 1.0) matching Go bulk_stream.go!
+        burst_score = 1.0 if max_burst >= 3 else (0.5 if max_burst == 2 else 0.0)
 
         # FEC 0-RTT recovery model matching actual Go implementation
         rep_arrived = n_rep_pkts - rep_lost
@@ -461,12 +466,15 @@ def simulate_packet_channel(
         q_trend = queue_ms - prev_queue_ms
         prev_queue_ms = queue_ms
 
-        deliv_ratio = (delivered_src_pkts * MTU_WIRE_BYTES * 8.0) / max(1.0, total_send_bytes * 8.0)
+        # Direction D1: Canonical DeliveryRatio aligned identically with Go bulk_stream.go
+        # (useful delivery fraction relative to total wire send rate including FEC overhead).
+        deliv_ratio = (1.0 - raw_loss) / (1.0 + fec_red)
 
-        # Multi-objective utility (normalized goodput - bloat - residual loss - FEC waste)
+        # Multi-objective utility (normalized goodput - bloat - strong residual-loss penalty - FEC waste)
+        # Direction D2: Raised residual-loss penalty (4.50x) to bound residual loss within +1pp of BBRv3+SW-RLNC.
         norm_gp = useful_mbps / max(1.0, inst_bw_mbps)
         bloat_pen = 0.45 * max(0.0, (inst_rtt_ms - reg.base_rtt_ms * 1.45) / 100.0)
-        loss_pen = 1.60 * residual_loss
+        loss_pen = 4.50 * residual_loss
         waste_pen = 0.28 * max(0.0, fec_red - raw_loss * 1.45 - 0.03)
         step_r = norm_gp - bloat_pen - loss_pen - waste_pen
 
@@ -652,13 +660,100 @@ def export_go(theta: np.ndarray, out_path: Path, seed: int, iters: int):
     out_path.write_text("\n".join(lines), encoding="utf-8")
 
 
+def load_go_weights(go_path: Path):
+    """Parse float32 weights directly from pkg/aether/udpsidecar/rlcc_weights.go for exact parity verification."""
+    import re
+    text = go_path.read_text(encoding="utf-8")
+
+    def extract_floats(var_name: str):
+        m = re.search(rf"var\s+{var_name}\s*=\s*[^=\n]*?\{{(.*?)\}}(?:\s*$|\n)", text, re.S | re.M)
+        if not m:
+            raise ValueError(f"weight symbol {var_name} not found in {go_path}")
+        return [float(x) for x in re.findall(r"[-+]?\d+\.\d+", m.group(1))]
+
+    w1 = np.array(extract_floats("olympusW1"), dtype=np.float32).reshape(H_DIM, IN_DIM)
+    b1 = np.array(extract_floats("olympusB1"), dtype=np.float32)
+    w2 = np.array(extract_floats("olympusW2"), dtype=np.float32).reshape(OUT_DIM, H_DIM)
+    b2 = np.array(extract_floats("olympusB2"), dtype=np.float32)
+    return w1, b1, w2, b2
+
+
+def export_golden_vectors(go_weights_path: Path, out_json: Path):
+    """Generate shared Python->Go state->action golden test vectors (Direction D1)."""
+    params = load_go_weights(go_weights_path)
+    cases = [
+        {"name": "clean_broadband", "srtt_us": 22000, "min_rtt_us": 22000, "loss_rate": 0.001, "burstiness": 0.0, "fec_overhead": 0.0, "queue_trend_ms": 0.0},
+        {"name": "wifi_light_loss", "srtt_us": 34000, "min_rtt_us": 28000, "loss_rate": 0.015, "burstiness": 0.5, "fec_overhead": 0.10, "queue_trend_ms": 2.5},
+        {"name": "cellular_bufferbloat", "srtt_us": 140000, "min_rtt_us": 40000, "loss_rate": 0.025, "burstiness": 0.5, "fec_overhead": 0.12, "queue_trend_ms": 18.0},
+        {"name": "lte_bursty_5pct", "srtt_us": 72000, "min_rtt_us": 50000, "loss_rate": 0.055, "burstiness": 1.0, "fec_overhead": 0.18, "queue_trend_ms": 6.0},
+        {"name": "extreme_loss_shield", "srtt_us": 90000, "min_rtt_us": 30000, "loss_rate": 0.35, "burstiness": 1.0, "fec_overhead": 0.20, "queue_trend_ms": 12.0},
+        {"name": "extreme_rtt_shield", "srtt_us": 180000, "min_rtt_us": 30000, "loss_rate": 0.08, "burstiness": 0.5, "fec_overhead": 0.15, "queue_trend_ms": 30.0},
+        {"name": "draining_queue", "srtt_us": 48000, "min_rtt_us": 40000, "loss_rate": 0.002, "burstiness": 0.0, "fec_overhead": 0.05, "queue_trend_ms": -12.0},
+        {"name": "heavy_wan_burst", "srtt_us": 110000, "min_rtt_us": 75000, "loss_rate": 0.14, "burstiness": 1.0, "fec_overhead": 0.30, "queue_trend_ms": 4.0},
+    ]
+    vectors = []
+    for tc in cases:
+        base_us = max(1000, tc["min_rtt_us"])
+        srtt_us = max(base_us, tc["srtt_us"])
+        queue_ms = (srtt_us - base_us) / 1000.0
+        deliv_ratio = (1.0 - tc["loss_rate"]) / (1.0 + tc["fec_overhead"])
+        rtt_ratio = min(4.0, max(1.0, srtt_us / base_us)) / 4.0
+        loss_norm = min(0.40, max(0.0, tc["loss_rate"])) / 0.40
+        burst_norm = min(1.0, max(0.0, tc["burstiness"]))
+        deliv_norm = min(1.5, max(0.0, deliv_ratio)) / 1.5
+        q_trend_norm = min(1.0, max(-1.0, tc["queue_trend_ms"] / 50.0))
+        fec_norm = min(0.45, max(0.0, tc["fec_overhead"])) / 0.45
+
+        x = np.array([rtt_ratio, loss_norm, burst_norm, deliv_norm, q_trend_norm, fec_norm], dtype=np.float32)
+        act = policy_forward(x, params)
+        raw_mult = 1.0 * (1.0 + 0.22 * float(act[0]))
+        fec_red = float(np.clip(0.21 * (float(act[1]) + 1.0), 0.0, 0.42))
+        rlnc_win = int(round(6.0 + 0.5 * (float(act[2]) + 1.0) * 14.0))
+        shield = False
+        if srtt_us > base_us * 4 or tc["loss_rate"] >= 0.30:
+            if raw_mult > 0.75:
+                raw_mult = 0.75
+                shield = True
+            if fec_red < 0.25:
+                fec_red = 0.25
+                shield = True
+        if tc["loss_rate"] < 0.005 and queue_ms < 10.0:
+            if raw_mult < 0.85:
+                raw_mult = 0.85
+                shield = True
+            if tc["burstiness"] < 0.05 and fec_red > 0.0:
+                fec_red = 0.0
+                shield = True
+        clamped = float(np.clip(raw_mult, 0.35, 1.50))
+        if clamped != raw_mult:
+            shield = True
+        rlnc_win = max(6, min(20, rlnc_win))
+
+        vectors.append({
+            **tc,
+            "delivery_ratio": round(deliv_ratio, 6),
+            "expected_pacing_multiplier": round(clamped, 6),
+            "expected_fec_redundancy": round(fec_red, 6),
+            "expected_rlnc_window": rlnc_win,
+            "expected_shield_triggered": shield,
+        })
+    out_json.write_text(json.dumps({"vectors": vectors}, indent=2) + "\n", encoding="utf-8")
+    print(f"Exported {len(vectors)} shared Olympus golden vectors -> {out_json}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="pkg/aether/udpsidecar/rlcc_weights.go")
     ap.add_argument("--report", default="tools/rlcc_train/r6_eval_report.json")
+    ap.add_argument("--golden", default="tools/rlcc_train/golden_vectors.json")
+    ap.add_argument("--export-golden-only", action="store_true")
     ap.add_argument("--iters", type=int, default=140)
     ap.add_argument("--seed", type=int, default=20261220)
     args = ap.parse_args()
+
+    if args.export_golden_only:
+        export_golden_vectors(Path(args.out), Path(args.golden))
+        return
 
     crossover = run_crossover_sweep(seed=args.seed)
     theta = train_es(iters=args.iters, seed=args.seed)

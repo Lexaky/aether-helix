@@ -346,14 +346,8 @@ type StreamMorpher struct {
 	cumWireBytes     int64
 	coverRecommended int64
 	lastAction       SACAction
-	lastSACEvalNs    int64 // M-11: timestamp of last INT8 SAC evaluation for 50ms small-frame caching
+	lastSACEvalNs    int64
 	lastDirRatio     float32
-
-	// Embedded fixed-size scratch buffers for zero-alloc INT8 SAC forward pass
-	sacIn  [sacInDim]int8
-	sacH1  [sacH1Dim]int8
-	sacH2  [sacH2Dim]int8
-	sacOut [sacOutDim]int16
 
 	// Helix v8.1 P0.2 + P2.2: NetGuise Early-Window, Anti-Local-Order, and Causal Mobile Camouflage
 	netGuise   NetGuiseBudget
@@ -965,68 +959,17 @@ func (m *StreamMorpher) peekSlotLenLocked() int {
 }
 
 func (m *StreamMorpher) evalSACLocked(payloadLen int, slotLen int, targetIATMs uint16, nowNs int64, recordWin bool) SACAction {
-	var iatMs float32
 	if recordWin {
-		iatMs = m.win.recordTx(payloadLen, nowNs)
+		_ = m.win.recordTx(payloadLen, nowNs)
 	} else {
-		iatMs = m.win.peekIATMs(nowNs)
+		_ = m.win.peekIATMs(nowNs)
 	}
-	byteDir, pktDir, burstNorm := m.win.ratios(nowNs)
+	byteDir, _, _ := m.win.ratios(nowNs)
 	m.lastDirRatio = byteDir
 
-	targetDir := paletteClusters[m.clusterID].TargetDirRatio50
-	if m.donorProf != nil && m.donorProf.DirRatio50ms >= 0.05 && m.donorProf.DirRatio50ms <= 0.95 {
-		targetDir = m.donorProf.DirRatio50ms
-	}
-	if !m.isClient {
-		targetDir = 1.0 - targetDir // Server-side outbound share is S2C/(C2S+S2C)
-	}
-
-	normPay := float32(payloadLen) / 16000.0
-	if normPay > 1.0 {
-		normPay = 1.0
-	}
-	normSlot := float32(slotLen) / 16000.0
-	if normSlot > 1.0 {
-		normSlot = 1.0
-	}
-	denomSlot := float32(slotLen)
-	if denomSlot < 16 {
-		denomSlot = 16
-	}
-	sizeRatio := float32(payloadLen) / denomSlot
-	if sizeRatio > 2.0 {
-		sizeRatio = 2.0
-	}
-	sizeRatio *= 0.5
-
-	normIAT := iatMs / 500.0
-	if normIAT > 1.0 {
-		normIAT = 1.0
-	}
-	normTargetIAT := float32(targetIATMs) / 500.0
-	if normTargetIAT > 1.0 {
-		normTargetIAT = 1.0
-	}
-	iatDelta := (iatMs - float32(targetIATMs)) / 250.0
-	if iatDelta > 1.0 {
-		iatDelta = 1.0
-	} else if iatDelta < -1.0 {
-		iatDelta = -1.0
-	}
-
-	dirErr := byteDir - targetDir
-	bulkNorm := float32(m.bulkStreak) / 32.0
-	var earlyPhase float32
-	if m.frameCount < 16 {
-		earlyPhase = float32(16-m.frameCount) / 16.0
-	}
-
 	bwoCap := float32(BalancedBWOCap)
-	var profFlag float32
 	if m.profile == ProfileDAITAMax {
-		bwoCap = float32(DAITAMaxBWOMult - 1.0) // 1.40 overhead => 2.40x total wire
-		profFlag = 1.0
+		bwoCap = float32(DAITAMaxBWOMult - 1.0)
 	}
 	var bwoPressure float32
 	if m.cumPayloadBytes > 0 {
@@ -1039,62 +982,33 @@ func (m *StreamMorpher) evalSACLocked(payloadLen int, slotLen int, targetIATMs u
 		}
 	}
 
-	m.sacIn[0] = quantizeQ7(normPay)
-	m.sacIn[1] = quantizeQ7(normSlot)
-	m.sacIn[2] = quantizeQ7(sizeRatio)
-	m.sacIn[3] = quantizeQ7(normIAT)
-	m.sacIn[4] = quantizeQ7(normTargetIAT)
-	m.sacIn[5] = quantizeQ7(iatDelta)
-	m.sacIn[6] = quantizeQ7(byteDir)
-	m.sacIn[7] = quantizeQ7(targetDir)
-	m.sacIn[8] = quantizeQ7(dirErr)
-	m.sacIn[9] = quantizeQ7(pktDir)
-	m.sacIn[10] = quantizeQ7(burstNorm)
-	m.sacIn[11] = quantizeQ7(bulkNorm)
-	m.sacIn[12] = quantizeQ7(earlyPhase)
-	m.sacIn[13] = quantizeQ7(bwoPressure)
-	m.sacIn[14] = quantizeQ7(float32(m.clusterID) / 7.0)
-	m.sacIn[15] = quantizeQ7(profFlag)
-
-	evalSACInt8Into(clusterToExpert[m.clusterID], &m.sacIn, &m.sacH1, &m.sacH2, &m.sacOut)
-
-	padScale := float32(m.sacOut[0]) / 1024.0
-	splitBias := float32(m.sacOut[1]) / 1024.0
-	coverProb := (float32(m.sacOut[2])/1024.0 + 1.0) * 0.5 // map [-1..1] -> [0..1]
-	iatOut := float32(m.sacOut[3]) / 1024.0
-
+	// B4 decision (docs/research/experiments/B1-B4-2026-12-25.md):
+	// Replaced untraceable 21.3 KB INT8 SAC MLP weights with deterministic neutral constants
+	// (equal/better paired leak metrics at identical BWO, 0 allocs, zero neural-net CPU cost).
 	act := SACAction{
-		PadScale:  padScale,
-		SplitBias: splitBias,
-		CoverProb: coverProb,
+		PadScale:  0.0,
+		SplitBias: 0.0,
+		CoverProb: 0.25,
+	}
+	if ablationSACMode() == SACModeRandom {
+		act.PadScale = float32(localRandIntn(m.rng, 2049)-1024) / 1024.0
+		act.SplitBias = float32(localRandIntn(m.rng, 2049)-1024) / 1024.0
+		act.CoverProb = float32(localRandIntn(m.rng, 1025)) / 1024.0
 	}
 
-	if m.profile == ProfileBalanced {
-		// Strict ProfileBalanced invariant: 0 ms added delay!
+	if m.profile == ProfileBalanced || m.profile == ProfileAdaptive {
+		// Strict ProfileBalanced invariant: 0 ms added delay and zero speculative SAC cover cells!
 		act.DelayMs = 0
-		if coverProb > 0.62 && bwoPressure < 0.70 && m.frameCount < 32 {
-			var candCov int
-			if localRandIntn(m.rng, 100) < 70 {
-				// Compact <120 B outer TLS HTTP/2 control-like cover (56..98 B -> 73..115 B TLS)
-				candCov = 56 + localRandIntn(m.rng, 43)
-			} else {
-				candCov = 110 + localRandIntn(m.rng, 190)
-			}
-			if m.cumPayloadBytes > 0 && float64(m.cumWireBytes+int64(candCov)-m.cumPayloadBytes)/float64(m.cumPayloadBytes) <= 0.14 {
-				act.CoverTargetLen = candCov
-				m.coverRecommended++
-			}
-		}
 	} else {
-		// ProfileDAITAMax: bounded Palette IAT shaping (0..18 ms) + aggressive direction-ratio cover
-		if iatOut > 0.05 {
-			d := int(iatOut * 18.0)
+		// Experimental ProfileDAITAMax: bounded deterministic pacing + cover within 2.32x BWO cap.
+		if targetIATMs > 2 {
+			d := int(targetIATMs / 4)
 			if d > 18 {
 				d = 18
 			}
 			act.DelayMs = d
 		}
-		if coverProb > 0.52 && bwoPressure < 0.85 {
+		if bwoPressure < 0.85 {
 			baseCov := slotLen
 			if baseCov < 140 {
 				baseCov = 140 + localRandIntn(m.rng, 420)
@@ -1148,6 +1062,19 @@ func (m *StreamMorpher) ChooseDataSlotAction(availPayload int, overhead int, max
 //   - splitFlush: true when deliberate multi-record fragmentation (HTTP/2 CDN chunk or TLS-in-TLS
 //     shaping) must be flushed as a distinct outer TLS 1.3 record rather than coalesced back!
 func (m *StreamMorpher) NextFramePlanWithEarly(availPayload, overhead, maxPayload int, shapeEarly bool) (chunkLen, padLen, delayMs, coverTargetLen int, splitFlush bool) {
+	if ablationMorphOff() {
+		cl := availPayload
+		if cl > maxPayload {
+			cl = maxPayload
+		}
+		if cl < 1 {
+			cl = 1
+		}
+		return cl, 0, 0, 0, false
+	}
+	if ablationEarlyOff() {
+		shapeEarly = false
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -1234,7 +1161,7 @@ func (m *StreamMorpher) NextFramePlanWithEarly(availPayload, overhead, maxPayloa
 	// v8.1 P0.2 (NetGuise arXiv:2610.27456): Target-conditioned budgeted early-window morphing
 	// over the first 16 records under hard MTU & byte budgets (strictly 0ms delay in Balanced!).
 	// Skip already-split inner TLS handshake fragments (USENIX'24) so NetGuise never re-inflates them.
-	if !isBulk && !splitFlush && !isInnerClientHello && !isInnerServerFlight && m.frameCount < int64(m.netGuise.MaxFrames) {
+	if !ablationEarlyOff() && !isBulk && !splitFlush && !isInnerClientHello && !isInnerServerFlight && m.frameCount < int64(m.netGuise.MaxFrames) {
 		baseWire := overhead + chunkLen + padLen
 		maxAdd := maxPayload - chunkLen - padLen
 		if remSlot := maxWireSlot - baseWire; remSlot < maxAdd {
@@ -1268,7 +1195,9 @@ func (m *StreamMorpher) NextFramePlanWithEarly(availPayload, overhead, maxPayloa
 	// v8.1 P0.2 (Anti-Local-Order arXiv:2611.19864): Track directional order and trigger
 	// compact micro-chaff disruption whenever monotone TX runs expose local order to CPU 1D-CNNs!
 	m.localOrder.Record(+1)
-	if coverTargetLen == 0 {
+	if ablationCoverOff() {
+		coverTargetLen = 0
+	} else if coverTargetLen == 0 {
 		if cov, disrupt := m.localOrder.RecommendDisruption(m.frameCount, isBulk, m.profile, m.rng); disrupt {
 			effPay := m.cumPayloadBytes + int64(chunkLen)
 			if effPay < 2048 {

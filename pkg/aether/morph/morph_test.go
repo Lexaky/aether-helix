@@ -216,23 +216,8 @@ func TestFRUGALFrontMIEqualizerS2C0Below005Bits(t *testing.T) {
 }
 
 func TestQuantizedINT8SACProfilesBWOAndZeroAlloc(t *testing.T) {
-	wBytes := SACWeightBytes()
-	if wBytes < 16_000 || wBytes > 24_000 {
-		t.Fatalf("expected ~20 KB INT8 SAC weights, got %d bytes", wBytes)
-	}
-
-	// 1. Verify ZERO heap allocations on hot path!
-	var in [sacInDim]int8
-	for i := range in {
-		in[i] = int8((i*17)%127 - 63)
-	}
-	allocsRaw := testing.AllocsPerRun(200, func() {
-		_ = EvalSACInt8(&in)
-	})
-	if allocsRaw != 0 {
-		t.Fatalf("EvalSACInt8 allocated %.1f allocs/op, want 0", allocsRaw)
-	}
-
+	// B4 (docs/research/experiments/B1-B4-2026-12-25.md): untraceable 21.3 KB INT8 SAC weights
+	// were removed and replaced with deterministic neutral constants (0 allocs/op, <=15% BWO, 0 ms delay).
 	smZero := NewStreamMorpherWithProfile(true, ProfileBalanced)
 	nowNs := time.Now().UnixNano()
 	allocsEval := testing.AllocsPerRun(200, func() {
@@ -300,8 +285,8 @@ func TestQuantizedINT8SACProfilesBWOAndZeroAlloc(t *testing.T) {
 		t.Fatalf("ProfileDAITAMax did not activate 3-channel defenses: cover=%d splits=%d",
 			dStats.CoverRecommended, splitsObserved)
 	}
-	t.Logf("PASS Quantized INT8 SAC (%d B, 0 allocs): balanced BWO=%.2f%% (0ms delay) | daita-max=%.2fx BWO (splits=%d cover=%d iatPaced=%d)",
-		wBytes, bStats.BWORatio*100, mult, splitsObserved, dStats.CoverRecommended, delaysObserved)
+	t.Logf("PASS Constant Shaping Policy (0 B neural weights, 0 allocs): balanced BWO=%.2f%% (0ms delay) | daita-max=%.2fx BWO (splits=%d cover=%d iatPaced=%d)",
+		bStats.BWORatio*100, mult, splitsObserved, dStats.CoverRecommended, delaysObserved)
 }
 
 func BenchmarkSACPolicyEval(b *testing.B) {

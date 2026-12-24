@@ -87,7 +87,8 @@ var settingsCatalog = []settingItem{
 	{key: "host", label: "Сервер (IP / хост)", kind: fieldText, hint: "IPv4, IPv6 или домен вашего VPS"},
 	{key: "tcp_port", label: "TCP порт", kind: fieldInt, hint: "По умолчанию 443"},
 	{key: "carrier", label: "Носитель (Carrier)", kind: fieldEnum, options: []string{"auto", "mail", "helix", "anytls", "huma"}, hint: "auto — Direct Helix | mail — БЕЛЫЕ СПИСКИ (черновики IMAP: Яндекс/Rambler/Mail.ru)"},
-	{key: "stealth", label: "Профиль анти-ML", kind: fieldEnum, options: []string{core.StealthBalanced, core.StealthDAITAMax}, hint: "balanced (~3% bulk, 0% TLS-in-TLS) | daita-max (Maybenot-v2)"},
+	{key: "stealth", label: "Профиль анти-ML", kind: fieldEnum, options: []string{core.StealthBalanced, core.StealthAdaptive, core.StealthDAITAMax}, hint: "balanced (рек.) | adaptive | daita-max (эксперимент/устар., +188% трафика)"},
+	{key: "strict_mode", label: "Строгий Kill Switch (WFP)", kind: fieldBool, hint: "запретить подключение при сбое WFP StrictRoute (защита от утечки DNS)"},
 	{key: "desync", label: "Desync ClientHello", kind: fieldEnum, options: []string{core.DesyncPresetAuto, core.DesyncPresetTLSRecSoft, core.DesyncPresetTLSRec}, hint: "auto (быстрый torst на RST) | tlsrec_soft (3-4 фрагм.) | tlsrec"},
 	{key: "sni", label: "Outer TLS SNI", kind: fieldText, hint: "Домен-донор (напр. en.wikipedia.org)"},
 	{key: "alt_snis", label: "Alternate SNIs", kind: fieldText, hint: "Через запятую, для ротации при StallBreaker/torst"},
@@ -788,7 +789,10 @@ func (m tuiModel) triggerToggleConnect() (tea.Model, tea.Cmd) {
 		}
 		st := app.engine.Status()
 		if st.ActiveCarrier == core.CarrierHelix && st.HelixLegs == 0 {
-			reason := st.LastConnectErr
+			reason := st.LastConnectReason
+			if reason == "" {
+				reason = st.LastConnectErr
+			}
 			if reason == "" {
 				reason = "нет активных ног до сервера"
 			}
@@ -1036,6 +1040,8 @@ func (m *tuiModel) cycleCurrentSetting(delta int) {
 	switch item.key {
 	case "split_tunnel":
 		c.SplitTunnel = !c.SplitTunnel
+	case "strict_mode":
+		c.StrictMode = !c.StrictMode
 	case "udp_relay":
 		c.UDPRelay = !c.UDPRelay
 	case "donor_auto":
@@ -1231,6 +1237,8 @@ func (m tuiModel) displaySettingValue(item settingItem) string {
 	switch item.key {
 	case "split_tunnel":
 		return boolPill(c.SplitTunnel, "ON (РФ / банки / LAN)", "OFF")
+	case "strict_mode":
+		return boolPill(c.StrictMode, "ON (fail-closed WFP)", "OFF")
 	case "udp_relay":
 		return boolPill(c.UDPRelay, "ON", "OFF")
 	case "donor_auto":
@@ -1583,14 +1591,20 @@ func (m tuiModel) renderOverview(w, h int) string {
 	}
 
 	var warnBanner string
+	bannerText := ""
 	if m.tunWarning != "" {
+		bannerText = "⚠ " + m.tunWarning
+	} else if m.status.UpdateNotice != "" {
+		bannerText = "↑ " + m.status.UpdateNotice
+	}
+	if bannerText != "" {
 		warnBanner = lipgloss.NewStyle().
 			Foreground(colWarn).
 			Background(colWarnBg).
 			Bold(true).
 			Width(w).
 			Padding(0, 2).
-			Render(truncRunes("⚠ "+m.tunWarning, w-4))
+			Render(truncRunes(bannerText, w-4))
 	}
 
 	// Logs box fills remaining height cleanly.

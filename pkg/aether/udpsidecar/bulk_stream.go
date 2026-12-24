@@ -507,12 +507,15 @@ func (b *BulkStream) onAckPacket(payload []byte) {
 		if b.hybridFEC != nil {
 			fecOH = b.hybridFEC.CurrentRedundancy()
 		}
+		// Direction D1: Canonical DeliveryRatio aligned identically with tools/rlcc_train/train_olympus.py
+		// (useful source delivery fraction relative to total wire send rate including FEC overhead).
+		delivRatio := (1.0 - lossRate) / (1.0 + fecOH)
 		act := b.rlcc.Step(CCState{
 			SRTTUs:        b.srttUs.Load(),
 			MinRTTUs:      b.minRTTUs.Load(),
 			LossRate:      lossRate,
 			Burstiness:    burstScore,
-			DeliveryRatio: 1.0 - lossRate,
+			DeliveryRatio: delivRatio,
 			FECOverhead:   fecOH,
 		})
 		b.rlPacingMilli.Store(int64(act.PacingMultiplier * 1000.0))

@@ -29,7 +29,7 @@ from scipy import stats
 from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.metrics import accuracy_score, roc_auc_score, roc_curve
-from sklearn.model_selection import StratifiedShuffleSplit
+from sklearn.model_selection import StratifiedGroupKFold, StratifiedShuffleSplit
 from sklearn.neural_network import MLPClassifier
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
@@ -41,6 +41,12 @@ from torch.utils.data import DataLoader, TensorDataset
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
+from controls import (  # noqa: E402
+    base_rate_adjusted_precision,
+    honest_tpr_at_fpr,
+    reproducibility_metadata,
+    run_negative_controls_suite,
+)
 from analyze_dpi import (  # noqa: E402
     FEATURE_NAMES_A,
     FEATURE_NAMES_B_EXTRA,
@@ -79,10 +85,12 @@ def bootstrap_metrics(y_true, scores, n_boot=500):
     scores = np.asarray(scores, dtype=float)
     rng = np.random.default_rng(SEED)
 
+    n_pos = int(np.sum(y_true == 1))
+    n_neg = int(np.sum(y_true == 0))
     auc_pt = float(roc_auc_score(y_true, scores)) if len(np.unique(y_true)) == 2 else 0.5
     acc_pt = float(accuracy_score(y_true, (scores >= 0.5).astype(int)))
-    tpr1_pt = tpr_at_fpr_point(y_true, scores, 0.01)
-    tpr01_pt = tpr_at_fpr_point(y_true, scores, 0.001)
+    tpr1_honest = honest_tpr_at_fpr(y_true, scores, 0.01)
+    tpr01_honest = honest_tpr_at_fpr(y_true, scores, 0.001)
 
     aucs, tpr1s = [], []
     n = len(y_true)
@@ -93,21 +101,29 @@ def bootstrap_metrics(y_true, scores, n_boot=500):
         if len(np.unique(yt)) < 2:
             continue
         aucs.append(float(roc_auc_score(yt, sc)))
-        tpr1s.append(tpr_at_fpr_point(yt, sc, 0.01))
+        if isinstance(tpr1_honest, float):
+            tpr1s.append(tpr_at_fpr_point(yt, sc, 0.01))
 
     return {
+        "n_test_pos": n_pos,
+        "n_test_neg": n_neg,
         "roc_auc": round(auc_pt, 4),
         "roc_auc_ci95": [
             round(float(np.percentile(aucs, 2.5)), 4) if aucs else auc_pt,
             round(float(np.percentile(aucs, 97.5)), 4) if aucs else auc_pt,
         ],
         "accuracy_pct": round(acc_pt * 100.0, 2),
-        "tpr_at_1_fpr_pct": round(tpr1_pt * 100.0, 2),
-        "tpr_at_1_fpr_ci95": [
-            round(float(np.percentile(tpr1s, 2.5)) * 100.0, 2) if tpr1s else round(tpr1_pt * 100.0, 2),
-            round(float(np.percentile(tpr1s, 97.5)) * 100.0, 2) if tpr1s else round(tpr1_pt * 100.0, 2),
-        ],
-        "tpr_at_0_1_fpr_pct": round(tpr01_pt * 100.0, 2),
+        "tpr_at_1_fpr_pct": tpr1_honest,
+        "tpr_at_1_fpr_ci95": (
+            [
+                round(float(np.percentile(tpr1s, 2.5)) * 100.0, 2),
+                round(float(np.percentile(tpr1s, 97.5)) * 100.0, 2),
+            ]
+            if isinstance(tpr1_honest, float) and tpr1s
+            else "insufficient_negatives"
+        ),
+        "tpr_at_0_1_fpr_pct": tpr01_honest,
+        "base_rate_precision_at_1_fpr_pct": base_rate_adjusted_precision(y_true, scores, target_fpr=0.01),
     }
 
 
@@ -143,11 +159,30 @@ def evaluate_heldout_and_lowo(pos_flows, neg_flows, regime="A"):
     X = np.vstack([extract_feature_vector(f, regime=regime) for f in all_flows])
     y = np.array([1] * len(pos_flows) + [0] * len(neg_flows), dtype=int)
     wls = np.array([f.get("meta", {}).get("workload", "?") for f in all_flows])
-    # Stratify strictly by (class, workload) so train/test have identical workload mix!
-    strata = np.array([f"{yi}:{wi}" for yi, wi in zip(y, wls)])
-
-    sss = StratifiedShuffleSplit(n_splits=1, test_size=0.30, random_state=SEED)
-    tr_idx, te_idx = next(sss.split(X, strata))
+    # A2: Split strictly by group (pair_id / session_id / day_utc / site) when available
+    # so correlated flows from the same session/page/day never straddle train and test.
+    groups = np.array([
+        str(
+            f.get("meta", {}).get("pair_id")
+            or f.get("meta", {}).get("session_id")
+            or f.get("meta", {}).get("site")
+            or f.get("meta", {}).get("day_utc")
+            or f.get("flow_id")
+            or idx
+        )
+        for idx, f in enumerate(all_flows)
+    ])
+    unique_groups = np.unique(groups)
+    if len(unique_groups) >= 4 and len(unique_groups) < len(all_flows):
+        sgkf = StratifiedGroupKFold(n_splits=3, shuffle=True, random_state=SEED)
+        tr_idx, te_idx = next(sgkf.split(X, y, groups))
+        split_mode = "group_disjoint_33pct"
+    else:
+        # Stratify strictly by (class, workload) so train/test have identical workload mix!
+        strata = np.array([f"{yi}:{wi}" for yi, wi in zip(y, wls)])
+        sss = StratifiedShuffleSplit(n_splits=1, test_size=0.30, random_state=SEED)
+        tr_idx, te_idx = next(sss.split(X, strata))
+        split_mode = "stratified_70_30"
 
     models = {
         "RandomForest": lambda: RandomForestClassifier(
@@ -191,10 +226,11 @@ def evaluate_heldout_and_lowo(pos_flows, neg_flows, regime="A"):
         p_cnn = train_eval_cnn_split(X_seq[tr_mask], y[tr_mask], X_seq[te_mask], epochs=16)
         lowo[wl] = {
             "n_test": int(te_mask.sum()),
+            "n_test_neg": int(np.sum(y[te_mask] == 0)),
             "rf_auc": round(float(roc_auc_score(y[te_mask], p_rf)), 4),
-            "rf_tpr_at_1_fpr_pct": round(tpr_at_fpr_point(y[te_mask], p_rf, 0.01) * 100.0, 2),
+            "rf_tpr_at_1_fpr_pct": honest_tpr_at_fpr(y[te_mask], p_rf, 0.01),
             "cnn_auc": round(float(roc_auc_score(y[te_mask], p_cnn)), 4),
-            "cnn_tpr_at_1_fpr_pct": round(tpr_at_fpr_point(y[te_mask], p_cnn, 0.01) * 100.0, 2),
+            "cnn_tpr_at_1_fpr_pct": honest_tpr_at_fpr(y[te_mask], p_cnn, 0.01),
         }
 
     # Top-10 leakiest features (measured on full matched pair for diagnostics)
@@ -222,6 +258,7 @@ def evaluate_heldout_and_lowo(pos_flows, neg_flows, regime="A"):
         "n_neg": len(neg_flows),
         "n_train": int(len(tr_idx)),
         "n_heldout_test": int(len(te_idx)),
+        "split_mode": split_mode,
         "heldout_70_30": heldout,
         "leave_one_workload_out": lowo,
         "top10_leaky_features": feat_rows[:10],
@@ -398,8 +435,34 @@ def main():
         "mean_post_hs_recs": round(float(np.mean([len(get_post_hs_app_records(f)) for f in idle_flows])), 1) if idle_flows else 0.0,
     }
 
+    # Mandatory §A1 Negative Controls Gate on matched control (A/A + shuffled labels + B/B if multiple benign sources)
+    benign_sources = {"benign_matched_h2": benign_mat}
+    if len(benign_pub) >= 10:
+        benign_sources["benign_https"] = benign_pub
+    neg_controls_matched = run_negative_controls_suite(
+        by_label.get("helix_v811_balanced", []),
+        {"benign_matched_h2": benign_mat},
+        regime="A",
+        seed=SEED,
+    )
+    neg_controls_all_benign = run_negative_controls_suite(
+        by_label.get("helix_v811_balanced", []),
+        benign_sources,
+        regime="A",
+        seed=SEED,
+    )
+
     report = {
-        "version": "v8.1.1",
+        "version": "v8.3.0-eval",
+        "reproducibility": reproducibility_metadata(
+            [traces_path],
+            shipped_config={"outer_pq_default": False, "dataset_outer_pq_flag": "see traces_manifest.json"},
+            seed=SEED,
+        ),
+        "negative_controls": {
+            "matched_h2_only": neg_controls_matched,
+            "with_public_https": neg_controls_all_benign,
+        },
         "methodology": {
             "matched_workloads": list(MATCHED_WORKLOADS),
             "inner_client": "identical Chrome-133 uTLS + HTTP/2 client & seeds across benign_matched_h2 and all Helix profiles",

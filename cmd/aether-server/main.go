@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/signal"
@@ -115,12 +116,20 @@ func shouldPrintStartupLegacyURI(printURI, disableLegacyPSK bool) bool {
 }
 
 func runUserCLI(args []string) {
-	if len(args) == 0 {
-		fmt.Println("Usage: aether-server user <add|revoke|enable|delete|list|uri> [flags]")
+	if err := execUserCLI(args, os.Stdout); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+func execUserCLI(args []string, out io.Writer) error {
+	if len(args) == 0 {
+		fmt.Fprintln(out, "Usage: aether-server user <add|revoke|enable|delete|list|uri> [flags]")
+		return fmt.Errorf("missing user subcommand")
+	}
 	sub := strings.ToLower(strings.TrimSpace(args[0]))
-	fs := flag.NewFlagSet("user "+sub, flag.ExitOnError)
+	fs := flag.NewFlagSet("user "+sub, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
 	usersFile := fs.String("users-file", defaultUsersFilePath(), "Path to users.json")
 	name := fs.String("name", "", "User label (or 16-hex ID for revoke/enable/delete/uri)")
 	publicIP := fs.String("public-ip", "", "Public IP/host for generated aether:// URI")
@@ -132,23 +141,26 @@ func runUserCLI(args []string) {
 	serverSeed := fs.String("server-seed", "", "Optional explicit 32-byte server seed")
 	expiresHours := fs.Int("expires-hours", 0, "Optional expiry in hours from now (0 = never)")
 	maxConns := fs.Int("max-conns", 0, "Optional concurrent Conflux session limit per user (0 = unlimited)")
-	_ = fs.Parse(args[1:])
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
 
 	store, err := users.NewStore(*usersFile)
 	if err != nil {
-		log.Fatalf("open users store %s: %v", *usersFile, err)
+		return fmt.Errorf("open users store %s: %w", *usersFile, err)
 	}
 	defer store.Close()
 
-	printURI := func(rec users.Record) {
+	printURI := func(rec users.Record) error {
 		if *publicIP == "" {
-			return
+			return nil
 		}
 		uri, uerr := buildCLIUserURI(rec, *publicIP, *tcpPort, *sni, *donorPool, *epoch, *identityKey, *serverSeed)
 		if uerr != nil {
-			log.Fatalf("build user URI: %v", uerr)
+			return fmt.Errorf("build user URI: %w", uerr)
 		}
-		fmt.Println("URI:", uri)
+		fmt.Fprintln(out, "URI:", uri)
+		return nil
 	}
 
 	switch sub {
@@ -159,54 +171,114 @@ func runUserCLI(args []string) {
 		}
 		rec, err := store.AddUser(*name, exp, *maxConns)
 		if err != nil {
-			log.Fatalf("user add: %v", err)
+			return fmt.Errorf("user add: %w", err)
 		}
-		fmt.Printf("Added user %q id=%s enabled=%v file=%s\n", rec.Label, rec.ID, rec.Enabled, *usersFile)
-		printURI(rec)
+		fmt.Fprintf(out, "Added user %q id=%s enabled=%v file=%s\n", rec.Label, rec.ID, rec.Enabled, *usersFile)
+		return printURI(rec)
 	case "revoke":
 		rec, err := store.SetEnabled(*name, false)
 		if err != nil {
-			log.Fatalf("user revoke: %v", err)
+			return fmt.Errorf("user revoke: %w", err)
 		}
-		fmt.Printf("Revoked user %q id=%s (running server auto-kicks via fsnotify or SIGHUP)\n", rec.Label, rec.ID)
+		fmt.Fprintf(out, "Revoked user %q id=%s (running server auto-kicks via fsnotify or SIGHUP)\n", rec.Label, rec.ID)
+		return nil
 	case "enable":
 		rec, err := store.SetEnabled(*name, true)
 		if err != nil {
-			log.Fatalf("user enable: %v", err)
+			return fmt.Errorf("user enable: %w", err)
 		}
-		fmt.Printf("Enabled user %q id=%s\n", rec.Label, rec.ID)
+		fmt.Fprintf(out, "Enabled user %q id=%s\n", rec.Label, rec.ID)
+		return nil
 	case "delete", "rm":
 		rec, err := store.DeleteUser(*name)
 		if err != nil {
-			log.Fatalf("user delete: %v", err)
+			return fmt.Errorf("user delete: %w", err)
 		}
-		fmt.Printf("Deleted user %q id=%s\n", rec.Label, rec.ID)
+		fmt.Fprintf(out, "Deleted user %q id=%s\n", rec.Label, rec.ID)
+		return nil
 	case "uri":
 		rec, ok, err := store.FindRecord(*name)
 		if err != nil || !ok {
-			log.Fatalf("user %q not found (err=%v)", *name, err)
+			return fmt.Errorf("user %q not found (err=%v)", *name, err)
 		}
 		if *publicIP == "" {
-			log.Fatal("user uri requires -public-ip <HOST>")
+			return fmt.Errorf("user uri requires -public-ip <HOST>")
 		}
-		printURI(rec)
+		return printURI(rec)
 	case "list", "ls":
 		stats := store.ListStats()
 		if len(stats) == 0 {
-			fmt.Printf("No users configured in %s\n", *usersFile)
-			return
+			fmt.Fprintf(out, "No users configured in %s\n", *usersFile)
+			return nil
 		}
-		fmt.Printf("%-18s %-18s %-8s %-10s %s\n", "LABEL", "ID", "ENABLED", "MAX_CONNS", "EXPIRES")
+		fmt.Fprintf(out, "%-18s %-18s %-8s %-10s %s\n", "LABEL", "ID", "ENABLED", "MAX_CONNS", "EXPIRES")
 		for _, st := range stats {
 			expStr := "never"
 			if st.ExpiresAt > 0 {
 				expStr = time.Unix(st.ExpiresAt, 0).UTC().Format(time.RFC3339)
 			}
-			fmt.Printf("%-18s %-18s %-8v %-10d %s\n", st.Label, st.ID, st.Enabled && !st.Expired, st.MaxConns, expStr)
+			fmt.Fprintf(out, "%-18s %-18s %-8v %-10d %s\n", st.Label, st.ID, st.Enabled && !st.Expired, st.MaxConns, expStr)
 		}
+		return nil
 	default:
-		log.Fatalf("unknown user subcommand %q (expected add|revoke|enable|delete|list|uri)", sub)
+		return fmt.Errorf("unknown user subcommand %q (expected add|revoke|enable|delete|list|uri)", sub)
 	}
+}
+
+func runAnalyzeCLI(path string, out io.Writer) error {
+	snap, err := diag.AnalyzeJSONLFile(path)
+	if err != nil {
+		return fmt.Errorf("analyze %s: %w", path, err)
+	}
+	fmt.Fprintf(out, "=== Aether Log Analyzer (%s, side=%s) ===\n", path, snap.Side)
+	fmt.Fprintf(out, "Total events: %d | Total errors: %d\n\n", snap.TotalEvents, snap.TotalErrors)
+	fmt.Fprintln(out, "Per-carrier metrics:")
+	for _, k := range []string{"helix", "anytls", "obscura", "huma", "masque", "proxy"} {
+		if m, ok := snap.Carriers[k]; ok {
+			fmt.Fprintf(out, "  %-8s sessions=%d(fail=%d) streams_ok=%d fail=%d rate=%.1f%% p50=%.0fms p95=%.0fms ttfb50=%.0fms tx=%dB rx=%dB errs=%v\n",
+				k, m.SessionsStarted, m.SessionsFailed, m.StreamsOK, m.StreamsFailed, m.SuccessRatePct, m.ConnectP50Ms, m.ConnectP95Ms, m.TTFBP50Ms, m.TxBytes, m.RxBytes, m.ErrorBreakdown)
+		}
+	}
+	fmt.Fprintln(out, "\nAuto-diagnosed findings:")
+	for _, f := range snap.Findings {
+		fmt.Fprintf(out, "  [%s] (%s/%s) %s\n      Hint: %s\n", f.Severity, f.Carrier, f.Code, f.Summary, f.Hint)
+	}
+	if len(snap.RecentErrors) > 0 {
+		fmt.Fprintln(out, "\nLast 10 errors:")
+		start := len(snap.RecentErrors) - 10
+		if start < 0 {
+			start = 0
+		}
+		for _, ev := range snap.RecentErrors[start:] {
+			b, _ := json.Marshal(ev)
+			fmt.Fprintln(out, " ", string(b))
+		}
+	}
+	return nil
+}
+
+func handleReloadSignal(srv *core.Server) (int, error) {
+	if err := srv.ReloadUsers(); err != nil {
+		return 0, err
+	}
+	if srv.UserStore() != nil {
+		return srv.UserStore().Count(), nil
+	}
+	return 0, nil
+}
+
+func formatStartupLegacyURI(srv *core.Server, publicIP, psk string, tcpPort int, stealthProfile string, donorAuto bool, videoPPF int) string {
+	cliCfg := core.DefaultConfig(publicIP, psk)
+	cliCfg.TCPPort = tcpPort
+	cliCfg.SNI = srv.EffectiveSNI()
+	cliCfg.QUICSNI = srv.EffectiveSNI()
+	cliCfg.AltSNIs = srv.AllowedAltSNIs()
+	cliCfg.ServerStaticPub = srv.ServerStaticPubB64()
+	cliCfg.ServerCertPin = srv.CertPinB64()
+	cliCfg.StealthProfile = core.NormalizeStealthProfile(stealthProfile)
+	cliCfg.DonorAuto = donorAuto
+	cliCfg.VideoFPSPkt = videoPPF
+	return cliCfg.ToURI()
 }
 
 type mailAccountEntry struct {
@@ -323,94 +395,82 @@ func main() {
 		runMailCheckCLI(os.Args[2:])
 		return
 	}
-	mode := flag.String("mode", "server", "Run mode: 'server' (full exit server) or 'bridge' (Zero-Trust Domestic Bridge / Helix-ZTB)")
-	publicIP := flag.String("public-ip", "", "Public IPv4 of this server (required for WebRTC ICE & QUICstep migration)")
-	tcpPort := flag.Int("tcp-port", core.DefaultTCPPort, "Unified HTTPS/Huma/Bootstrap/Signaling TCP port (default 443; explicit overrides e.g. 8443 supported)")
-	udpSidecarPort := flag.Int("udp-sidecar-port", 0, "Phase C: Stateless UDP-Sidecar port (0 = same as -tcp-port; -1 = disabled)")
-	xhttpPath := flag.String("xhttp-path", "/api/v2/xhttp", "Phase D: CDN Split-HTTP route prefix")
-	xhttpOrigin := flag.String("xhttp-origin", "", "Phase D: Optional local HTTP origin listener (e.g. 127.0.0.1:8080) for Cloudflare Tunnel / Caddy / Nginx")
-	mailProvider := flag.String("mail-provider", os.Getenv("AETHER_MAIL_PROVIDER"), "Whitelist Mail Drafts provider: yandex | rambler | mailru | custom")
-	mailIMAP := flag.String("mail-imap", os.Getenv("AETHER_MAIL_IMAP"), "Whitelist Mail Drafts IMAP host:port override (auto-filled from -mail-provider)")
-	mailUser := flag.String("mail-user", os.Getenv("AETHER_MAIL_USER"), "Whitelist Mail Drafts mailbox login (enables IMAP Drafts listener; or AETHER_MAIL_USER env)")
-	mailPass := flag.String("mail-pass", os.Getenv("AETHER_MAIL_PASS"), "Whitelist Mail Drafts app password (prefer AETHER_MAIL_PASS env so it stays out of ps)")
-	mailFolder := flag.String("mail-folder", os.Getenv("AETHER_MAIL_FOLDER"), "Whitelist Mail Drafts folder: 'auto' (dedicated C2S/S2C) or explicit folder (e.g. Drafts)")
-	mailChannel := flag.String("mail-channel", os.Getenv("AETHER_MAIL_CHANNEL"), "Whitelist Mail Drafts channel namespace (default 'default')")
-	mailProxy := flag.String("mail-proxy", os.Getenv("AETHER_MAIL_PROXY"), "Optional outbound proxy for IMAP (e.g. socks5://... or http://...)")
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	hup := notifyReloadSignal()
+	if err := runServerMain(os.Args[1:], os.Stdout, sig, hup); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func runServerMain(args []string, stdout io.Writer, sigCh, hupCh <-chan os.Signal) error {
+	fs := flag.NewFlagSet("aether-server", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	mode := fs.String("mode", "server", "Run mode: 'server' (full exit server) or 'bridge' (Zero-Trust Domestic Bridge / Helix-ZTB)")
+	publicIP := fs.String("public-ip", "", "Public IPv4 of this server (required for WebRTC ICE & QUICstep migration)")
+	tcpPort := fs.Int("tcp-port", core.DefaultTCPPort, "Unified HTTPS/Huma/Bootstrap/Signaling TCP port (default 443; explicit overrides e.g. 8443 supported)")
+	udpSidecarPort := fs.Int("udp-sidecar-port", 0, "Phase C: Stateless UDP-Sidecar port (0 = same as -tcp-port; -1 = disabled)")
+	xhttpPath := fs.String("xhttp-path", "/api/v2/xhttp", "Phase D: CDN Split-HTTP route prefix")
+	xhttpOrigin := fs.String("xhttp-origin", "", "Phase D: Optional local HTTP origin listener (e.g. 127.0.0.1:8080) for Cloudflare Tunnel / Caddy / Nginx")
+	mailProvider := fs.String("mail-provider", os.Getenv("AETHER_MAIL_PROVIDER"), "Whitelist Mail Drafts provider: yandex | rambler | mailru | custom")
+	mailIMAP := fs.String("mail-imap", os.Getenv("AETHER_MAIL_IMAP"), "Whitelist Mail Drafts IMAP host:port override (auto-filled from -mail-provider)")
+	mailUser := fs.String("mail-user", os.Getenv("AETHER_MAIL_USER"), "Whitelist Mail Drafts mailbox login (enables IMAP Drafts listener; or AETHER_MAIL_USER env)")
+	mailPass := fs.String("mail-pass", os.Getenv("AETHER_MAIL_PASS"), "Whitelist Mail Drafts app password (prefer AETHER_MAIL_PASS env so it stays out of ps)")
+	mailFolder := fs.String("mail-folder", os.Getenv("AETHER_MAIL_FOLDER"), "Whitelist Mail Drafts folder: 'auto' (dedicated C2S/S2C) or explicit folder (e.g. Drafts)")
+	mailChannel := fs.String("mail-channel", os.Getenv("AETHER_MAIL_CHANNEL"), "Whitelist Mail Drafts channel namespace (default 'default')")
+	mailProxy := fs.String("mail-proxy", os.Getenv("AETHER_MAIL_PROXY"), "Optional outbound proxy for IMAP (e.g. socks5://... or http://...)")
 	mailWorkersDef := 0
 	if envW := strings.TrimSpace(os.Getenv("AETHER_MAIL_WORKERS")); envW != "" {
 		if n, err := strconv.Atoi(envW); err == nil && n > 0 {
 			mailWorkersDef = n
 		}
 	}
-	mailWorkers := flag.Int("mail-workers", mailWorkersDef, "Parallel IMAP TX APPEND lanes for Mail Drafts (0 = auto 4 lanes, range 1..6; or AETHER_MAIL_WORKERS)")
-	mailAccountsFile := flag.String("mail-accounts-file", os.Getenv("AETHER_MAIL_ACCOUNTS_FILE"), "Optional JSON file listing multiple simultaneous Mail Drafts mailboxes (e.g. /etc/aether/mail_accounts.json)")
-	psk := flag.String("psk", "", "Pre-shared key (auto-generated if empty)")
-	printURI := flag.Bool("print-uri", false, "Explicitly print legacy single-PSK client aether:// URI to stdout at startup (disabled by default; ignored when -disable-legacy-psk is set)")
-	usersFile := flag.String("users-file", "", "Optional path to users.json for v8.0 O(1) per-user accounts + hot-reload")
-	disableLegacyPSK := flag.Bool("disable-legacy-psk", false, "Reject legacy single-PSK connections when -users-file has users")
-	identityKey := flag.String("identity-key", defaultIdentityKeyPath(), "Path to persistent 32-byte server static X25519 seed (mode 0600)")
-	serverSeed := flag.String("server-seed", "", "Optional explicit 32-byte hex/base64url server static X25519 seed (overrides -identity-key)")
-	allowedShortIDsFlag := flag.String("allowed-short-ids", "", "Optional comma-separated 16-hex-char allowed Reality ShortIDs (empty allows default all-zero)")
-	sni := flag.String("sni", "", "Cover TLS SNI (defaults to active Reality donor host)")
-	realityDonor := flag.String("reality-donor", "", "Real TLS 1.3 donor host:port for unauthenticated probers (empty = rotating 0x1301 ParityCompatible pool)")
-	donorPool := flag.String("donor-pool", "", "Comma-separated rotating 0x1301 ParityCompatible donor host:port candidates (empty = curated default pool)")
-	donorAuto := flag.Bool("donor-auto", false, "Auto-select nearby TLS 1.3+H2 Reality donor")
-	stealthProfile := flag.String("stealth-profile", core.StealthBalanced, "Anti-ML shaping profile: 'balanced' (<=15% BWO, 0ms) or 'daita-max' (<=2.4x BWO)")
-	anytlsPadding := flag.String("anytls-padding", "", "Optional AnyTLS v2 server-pushed PaddingScheme override")
-	upstream := flag.String("upstream", "", "Bridge mode only: foreign Exit server host:port (e.g. 2.26.137.58:443)")
-	upstreamSNI := flag.String("upstream-sni", "github.com", "Bridge mode only: Hop-2 outer SNI to foreign Exit server")
-	upstreamPSK := flag.String("upstream-psk", "", "Bridge mode only: Hop-2 outer transport PSK (defaults to -psk)")
-	upstreamSpub := flag.String("upstream-spub", "", "Bridge mode only (ZTB v2): foreign Exit server 32B static pubkey (base64url/hex)")
-	upstreamCertPin := flag.String("upstream-certpin", "", "Bridge mode only (ZTB v2): foreign Exit server SHA-256 certpin")
-	bridgeJitterMs := flag.Int("bridge-jitter-ms", 8, "Bridge mode only: max MUFFLER cross-hop decorrelation jitter in ms (-1 to disable)")
-	videoPPF := flag.Int("video-ppf", 5, "Obscura-FEC packets per 33ms video frame (5 = ~135 KB/s)")
-	diagLog := flag.String("diag-log", "", "Optional rotating JSONL diagnostics log path (empty = disabled by default)")
-	telemetryDir := flag.String("telemetry-dir", defaultTelemetryDir(), "Optional Stage-3 R0 rotating JSONL field telemetry directory (empty = disabled by default)")
-	analyzeFile := flag.String("analyze", "", "Offline analyzer mode: parse a server/client JSONL log file and print diagnostic summary")
-	flag.Parse()
+	mailWorkers := fs.Int("mail-workers", mailWorkersDef, "Parallel IMAP TX APPEND lanes for Mail Drafts (0 = auto 4 lanes, range 1..6; or AETHER_MAIL_WORKERS)")
+	mailAccountsFile := fs.String("mail-accounts-file", os.Getenv("AETHER_MAIL_ACCOUNTS_FILE"), "Optional JSON file listing multiple simultaneous Mail Drafts mailboxes (e.g. /etc/aether/mail_accounts.json)")
+	psk := fs.String("psk", "", "Pre-shared key (auto-generated if empty)")
+	printURI := fs.Bool("print-uri", false, "Explicitly print legacy single-PSK client aether:// URI to stdout at startup (disabled by default; ignored when -disable-legacy-psk is set)")
+	usersFile := fs.String("users-file", "", "Optional path to users.json for v8.0 O(1) per-user accounts + hot-reload")
+	disableLegacyPSK := fs.Bool("disable-legacy-psk", false, "Reject legacy single-PSK connections when -users-file has users")
+	identityKey := fs.String("identity-key", defaultIdentityKeyPath(), "Path to persistent 32-byte server static X25519 seed (mode 0600)")
+	serverSeed := fs.String("server-seed", "", "Optional explicit 32-byte hex/base64url server static X25519 seed (overrides -identity-key)")
+	prevServerSeed := fs.String("prev-server-seed", "", "Optional previous 32-byte server static seed accepted during §7.6 zero-reissue key rotation")
+	latestVersion := fs.String("latest-version", "", "Optional signed latest client semver advertised via §6.4 notice-only manifest")
+	releaseURL := fs.String("release-url", "", "Optional signed https:// release URL paired with -latest-version")
+	allowedShortIDsFlag := fs.String("allowed-short-ids", "", "Optional comma-separated 16-hex-char allowed Reality ShortIDs (empty allows default all-zero)")
+	sni := fs.String("sni", "", "Cover TLS SNI (defaults to active Reality donor host)")
+	realityDonor := fs.String("reality-donor", "", "Real TLS 1.3 donor host:port for unauthenticated probers (empty = rotating 0x1301 ParityCompatible pool)")
+	donorPool := fs.String("donor-pool", "", "Comma-separated rotating 0x1301 ParityCompatible donor host:port candidates (empty = curated default pool)")
+	donorAuto := fs.Bool("donor-auto", false, "Auto-select nearby TLS 1.3+H2 Reality donor")
+	stealthProfile := fs.String("stealth-profile", core.StealthBalanced, "Anti-ML shaping profile: 'balanced' (<=15% BWO, 0ms) or 'daita-max' (experimental/deprecated)")
+	anytlsPadding := fs.String("anytls-padding", "", "Optional AnyTLS v2 server-pushed PaddingScheme override")
+	upstream := fs.String("upstream", "", "Bridge mode only: foreign Exit server host:port (e.g. 2.26.137.58:443)")
+	upstreamSNI := fs.String("upstream-sni", "github.com", "Bridge mode only: Hop-2 outer SNI to foreign Exit server")
+	upstreamPSK := fs.String("upstream-psk", "", "Bridge mode only: Hop-2 outer transport PSK (defaults to -psk)")
+	upstreamSpub := fs.String("upstream-spub", "", "Bridge mode only (ZTB v2): foreign Exit server 32B static pubkey (base64url/hex)")
+	upstreamCertPin := fs.String("upstream-certpin", "", "Bridge mode only (ZTB v2): foreign Exit server SHA-256 certpin")
+	bridgeJitterMs := fs.Int("bridge-jitter-ms", 8, "Bridge mode only: max MUFFLER cross-hop decorrelation jitter in ms (-1 to disable)")
+	videoPPF := fs.Int("video-ppf", 5, "Obscura-FEC packets per 33ms video frame (5 = ~135 KB/s)")
+	diagLog := fs.String("diag-log", "", "Optional rotating JSONL diagnostics log path (empty = disabled by default)")
+	telemetryDir := fs.String("telemetry-dir", defaultTelemetryDir(), "Optional Stage-3 R0 rotating JSONL field telemetry directory (empty = disabled by default)")
+	analyzeFile := fs.String("analyze", "", "Offline analyzer mode: parse a server/client JSONL log file and print diagnostic summary")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 	if *analyzeFile != "" {
-		snap, err := diag.AnalyzeJSONLFile(*analyzeFile)
-		if err != nil {
-			log.Fatalf("analyze %s: %v", *analyzeFile, err)
-		}
-		fmt.Printf("=== Aether Log Analyzer (%s, side=%s) ===\n", *analyzeFile, snap.Side)
-		fmt.Printf("Total events: %d | Total errors: %d\n\n", snap.TotalEvents, snap.TotalErrors)
-		fmt.Println("Per-carrier metrics:")
-		for _, k := range []string{"helix", "anytls", "obscura", "huma", "masque", "proxy"} {
-			if m, ok := snap.Carriers[k]; ok {
-				fmt.Printf("  %-8s sessions=%d(fail=%d) streams_ok=%d fail=%d rate=%.1f%% p50=%.0fms p95=%.0fms ttfb50=%.0fms tx=%dB rx=%dB errs=%v\n",
-					k, m.SessionsStarted, m.SessionsFailed, m.StreamsOK, m.StreamsFailed, m.SuccessRatePct, m.ConnectP50Ms, m.ConnectP95Ms, m.TTFBP50Ms, m.TxBytes, m.RxBytes, m.ErrorBreakdown)
-			}
-		}
-		fmt.Println("\nAuto-diagnosed findings:")
-		for _, f := range snap.Findings {
-			fmt.Printf("  [%s] (%s/%s) %s\n      Hint: %s\n", f.Severity, f.Carrier, f.Code, f.Summary, f.Hint)
-		}
-		if len(snap.RecentErrors) > 0 {
-			fmt.Println("\nLast 10 errors:")
-			start := len(snap.RecentErrors) - 10
-			if start < 0 {
-				start = 0
-			}
-			for _, ev := range snap.RecentErrors[start:] {
-				b, _ := json.Marshal(ev)
-				fmt.Println(" ", string(b))
-			}
-		}
-		return
+		return runAnalyzeCLI(*analyzeFile, stdout)
 	}
 	if *mode == "bridge" {
 		if *upstream == "" || *psk == "" {
-			log.Fatal("Bridge mode requires -upstream <EXIT_HOST:PORT> and -psk <BRIDGE_TRANSPORT_PSK>")
+			return fmt.Errorf("Bridge mode requires -upstream <EXIT_HOST:PORT> and -psk <BRIDGE_TRANSPORT_PSK>")
 		}
 		var bSeed []byte
 		if *serverSeed != "" {
 			var err error
 			bSeed, err = core.DecodeKey32(*serverSeed)
 			if err != nil {
-				log.Fatalf("invalid -server-seed: %v", err)
+				return fmt.Errorf("invalid -server-seed: %w", err)
 			}
 		} else {
 			bSeed = make([]byte, 32)
@@ -421,7 +481,7 @@ func main() {
 			var err error
 			upSpub, err = core.DecodeKey32(*upstreamSpub)
 			if err != nil {
-				log.Fatalf("invalid -upstream-spub: %v", err)
+				return fmt.Errorf("invalid -upstream-spub: %w", err)
 			}
 		}
 		var bridgeUserLookup func([8]byte) (string, bool)
@@ -430,7 +490,7 @@ func main() {
 			var uerr error
 			bridgeUsers, uerr = users.NewStore(*usersFile)
 			if uerr != nil {
-				log.Fatalf("bridge users store %s: %v", *usersFile, uerr)
+				return fmt.Errorf("bridge users store %s: %w", *usersFile, uerr)
 			}
 			defer bridgeUsers.Close()
 			_ = bridgeUsers.StartWatch(nil)
@@ -451,20 +511,18 @@ func main() {
 			MaxJitterMs:       *bridgeJitterMs,
 		})
 		if err != nil {
-			log.Fatalf("start helix-ztb v2 bridge: %v", err)
+			return fmt.Errorf("start helix-ztb v2 bridge: %w", err)
 		}
 		defer br.Close()
 		if pub := br.BridgeStaticPub(); len(pub) == 32 {
 			log.Printf("[Helix-ZTB v2] Bridge spub=%s certpin=%s", core.EncodeKey32(pub), br.CertPinHex())
 		}
-		sig := make(chan os.Signal, 1)
-		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-		<-sig
+		<-sigCh
 		log.Println("Helix-ZTB v2 bridge stopping cleanly.")
-		return
+		return nil
 	}
 	if *publicIP == "" {
-		log.Fatal("Please pass -public-ip <YOUR_SERVER_PUBLIC_IP>")
+		return fmt.Errorf("Please pass -public-ip <YOUR_SERVER_PUBLIC_IP>")
 	}
 	if *psk == "" {
 		b := make([]byte, 24)
@@ -478,25 +536,33 @@ func main() {
 		var err error
 		explicitSeed, err = core.DecodeKey32(*serverSeed)
 		if err != nil {
-			log.Fatalf("invalid -server-seed: %v", err)
+			return fmt.Errorf("invalid -server-seed: %w", err)
+		}
+	}
+	var prevSeed []byte
+	if *prevServerSeed != "" {
+		var err error
+		prevSeed, err = core.DecodeKey32(*prevServerSeed)
+		if err != nil {
+			return fmt.Errorf("invalid -prev-server-seed: %w", err)
 		}
 	}
 	allowedShortIDs, err := parseShortIDsFlag(*allowedShortIDsFlag)
 	if err != nil {
-		log.Fatalf("invalid -allowed-short-ids: %v", err)
+		return fmt.Errorf("invalid -allowed-short-ids: %w", err)
 	}
 
 	extraMailCarriers, err := loadMailAccountsFile(*mailAccountsFile)
 	if err != nil {
-		log.Fatalf("invalid -mail-accounts-file: %v", err)
+		return fmt.Errorf("invalid -mail-accounts-file: %w", err)
 	}
 
 	srv, err := core.StartServer(core.ServerConfig{
-		PublicIP:            *publicIP,
-		TCPPort:             *tcpPort,
-		UDPSidecarPort:      *udpSidecarPort,
-		XHTTPPath:                *xhttpPath,
-		XHTTPOriginAddr:          *xhttpOrigin,
+		PublicIP:       *publicIP,
+		TCPPort:        *tcpPort,
+		UDPSidecarPort: *udpSidecarPort,
+		XHTTPPath:      *xhttpPath,
+		XHTTPOriginAddr: *xhttpOrigin,
 		MailCarrier: mail_carrier.Config{
 			Provider:   *mailProvider,
 			ServerAddr: *mailIMAP,
@@ -512,62 +578,51 @@ func main() {
 		UsersFile:                *usersFile,
 		DisableLegacyPSK:         *disableLegacyPSK,
 		ServerStaticSeed:         explicitSeed,
+		PrevServerStaticSeed:     prevSeed,
+		LatestClientVersion:      strings.TrimSpace(*latestVersion),
+		ReleaseURL:               strings.TrimSpace(*releaseURL),
 		RequireExplicitServerKey: true,
 		AllowedShortIDs:          allowedShortIDs,
-		IdentityKeyPath:     *identityKey,
-		SNI:                 *sni,
-		RealityDonor:        *realityDonor,
-		DonorAuto:           *donorAuto,
-		DonorCandidates:     parseDonorPoolFlag(*donorPool),
-		StealthProfile:      core.NormalizeStealthProfile(*stealthProfile),
-		AnyTLSPaddingScheme: *anytlsPadding,
-		VideoFPSPkt:         *videoPPF,
-		DiagLogPath:         *diagLog,
-		TelemetryDir:        *telemetryDir,
+		IdentityKeyPath:          *identityKey,
+		SNI:                      *sni,
+		RealityDonor:             *realityDonor,
+		DonorAuto:                *donorAuto,
+		DonorCandidates:          parseDonorPoolFlag(*donorPool),
+		StealthProfile:           core.NormalizeStealthProfile(*stealthProfile),
+		AnyTLSPaddingScheme:      *anytlsPadding,
+		VideoFPSPkt:              *videoPPF,
+		DiagLogPath:              *diagLog,
+		TelemetryDir:             *telemetryDir,
 	})
 	if err != nil {
-		log.Fatalf("start aether-server: %v", err)
+		return fmt.Errorf("start aether-server: %w", err)
 	}
 	defer srv.Close()
 
 	// §4.4 Never write client credentials / URIs to stdout or systemd journal unless explicitly opted in
 	// via -print-uri AND legacy single-PSK auth is still enabled.
 	if shouldPrintStartupLegacyURI(*printURI, *disableLegacyPSK) {
-		cliCfg := core.DefaultConfig(*publicIP, *psk)
-		cliCfg.TCPPort = *tcpPort
-		cliCfg.SNI = srv.EffectiveSNI()
-		cliCfg.QUICSNI = srv.EffectiveSNI()
-		cliCfg.AltSNIs = srv.AllowedAltSNIs()
-		cliCfg.ServerStaticPub = srv.ServerStaticPubB64()
-		cliCfg.ServerCertPin = srv.CertPinB64()
-		cliCfg.StealthProfile = core.NormalizeStealthProfile(*stealthProfile)
-		cliCfg.DonorAuto = *donorAuto
-		cliCfg.VideoFPSPkt = *videoPPF
-
-		fmt.Println("==================================================================")
-		fmt.Println("AETHER-HELIX CLIENT CONFIG URI (legacy single-PSK, printed via -print-uri):")
-		fmt.Println(cliCfg.ToURI())
-		fmt.Println("==================================================================")
+		fmt.Fprintln(stdout, "==================================================================")
+		fmt.Fprintln(stdout, "AETHER-HELIX CLIENT CONFIG URI (legacy single-PSK, printed via -print-uri):")
+		fmt.Fprintln(stdout, formatStartupLegacyURI(srv, *publicIP, *psk, *tcpPort, *stealthProfile, *donorAuto, *videoPPF))
+		fmt.Fprintln(stdout, "==================================================================")
 	} else if *printURI && *disableLegacyPSK {
 		log.Printf("[Aether] -print-uri ignored because -disable-legacy-psk is enabled; use 'aether-server user uri -name <USER> -public-ip %s' for per-user URIs", *publicIP)
 	} else {
 		log.Printf("[Aether] Startup credential logging suppressed by default (spub=%s certpin=%s; pass -print-uri or use 'aether-server user uri')", srv.ServerStaticPubB64(), srv.CertPinB64())
 	}
 
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-	hup := notifyReloadSignal()
 	for {
 		select {
-		case <-hup:
-			if err := srv.ReloadUsers(); err != nil {
+		case <-hupCh:
+			if cnt, err := handleReloadSignal(srv); err != nil {
 				log.Printf("[Aether] SIGHUP users reload failed: %v", err)
 			} else if srv.UserStore() != nil {
-				log.Printf("[Aether] SIGHUP reloaded users store (%d users)", srv.UserStore().Count())
+				log.Printf("[Aether] SIGHUP reloaded users store (%d users)", cnt)
 			}
-		case <-sig:
+		case <-sigCh:
 			log.Println("Aether server stopping cleanly.")
-			return
+			return nil
 		}
 	}
 }
