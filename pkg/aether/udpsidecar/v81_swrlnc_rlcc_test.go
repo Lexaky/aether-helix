@@ -115,8 +115,8 @@ func TestHybridFECCrossoverBridging(t *testing.T) {
 // TestOlympusRLCCPolicyAndSafetyShield verifies arXiv:2612.14711 decoupled State->Policy->Shield
 // responds properly across clean, bufferbloat, and high-loss regimes with zero allocations.
 func TestOlympusRLCCPolicyAndSafetyShield(t *testing.T) {
-	if OlympusWeightBytes() != 652 {
-		t.Fatalf("unexpected Olympus weight footprint: %d", OlympusWeightBytes())
+	if OlympusWeightBytes() != 0 {
+		t.Fatalf("expected 0 opaque MLP weight bytes after Direction D replacement, got %d", OlympusWeightBytes())
 	}
 
 	cc := NewOlympusController()

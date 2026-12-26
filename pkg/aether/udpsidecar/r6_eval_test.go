@@ -106,13 +106,6 @@ func TestR6SafetyShieldProperties(t *testing.T) {
 	}
 
 	// 3. Verify zero heap allocations on hot ACK inference path.
-	stateVec := [olympusInDim]float32{0.35, 0.12, 0.5, 0.62, 0.1, 0.2}
-	allocsPolicy := testing.AllocsPerRun(100, func() {
-		_ = EvalOlympusPolicy(stateVec)
-	})
-	if allocsPolicy != 0 {
-		t.Fatalf("EvalOlympusPolicy allocated %.1f times/op (want 0)", allocsPolicy)
-	}
 	ccZero := NewOlympusController()
 	sampleSt := CCState{SRTTUs: 45_000, MinRTTUs: 30_000, LossRate: 0.04, Burstiness: 0.5, DeliveryRatio: 0.94}
 	allocsStep := testing.AllocsPerRun(100, func() {

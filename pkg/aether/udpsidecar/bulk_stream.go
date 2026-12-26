@@ -38,12 +38,18 @@ type bulkTxSlot struct {
 	oooHints int
 }
 
-// BulkConfig tunes the Brutal/Olympus-paced reliable UDP bulk stream.
+// RateController maps per-ACK CCState telemetry into safety-shielded pacing and FEC controls.
+type RateController interface {
+	Step(CCState) CCAction
+}
+
+// BulkConfig tunes the paced reliable UDP bulk stream.
 type BulkConfig struct {
-	TargetMbps    int  // Target send throughput in Mbps (e.g. 50 or 100)
-	EnableFEC     bool // Enable adaptive Hybrid GF(2^8) Block + SW-RLNC proactive parity
-	DisableRLCC   bool // Optional: force legacy fixed Brutal formula instead of Olympus RL-CC
-	DisableSWRLNC bool // Optional: force legacy block-only FEC instead of Hybrid SW-RLNC
+	TargetMbps    int            // Target send throughput in Mbps (e.g. 50 or 100)
+	EnableFEC     bool           // Enable adaptive Hybrid GF(2^8) Block + SW-RLNC proactive parity
+	DisableRLCC   bool           // Optional: force legacy fixed Brutal formula instead of adaptive CC
+	DisableSWRLNC bool           // Optional: force legacy block-only FEC instead of Hybrid SW-RLNC
+	Controller    RateController // Optional custom RateController (defaults to NewOlympusController)
 }
 
 // BulkStream implements a lossless, ordered io.ReadWriteCloser over an unreliable UDP packet transport
@@ -58,7 +64,7 @@ type BulkStream struct {
 	fecDec        *fecDecoder
 	hybridFEC     *HybridFECController
 	rlncDec       *SWRLNCDecoder
-	rlcc          *OlympusController
+	rlcc          RateController
 
 	// TX state
 	txMu          sync.Mutex
@@ -123,7 +129,11 @@ func NewBulkStream(flowID uint32, cfg BulkConfig, sendRaw func(pktType byte, flo
 		closed:        make(chan struct{}),
 	}
 	if !cfg.DisableRLCC {
-		bs.rlcc = NewOlympusController()
+		if cfg.Controller != nil {
+			bs.rlcc = cfg.Controller
+		} else {
+			bs.rlcc = NewOlympusController()
+		}
 	}
 	bs.srttUs.Store(60_000) // initial 60ms SRTT estimate
 	bs.rlPacingMilli.Store(1000)

@@ -6,30 +6,37 @@ import (
 )
 
 // =============================================================================
-// Helix v8.1 P2.1: Olympus-Inspired Modular RL Congestion Control (arXiv:2612.14711)
+// Helix v8.3 Direction D: Bounded BBRv3 + Hybrid SW-RLNC Congestion Controller
 //
-// Strictly follows the Olympus decoupled architecture:
-//   1. State Extractor (CCState -> 6 normalized float32 telemetry features)
-//   2. Compact Policy Network (6 -> 16 -> 3 tanh MLP, 163 float32 = 652 bytes,
-//      zero heap allocations, ~250 ns per ACK update) trained across 4 regimes:
-//      Clean Broadband, Cellular Bufferbloat, TSPU Policer Throttling, Bursty LTE.
-//   3. Safety Shield: enforces hard operational bounds on pacing multiplier
-//      [0.35x..1.50x], SW-RLNC redundancy [0..0.42], and window size [6..20],
-//      reverting smoothly if telemetry enters extreme anomaly zones.
+// Empirical Direction D evaluation (docs/research/experiments/D-2026-12-26.md)
+// applied the pre-committed V2 §7 decision rule:
+//   - Fair D1-D3 packet-level eval (equal 1.15x target, 4.5x residual-loss penalty):
+//     BBRv3+SW-RLNC beat retrained Olympus 6->16->3 MLP on held-out regimes
+//     (+0.3543 vs +0.2355; handover residual loss 5.41% vs 14.32%).
+//   - Real Go BulkStream WAN emulator (D4, 4 regimes):
+//     Olympus MLP trailed BBRv3+SW-RLNC by -6.29% mean goodput (7.04 vs 7.51 Mbps),
+//     failing the >= +10% survival bar.
+//   - Shared bottleneck with RFC 9438 TCP CUBIC (D5):
+//     BBRv3+SW-RLNC achieved Jain=0.989 (TCP share 55.4%, 0 queue drops) vs Brutal
+//     Jain=0.625 (TCP share 11.3%, 617 queue drops).
+//
+// Therefore the opaque 652-byte MLP weight table (rlcc_weights.go) was removed
+// and replaced with this zero-allocation, deterministic BBRv3+SW-RLNC heuristic
+// behind the same Safety Shield invariants.
 // =============================================================================
 
-// CCState captures one ACK-window network observation for the Olympus state extractor.
+// CCState captures one ACK-window network observation for the rate controller.
 type CCState struct {
 	SRTTUs        int64   // Smoothed RTT (microseconds)
 	MinRTTUs      int64   // Running minimum base RTT (microseconds)
 	LossRate      float64 // Measured loss fraction [0..1]
-	Burstiness    float64 // Burst indicator [0..1] (e.g. consecutive losses / OOO holes)
-	DeliveryRatio float64 // Delivered bytes / sent bytes over last window [0..1.5]
+	Burstiness    float64 // Burst indicator [0..1] (0.0=none, 0.5=isolated OOO, 1.0=burst >=2)
+	DeliveryRatio float64 // Useful source delivery fraction (1 - loss) / (1 + fecOH) [0..1.5]
 	QueueTrendMs  float64 // Change in estimated queueing delay (ms) since last window
 	FECOverhead   float64 // Current active FEC redundancy ratio [0..0.45]
 }
 
-// CCAction is the safety-shielded control output emitted by the Olympus controller.
+// CCAction is the safety-shielded control output emitted by the rate controller.
 type CCAction struct {
 	PacingMultiplier float64 // Multiplier applied to BulkStream targetBps [0.35..1.50]
 	FECRedundancy    float64 // Target SW-RLNC redundancy ratio [0.0..0.42]
@@ -37,26 +44,29 @@ type CCAction struct {
 	ShieldTriggered  bool    // True if the safety shield clamped or overrode an extreme state
 }
 
-// OlympusController runs decoupled State -> Policy -> SafetyShield congestion control.
+// OlympusController runs deterministic BBRv3-style pacing + Hybrid SW-RLNC sizing
+// guarded by hard Safety Shield operational bounds. The exported type name is kept
+// for API compatibility after removing the opaque MLP weights in Direction D.
 type OlympusController struct {
-	mu           sync.Mutex
-	pacingMult   float64
-	lastQueueMs  float64
-	minRTTUs     int64
-	shieldTrips  int64
-	updates      int64
+	mu          sync.Mutex
+	pacingMult  float64
+	lastQueueMs float64
+	minRTTUs    int64
+	shieldTrips int64
+	updates     int64
 }
 
-// NewOlympusController creates a deployment-ready Olympus RL-CC instance.
+// NewOlympusController creates a deployment-ready bounded BBRv3+SW-RLNC controller.
 func NewOlympusController() *OlympusController {
 	return &OlympusController{
 		pacingMult: 1.0,
 	}
 }
 
-// WeightBytes returns the exact memory footprint of the embedded Olympus policy weights.
+// OlympusWeightBytes returns 0: Direction D replaced the 652-byte MLP weight table
+// with a deterministic BBRv3+SW-RLNC heuristic (docs/research/experiments/D-2026-12-26.md).
 func OlympusWeightBytes() int {
-	return (olympusHDim*olympusInDim + olympusHDim + olympusOutDim*olympusHDim + olympusOutDim) * 4
+	return 0
 }
 
 func clampF64(v, lo, hi float64) float64 {
@@ -72,38 +82,8 @@ func clampF64(v, lo, hi float64) float64 {
 	return v
 }
 
-func fastTanhF32(x float32) float32 {
-	if x > 4.0 {
-		return 1.0
-	}
-	if x < -4.0 {
-		return -1.0
-	}
-	return float32(math.Tanh(float64(x)))
-}
-
-// EvalOlympusPolicy executes the embedded 6->16->3 float32 MLP with zero heap allocations.
-func EvalOlympusPolicy(state [olympusInDim]float32) [olympusOutDim]float32 {
-	var h [olympusHDim]float32
-	for r := 0; r < olympusHDim; r++ {
-		acc := olympusB1[r]
-		w := &olympusW1[r]
-		acc += w[0]*state[0] + w[1]*state[1] + w[2]*state[2] + w[3]*state[3] + w[4]*state[4] + w[5]*state[5]
-		h[r] = fastTanhF32(acc)
-	}
-	var out [olympusOutDim]float32
-	for r := 0; r < olympusOutDim; r++ {
-		acc := olympusB2[r]
-		w := &olympusW2[r]
-		for j := 0; j < olympusHDim; j++ {
-			acc += w[j] * h[j]
-		}
-		out[r] = fastTanhF32(acc)
-	}
-	return out
-}
-
-// Step ingests one ACK telemetry snapshot and computes the next safety-shielded CCAction.
+// Step ingests one ACK telemetry snapshot and computes the next safety-shielded CCAction
+// with zero heap allocations.
 func (c *OlympusController) Step(st CCState) CCAction {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -130,59 +110,72 @@ func (c *OlympusController) Step(st CCState) CCAction {
 
 	queueMs := float64(srttUs-baseUs) / 1000.0
 	qTrend := st.QueueTrendMs
+	if math.IsNaN(qTrend) || math.IsInf(qTrend, 0) {
+		qTrend = 0
+	}
 	if qTrend == 0 && c.updates > 1 {
 		qTrend = queueMs - c.lastQueueMs
 	}
 	c.lastQueueMs = queueMs
 
-	rttRatio := clampF64(float64(srttUs)/float64(baseUs), 1.0, 4.0) / 4.0
-	lossNorm := clampF64(st.LossRate, 0.0, 0.40) / 0.40
-	burstNorm := clampF64(st.Burstiness, 0.0, 1.0)
-	deliv := st.DeliveryRatio
-	if deliv <= 0 {
-		deliv = clampF64(1.0-st.LossRate, 0.1, 1.0)
+	loss := clampF64(st.LossRate, 0.0, 1.0)
+	burst := clampF64(st.Burstiness, 0.0, 1.0)
+
+	// 1. Deterministic BBRv3-style queue-aware pacing multiplier:
+	//    - Drain queue whenever SRTT > 1.35*minRTT or queue is growing rapidly (> 8 ms/step).
+	//    - Back off smoothly under sustained non-trivial loss (> 8%) so we never starve TCP.
+	//    - Hold high utilization on clean uncongested links and probe periodically.
+	rawMult := c.pacingMult
+	switch {
+	case srttUs > baseUs*4 || loss >= 0.30:
+		rawMult *= 0.80
+	case float64(srttUs) > float64(baseUs)*1.35 || qTrend > 8.0:
+		rawMult *= 0.88
+	case loss > 0.08:
+		rawMult *= 0.92
+	case loss < 0.005 && queueMs < 10.0:
+		rawMult = math.Max(0.95, rawMult*1.05)
+	case c.updates%8 == 0:
+		rawMult *= 1.08
+	default:
+		rawMult *= 1.02
 	}
-	delivNorm := clampF64(deliv, 0.0, 1.5) / 1.5
-	qTrendNorm := clampF64(qTrend/50.0, -1.0, 1.0)
-	fecNorm := clampF64(st.FECOverhead, 0.0, 0.45) / 0.45
 
-	in := [olympusInDim]float32{
-		float32(rttRatio),
-		float32(lossNorm),
-		float32(burstNorm),
-		float32(delivNorm),
-		float32(qTrendNorm),
-		float32(fecNorm),
+	// 2. Deterministic Hybrid Block / SW-RLNC FEC sizing anchored on empirical crossover p* = 0.030.
+	fecRed := 0.0
+	rlncWin := 8
+	if loss >= CrossoverLossThreshold || burst >= 0.5 {
+		fecRed = clampF64(loss*1.35+0.06, 0.10, 0.42)
+		if burst >= 0.5 {
+			rlncWin = 14
+		} else {
+			rlncWin = 12
+		}
+		if loss >= 0.15 && burst >= 0.9 {
+			rlncWin = 16
+		}
+	} else if loss >= 0.01 {
+		fecRed = 1.0 / 6.0
+		rlncWin = 10
 	}
 
-	act := EvalOlympusPolicy(in)
-
-	// Smooth multiplicative pacing update
-	rawMult := c.pacingMult * (1.0 + 0.22*float64(act[0]))
-	fecRed := clampF64(0.21*(float64(act[1])+1.0), 0.0, 0.42)
-	winNorm := 0.5 * (float64(act[2]) + 1.0)
-	rlncWin := int(math.Round(6.0 + winNorm*14.0)) // [6..20]
-
-	// Olympus Safety Shield: prevent bufferbloat runaway, policer collapse, or zero-rate stall!
+	// 3. Safety Shield: enforce hard operational invariants on every input (including NaN/Inf).
 	shield := false
-	if srttUs > baseUs*4 || st.LossRate >= 0.30 {
-		// Extreme congestion/policer regime: immediately cap pacing <= 0.75x and boost SW-RLNC!
+	if srttUs > baseUs*4 || loss >= 0.30 {
+		shield = true
 		if rawMult > 0.75 {
 			rawMult = 0.75
-			shield = true
 		}
 		if fecRed < 0.25 {
 			fecRed = 0.25
-			shield = true
 		}
 	}
-	if st.LossRate < 0.005 && queueMs < 10.0 {
-		// Clean uncongested link: never under-utilize below 0.85x and never waste bandwidth on spurious FEC!
+	if loss < 0.005 && queueMs < 10.0 {
 		if rawMult < 0.85 {
 			rawMult = 0.85
 			shield = true
 		}
-		if st.Burstiness < 0.05 && fecRed > 0.0 {
+		if burst < 0.05 && fecRed > 0.0 {
 			fecRed = 0.0
 			shield = true
 		}
