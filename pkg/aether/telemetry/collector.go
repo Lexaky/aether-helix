@@ -216,6 +216,7 @@ type Collector struct {
 	wg        sync.WaitGroup
 	closeOnce sync.Once
 	closed    atomic.Bool
+	sendMu    sync.RWMutex // held for reading while sending on ch, for writing while closing it
 
 	tracesWritten     atomic.Int64
 	helixFlows        atomic.Int64
@@ -487,6 +488,12 @@ func (c *Collector) RecordEvent(ev DPIEvent) {
 }
 
 func (c *Collector) enqueue(it writeItem) {
+	c.sendMu.RLock()
+	defer c.sendMu.RUnlock()
+	if c.closed.Load() {
+		c.dropped.Add(1)
+		return
+	}
 	select {
 	case c.ch <- it:
 	default:
@@ -534,8 +541,10 @@ func (c *Collector) Close() {
 		return
 	}
 	c.closeOnce.Do(func() {
+		c.sendMu.Lock()
 		c.closed.Store(true)
 		close(c.ch)
+		c.sendMu.Unlock()
 		c.wg.Wait()
 	})
 }

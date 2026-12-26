@@ -52,12 +52,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install ProVerif 2.05 (pinned INRIA source build)
+      - name: Install ProVerif 2.05 (pinned INRIA source build with OPAM SHA-256 mirror)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ocaml gcc libc6-dev
-          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o /tmp/proverif2.05.tar.gz https://bblanche.gitlabpages.inria.fr/proverif/proverif2.05.tar.gz
-          echo "4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4  /tmp/proverif2.05.tar.gz" | sha256sum -c -
+          SHA="4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4"
+          curl -fsSL --max-time 25 --retry 2 --retry-delay 3 -o /tmp/proverif2.05.tar.gz \
+            https://bblanche.gitlabpages.inria.fr/proverif/proverif2.05.tar.gz \
+          || curl -fsSL --max-time 45 --retry 3 --retry-delay 5 --retry-all-errors -o /tmp/proverif2.05.tar.gz \
+            "https://opam.ocaml.org/cache/sha256/48/${SHA}"
+          echo "${SHA}  /tmp/proverif2.05.tar.gz" | sha256sum -c -
           tar -xzf /tmp/proverif2.05.tar.gz -C /tmp
           (cd /tmp/proverif2.05 && ./build -nointeract native)
           sudo install -m 0755 /tmp/proverif2.05/proverif /usr/local/bin/proverif
