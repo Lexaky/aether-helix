@@ -373,15 +373,27 @@ func (l *Listener) authenticateClientHello(hs, sid []byte) (mode int, matchedX25
 }
 
 func unwrapTCPConn(c net.Conn) *net.TCPConn {
-	for depth := 0; depth < 8 && c != nil; depth++ {
+	for depth := 0; depth < 16 && c != nil; depth++ {
 		if tc, ok := c.(*net.TCPConn); ok {
 			return tc
 		}
-		u, ok := c.(interface{ Unwrap() net.Conn })
-		if !ok {
-			return nil
+		if u, ok := c.(interface{ Unwrap() net.Conn }); ok {
+			next := u.Unwrap()
+			if next == c {
+				return nil
+			}
+			c = next
+			continue
 		}
-		c = u.Unwrap()
+		if n, ok := c.(interface{ NetConn() net.Conn }); ok {
+			next := n.NetConn()
+			if next == c {
+				return nil
+			}
+			c = next
+			continue
+		}
+		return nil
 	}
 	return nil
 }

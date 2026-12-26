@@ -19,7 +19,8 @@ import (
 )
 
 // CurrentDesyncMode returns the active Reality desync mode via DialPolicy:
-// level 0 = reality.DesyncNone, level 1 = reality.DesyncTLSRecSoft, level >= 2 = reality.DesyncTLSRec.
+// level 0 = reality.DesyncNone, level 1 = reality.DesyncTLSRecSoft,
+// level 2 = reality.DesyncTLSRec, level >= 3 = reality.DesyncTCPOOB (unless base preset pins TLSRec*).
 func (e *ClientEngine) CurrentDesyncMode() string {
 	e.mu.Lock()
 	base := e.cfg.DesyncMode
@@ -33,6 +34,8 @@ func initialDesyncLevel(mode string) int32 {
 		return 1
 	case DesyncPresetTLSRec:
 		return 2
+	case DesyncPresetTCPOOB:
+		return 3
 	default:
 		return 0
 	}
@@ -242,11 +245,12 @@ func (e *ClientEngine) handleSNITimeoutRotation(failedSNI string, dialErr error)
 		Kind:           DialEventDialTimeout,
 		Phase:          reality.DialPhaseClientHelloSent,
 		SNI:            failedSNI,
-		DesyncMode:     reality.DesyncNone, // rotation-only path; fragmentation/PQ streaks handled in onRealityDialTimeout
+		DesyncMode:     reality.DesyncNone, // rotation-only path; fragmentation/PQ/OOB streaks handled in onRealityDialTimeout
 		BaseDesyncMode: cfg.DesyncMode,
 		OuterPQ:        false,
 		ConfigOuterPQ:  cfg.OuterPQ,
 		Candidates:     candidates,
+		RotationOnly:   true,
 	})
 	if !dec.RotatedSNI {
 		return
@@ -556,6 +560,24 @@ func (e *ClientEngine) onRealityDialTimeout(ctx context.Context, cfg Config, sni
 	}
 	if dec.RotatedSNI {
 		e.logSNITimeoutRotation(cfg, sni, dec.NextSNI, dec.NextDesyncMode, dec.ForceClassicPQ, dialErr)
+	}
+	if dec.EscalatedDesync {
+		e.Logf("Silent ClientHello DROP detected (phase=%s, sni=%s) -> escalating next dial to desync=%s (level=%d, next_sni=%s)",
+			phase, sni, dec.NextDesyncMode, dec.NextDesyncLevel, dec.NextSNI)
+		if e.Diag != nil {
+			e.Diag.Record(diag.Event{
+				Level:   "warn",
+				Carrier: "helix",
+				Kind:    "silent_drop_escalate_desync",
+				Error:   dialErr.Error(),
+				Detail: map[string]any{
+					"next_desync_mode":  dec.NextDesyncMode,
+					"next_desync_level": dec.NextDesyncLevel,
+					"sni":               sni,
+					"next_sni":          dec.NextSNI,
+				},
+			})
+		}
 	}
 	if dec.RevertedFrag {
 		e.Logf("Fragmented ClientHello (%s) timed out (possible TSPU multi-segment drop) -> reverting to 1-segment DesyncNone and suppressing fragmentation on this network",
@@ -881,6 +903,7 @@ func (e *ClientEngine) dialHelixLeg(cfg Config, preferred string) (io.ReadWriteC
 	}
 
 	initialSNI := e.currentDialSNI(cfg)
+	initialDesync := e.CurrentDesyncMode()
 	type dialRes struct {
 		conn    io.ReadWriteCloser
 		carrier string
@@ -936,12 +959,17 @@ func (e *ClientEngine) dialHelixLeg(cfg Config, preferred string) (io.ReadWriteC
 	timer.Stop()
 	cancel()
 
-	// If a silent TSPU SNI blackhole rotated activeSNIIdx away from initialSNI, immediately
-	// retry the fastest zero-overhead "direct" leg on the newly rotated SNI(s) before slow fallbacks!
-	if curSNI := e.currentDialSNI(cfg); curSNI != "" && !strings.EqualFold(curSNI, initialSNI) {
-		maxRot := len(e.dialSNICandidates(cfg)) - 1
-		if maxRot > 3 {
-			maxRot = 3
+	// If a silent TSPU SNI blackhole rotated activeSNIIdx away from initialSNI OR escalated desync
+	// (e.g. silent-DROP -> tcp_oob), immediately retry the fastest zero-overhead "direct" leg!
+	curSNI := e.currentDialSNI(cfg)
+	curDesync := e.CurrentDesyncMode()
+	if (curSNI != "" && !strings.EqualFold(curSNI, initialSNI)) || curDesync != initialDesync {
+		maxRot := len(e.dialSNICandidates(cfg))
+		if maxRot < 2 {
+			maxRot = 2
+		}
+		if maxRot > 4 {
+			maxRot = 4
 		}
 		for i := 0; i < maxRot; i++ {
 			if runCtx.Err() != nil {

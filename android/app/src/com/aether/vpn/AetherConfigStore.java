@@ -50,6 +50,7 @@ public final class AetherConfigStore {
     public static final String DESYNC_AUTO = "";
     public static final String DESYNC_TLSREC_SOFT = "tlsrec_soft";
     public static final String DESYNC_TLSREC = "tlsrec";
+    public static final String DESYNC_TCP_OOB = "tcp_oob";
     public static final String CARRIER_MAIL = "mail";
     public static final String MAIL_PROVIDER_YANDEX = "yandex";
     public static final String MAIL_PROVIDER_RAMBLER = "rambler";
@@ -94,6 +95,9 @@ public final class AetherConfigStore {
         }
         if (DESYNC_TLSREC.equals(s)) {
             return DESYNC_TLSREC;
+        }
+        if (DESYNC_TCP_OOB.equals(s) || "oob".equals(s) || "tcpoob".equals(s)) {
+            return DESYNC_TCP_OOB;
         }
         return DESYNC_AUTO;
     }
@@ -407,6 +411,20 @@ public final class AetherConfigStore {
         } catch (Exception ignored) {}
 
         return "";
+    }
+
+    /**
+     * Fast non-blocking existence check (no Keystore IPC) for synchronous TileService.onClick().
+     */
+    public static boolean hasConfigFile(Context ctx) {
+        try {
+            File enc = new File(ctx.getNoBackupFilesDir(), ENC_CFG_FILE);
+            if (enc.isFile() && enc.length() > 0) return true;
+            File legacy = new File(ctx.getFilesDir(), LEGACY_CFG_FILE);
+            return legacy.isFile() && legacy.length() > 0;
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     public static boolean hasValidConfig(Context ctx) {

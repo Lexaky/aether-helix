@@ -160,3 +160,148 @@ func TestDialPolicyDeterministicNoSleep(t *testing.T) {
 		t.Fatalf("§2.5 returning to LTE network failed to restore profile: %+v", backLTE)
 	}
 }
+
+func TestDialPolicySilentDropEscalatesToTCPOOBAndRemembersProfile(t *testing.T) {
+	now := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	clk := func() time.Time { return now }
+	p := NewDialPolicy(clk)
+	cands := []string{"github.com", "www.figma.com", "www.kubernetes.io", "www.docker.com"}
+
+	// Bind to Yota LTE cellular network.
+	p.Observe(DialEvent{Kind: DialEventNetworkChanged, NetworkIdentity: "Cellular|ccmni1|yota", Candidates: cands})
+
+	// Attempt 1 (two parallel Happy Eyeballs legs sharing AttemptID=1): counts as 1 strike, stays DesyncNone, rotates SNI.
+	att1 := p.NextAttemptID()
+	for i := 0; i < 2; i++ {
+		d := p.Observe(DialEvent{
+			Kind:       DialEventDialTimeout,
+			AttemptID:  att1,
+			Phase:      reality.DialPhaseClientHelloSent,
+			SNI:        "github.com",
+			DesyncMode: reality.DesyncNone,
+			Candidates: cands,
+		})
+		if d.NextDesyncMode != reality.DesyncNone || d.EscalatedDesync {
+			t.Fatalf("attempt 1 leg %d unexpectedly escalated desync: %+v", i, d)
+		}
+	}
+	if got := p.CurrentSNI(cands, ""); got != "www.figma.com" {
+		t.Fatalf("expected SNI rotation to www.figma.com after attempt 1, got %q", got)
+	}
+
+	// Attempts 2 & 3 (distinct AttemptIDs): rotate through remaining SNIs before escalating to OOB.
+	for step := 2; step <= 3; step++ {
+		d := p.Observe(DialEvent{
+			Kind:       DialEventDialTimeout,
+			AttemptID:  p.NextAttemptID(),
+			Phase:      reality.DialPhaseClientHelloSent,
+			SNI:        p.CurrentSNI(cands, ""),
+			DesyncMode: reality.DesyncNone,
+			Candidates: cands,
+		})
+		if d.EscalatedDesync || d.NextDesyncMode != reality.DesyncNone {
+			t.Fatalf("attempt %d prematurely escalated before all 4 distinct SNIs failed: %+v", step, d)
+		}
+	}
+
+	// Attempt 4 (distinct AttemptID=4): 4th silent ClientHello DROP -> escalates to DesyncTCPOOB!
+	d4 := p.Observe(DialEvent{
+		Kind:       DialEventDialTimeout,
+		AttemptID:  p.NextAttemptID(),
+		Phase:      reality.DialPhaseClientHelloSent,
+		SNI:        p.CurrentSNI(cands, ""),
+		DesyncMode: reality.DesyncNone,
+		Candidates: cands,
+	})
+	if !d4.EscalatedDesync || d4.NextDesyncMode != reality.DesyncTCPOOB || d4.NextDesyncLevel != 3 {
+		t.Fatalf("expected 4th silent ClientHello DROP to escalate to tcp_oob (level 3), got %+v", d4)
+	}
+
+	// Attempt 5 succeeds on DesyncTCPOOB -> remembered in per-network profile & immune to 10m decay!
+	p.Observe(DialEvent{
+		Kind:       DialEventDialSuccess,
+		SNI:        d4.NextSNI,
+		DesyncMode: reality.DesyncTCPOOB,
+		Carrier:    "direct",
+		Candidates: cands,
+	})
+	now = now.Add(15 * time.Minute)
+	p.Observe(DialEvent{
+		Kind:       DialEventDialSuccess,
+		SNI:        d4.NextSNI,
+		DesyncMode: reality.DesyncTCPOOB,
+		Carrier:    "direct",
+		Candidates: cands,
+	})
+	if got := p.CurrentDesyncMode(""); got != reality.DesyncTCPOOB {
+		t.Fatalf("silent-drop learned tcp_oob decayed unexpectedly after 15m to %q", got)
+	}
+
+	// Switch to Home Wi-Fi -> resets cleanly to DesyncNone.
+	wifiDec := p.Observe(DialEvent{Kind: DialEventNetworkChanged, NetworkIdentity: "Wi-Fi|home-gw", Candidates: cands})
+	if wifiDec.NextDesyncMode != reality.DesyncNone {
+		t.Fatalf("expected clean DesyncNone on Wi-Fi, got %q", wifiDec.NextDesyncMode)
+	}
+
+	// Return to Yota LTE -> restores DesyncTCPOOB on Attempt #1!
+	backLTE := p.Observe(DialEvent{Kind: DialEventNetworkChanged, NetworkIdentity: "Cellular|ccmni1|yota", Candidates: cands})
+	if !backLTE.RestoredNetwork || backLTE.NextDesyncMode != reality.DesyncTCPOOB {
+		t.Fatalf("expected returning to Yota LTE to restore tcp_oob on Attempt #1, got %+v", backLTE)
+	}
+
+	// On a hostile network where initial tcp_oob probe ALSO times out:
+	// 1st probe miss reverts immediately to DesyncNone and marks oobFailedOnNet so it NEVER loops!
+	p.Observe(DialEvent{Kind: DialEventNetworkChanged, NetworkIdentity: "Cellular|hostile-no-urg", Candidates: cands})
+	for i := 0; i < 4; i++ {
+		p.Observe(DialEvent{
+			Kind:       DialEventDialTimeout,
+			AttemptID:  p.NextAttemptID(),
+			Phase:      reality.DialPhaseClientHelloSent,
+			SNI:        p.CurrentSNI(cands, ""),
+			DesyncMode: reality.DesyncNone,
+			Candidates: cands,
+		})
+	}
+	if got := p.CurrentDesyncMode(""); got != reality.DesyncTCPOOB {
+		t.Fatalf("expected initial tcp_oob probe, got %q", got)
+	}
+	rev := p.Observe(DialEvent{
+		Kind:       DialEventDialTimeout,
+		AttemptID:  p.NextAttemptID(),
+		Phase:      reality.DialPhaseClientHelloSent,
+		SNI:        p.CurrentSNI(cands, ""),
+		DesyncMode: reality.DesyncTCPOOB,
+		Candidates: cands,
+	})
+	if !rev.RevertedFrag || rev.NextDesyncMode != reality.DesyncNone {
+		t.Fatalf("expected failed initial tcp_oob probe to revert cleanly to DesyncNone, got %+v", rev)
+	}
+	// Further plain timeouts on this network must NOT re-enter tcp_oob (zero oscillation!).
+	for i := 0; i < 3; i++ {
+		dLoop := p.Observe(DialEvent{
+			Kind:       DialEventDialTimeout,
+			AttemptID:  p.NextAttemptID(),
+			Phase:      reality.DialPhaseClientHelloSent,
+			SNI:        p.CurrentSNI(cands, ""),
+			DesyncMode: reality.DesyncNone,
+			Candidates: cands,
+		})
+		if dLoop.NextDesyncMode != reality.DesyncNone {
+			t.Fatalf("oscillation regression: re-entered %q after oob failed on network", dLoop.NextDesyncMode)
+		}
+	}
+
+	// Verify explicit DesyncPresetTCPOOB normalization + URI roundtrip.
+	if got := NormalizeDesyncMode("oob"); got != DesyncPresetTCPOOB {
+		t.Fatalf("NormalizeDesyncMode(oob) = %q, want %q", got, DesyncPresetTCPOOB)
+	}
+	cfg := DefaultConfig("203.0.113.10", "deadbeefcafebabe0123456789abcdef0123456789abcdef")
+	cfg.DesyncMode = DesyncPresetTCPOOB
+	parsed, err := ParseURI(cfg.ToURI())
+	if err != nil {
+		t.Fatalf("ParseURI(tcp_oob): %v", err)
+	}
+	if parsed.DesyncMode != DesyncPresetTCPOOB {
+		t.Fatalf("URI roundtrip desync=%q, want %q", parsed.DesyncMode, DesyncPresetTCPOOB)
+	}
+}

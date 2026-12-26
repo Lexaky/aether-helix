@@ -98,11 +98,13 @@ public class MainActivity extends Activity {
 
     private static final String[] DESYNC_KEYS = {
             AetherConfigStore.DESYNC_AUTO,
+            AetherConfigStore.DESYNC_TCP_OOB,
             AetherConfigStore.DESYNC_TLSREC_SOFT,
             AetherConfigStore.DESYNC_TLSREC
     };
     private static final String[] DESYNC_LABELS = {
-            "Auto — чистый старт + быстрый torst при RST (рекомендовано)",
+            "Auto — чистый старт + авто-OOB при DROP и torst при RST (рекомендовано)",
+            "TCP OOB — сплит внутри SNI + 1B TCP URG (обход мобильного ТСПУ)",
             "Soft Fragment — мягкая 3-4 фрагментация ClientHello",
             "TLSRec — 2-record сплит внутри SNI"
     };
@@ -139,7 +141,11 @@ public class MainActivity extends Activity {
     });
     private final AtomicBoolean pollInFlight = new AtomicBoolean(false);
     private boolean pendingConnectAfterVpn = false;
+    private boolean pendingAutoConnect = false;
+    private boolean configLoaded = false;
     private boolean currentlyRunning = false;
+    private boolean currentlyConnecting = false;
+    private volatile long connectRequestedMs = 0L;
     private boolean bindRequested = false;
     private boolean coreBound = false;
     // M-15 / Code-F-08: Suppress spinner/switch writes until initial saved config finishes loading
@@ -217,9 +223,15 @@ public class MainActivity extends Activity {
         }
         if (intent.getBooleanExtra(EXTRA_AUTO_CONNECT, false)) {
             intent.removeExtra(EXTRA_AUTO_CONNECT);
-            uiHandler.postDelayed(() -> {
-                if (!currentlyRunning) onToggleConnect();
-            }, 250);
+            if (configLoaded) {
+                uiHandler.post(() -> {
+                    if (!isFinishing() && !isDestroyed() && !currentlyRunning && !currentlyConnecting) {
+                        onToggleConnect();
+                    }
+                });
+            } else {
+                pendingAutoConnect = true;
+            }
         }
     }
 
@@ -836,7 +848,7 @@ public class MainActivity extends Activity {
         o.put("carrier", car);
         o.put("stealth_profile", selectedStealthProfile());
         String dm = selectedDesyncMode();
-        if (!dm.isEmpty()) o.put("desync_mode", dm);
+        o.put("desync_mode", dm);
         o.put("socks_addr", "127.0.0.1:10808");
         o.put("http_addr", "127.0.0.1:10809");
         o.put("video_ppf", parseIntOr(etVideoPpf, 5));
@@ -918,6 +930,8 @@ public class MainActivity extends Activity {
                     selectDesyncSpinner(fallbackDesync);
                     setSplitSwitch(fallbackSplit);
                     setUdpSwitch(fallbackUdp);
+                    configLoaded = true;
+                    pendingAutoConnect = false;
                     return;
                 }
                 try {
@@ -927,6 +941,13 @@ public class MainActivity extends Activity {
                     selectDesyncSpinner(fallbackDesync);
                     setSplitSwitch(fallbackSplit);
                     setUdpSwitch(fallbackUdp);
+                }
+                configLoaded = true;
+                if (pendingAutoConnect) {
+                    pendingAutoConnect = false;
+                    if (!currentlyRunning && !currentlyConnecting) {
+                        onToggleConnect();
+                    }
                 }
             });
         });
@@ -1351,7 +1372,9 @@ public class MainActivity extends Activity {
     }
 
     private void onToggleConnect() {
-        if (currentlyRunning) {
+        if (currentlyRunning || currentlyConnecting) {
+            connectRequestedMs = 0L;
+            currentlyConnecting = false;
             Intent stop = new Intent(this, AetherVpnService.class);
             stop.setAction(AetherVpnService.ACTION_DISCONNECT);
             startService(stop);
@@ -1419,8 +1442,16 @@ public class MainActivity extends Activity {
             } else {
                 startService(it);
             }
-            btnConnect.setText("ПОДКЛЮЧЕНИЕ...");
+            connectRequestedMs = System.currentTimeMillis();
+            currentlyConnecting = true;
+            tvStatusBadge.setText("ПОДКЛЮЧЕНИЕ...");
+            tvStatusBadge.setTextColor(Color.parseColor("#FDE68A"));
+            tvStatusBadge.setBackground(cardBg(Color.parseColor("#451A03"), 8, Color.parseColor("#B45309")));
+            btnConnect.setText("ОТМЕНИТЬ ПОДКЛЮЧЕНИЕ");
+            btnConnect.setBackground(cardBg(Color.parseColor("#B45309"), 10, 0));
         } catch (Exception e) {
+            connectRequestedMs = 0L;
+            currentlyConnecting = false;
             Toast.makeText(this, "Ошибка запуска VPN: " + e.getMessage(), Toast.LENGTH_LONG).show();
         }
     }
@@ -1435,14 +1466,15 @@ public class MainActivity extends Activity {
             pollExec.execute(() -> {
                 try {
                     JSONObject st = AetherCoreBridge.httpJson(appCtx, "GET", "/api/status", null, 1500);
-                    String lastErr = AetherConfigStore.getLastError(appCtx);
+                    JSONObject savedState = AetherConfigStore.loadState(appCtx);
                     uiHandler.post(() -> {
                         if (!isFinishing() && !isDestroyed()) {
-                            renderStatus(st, lastErr);
+                            renderStatus(st, savedState);
                         }
                     });
                 } catch (Exception ignored) {
-                    String err = AetherConfigStore.getLastError(appCtx);
+                    JSONObject savedState = AetherConfigStore.loadState(appCtx);
+                    String err = savedState.optString("last_error", "");
                     if (!err.isEmpty()) {
                         uiHandler.post(() -> {
                             if (!isFinishing() && !isDestroyed()) {
@@ -1459,12 +1491,23 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void renderStatus(JSONObject st, String lastErr) {
+    private void renderStatus(JSONObject st, JSONObject savedState) {
         boolean running = st.optBoolean("running", false);
         boolean tun = st.optBoolean("tun_active", false);
         boolean cronetReady = st.optBoolean("cronet_bridge_ready", false);
         String tunStack = st.optString("tun_stack", "sing-tun");
+        String lastErr = savedState != null ? savedState.optString("last_error", "") : "";
+        boolean storeWant = savedState != null && savedState.optBoolean("want_connected", false);
+        boolean storeRun = savedState != null && savedState.optBoolean("running", false);
+        long storeUpdMs = savedState != null ? savedState.optLong("updated_ms", 0L) : 0L;
+        boolean connecting = VpnLifecycleController.isUiConnecting(
+                running, storeWant, storeRun, storeUpdMs, connectRequestedMs, System.currentTimeMillis()
+        );
         currentlyRunning = running;
+        currentlyConnecting = connecting;
+        if (running || !connecting) {
+            connectRequestedMs = 0L;
+        }
 
         if (running) {
             tvStatusBadge.setText("ПОДКЛЮЧЕНО");
@@ -1472,6 +1515,12 @@ public class MainActivity extends Activity {
             tvStatusBadge.setBackground(cardBg(Color.parseColor("#052E16"), 8, Color.parseColor("#15803D")));
             btnConnect.setText("ОТКЛЮЧИТЬ VPN");
             btnConnect.setBackground(cardBg(Color.parseColor("#B91C1C"), 10, 0));
+        } else if (connecting) {
+            tvStatusBadge.setText("ПОДКЛЮЧЕНИЕ...");
+            tvStatusBadge.setTextColor(Color.parseColor("#FDE68A"));
+            tvStatusBadge.setBackground(cardBg(Color.parseColor("#451A03"), 8, Color.parseColor("#B45309")));
+            btnConnect.setText("ОТМЕНИТЬ ПОДКЛЮЧЕНИЕ");
+            btnConnect.setBackground(cardBg(Color.parseColor("#B45309"), 10, 0));
         } else {
             tvStatusBadge.setText("ОТКЛЮЧЕНО");
             tvStatusBadge.setTextColor(Color.parseColor("#FCA5A5"));

@@ -89,7 +89,7 @@ var settingsCatalog = []settingItem{
 	{key: "carrier", label: "Носитель (Carrier)", kind: fieldEnum, options: []string{"auto", "mail", "helix", "anytls", "huma"}, hint: "auto — Direct Helix | mail — БЕЛЫЕ СПИСКИ (черновики IMAP: Яндекс/Rambler/Mail.ru)"},
 	{key: "stealth", label: "Профиль анти-ML", kind: fieldEnum, options: []string{core.StealthBalanced, core.StealthAdaptive, core.StealthDAITAMax}, hint: "balanced (рек.) | adaptive | daita-max (эксперимент/устар., +188% трафика)"},
 	{key: "strict_mode", label: "Строгий Kill Switch (WFP)", kind: fieldBool, hint: "запретить подключение при сбое WFP StrictRoute (защита от утечки DNS)"},
-	{key: "desync", label: "Desync ClientHello", kind: fieldEnum, options: []string{core.DesyncPresetAuto, core.DesyncPresetTLSRecSoft, core.DesyncPresetTLSRec}, hint: "auto (быстрый torst на RST) | tlsrec_soft (3-4 фрагм.) | tlsrec"},
+	{key: "desync", label: "Desync ClientHello", kind: fieldEnum, options: []string{core.DesyncPresetAuto, core.DesyncPresetTLSRecSoft, core.DesyncPresetTLSRec, core.DesyncPresetTCPOOB}, hint: "auto (авто-OOB на DROP и torst на RST) | tlsrec_soft | tlsrec | tcp_oob (1B TCP URG)"},
 	{key: "sni", label: "Outer TLS SNI", kind: fieldText, hint: "Домен-донор (напр. en.wikipedia.org)"},
 	{key: "alt_snis", label: "Alternate SNIs", kind: fieldText, hint: "Через запятую, для ротации при StallBreaker/torst"},
 	{key: "split_tunnel", label: "Split Tunneling (РФ/LAN)", kind: fieldBool, hint: "РФ (.ru/.рф, банки, VK, Ozon, WB) и LAN напрямую"},

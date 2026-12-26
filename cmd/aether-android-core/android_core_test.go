@@ -1036,3 +1036,36 @@ func TestAndroidMailCarrierDNSTimeoutOuterDialerAndProbe(t *testing.T) {
 		t.Fatalf("expected /api/mail-probe to register system_dns, got %v", got)
 	}
 }
+
+func TestAndroidNetIdentityBindingOnNetworkChange(t *testing.T) {
+	engine := core.NewClientEngine()
+	fakeTun := &fakeMailTunController{}
+	mux := newControlMuxWithDialer(engine, fakeTun, nil, newAndroidOuterDialer())
+
+	body1, _ := json.Marshal(map[string]any{
+		"net_type":   "cellular",
+		"reason":     "available",
+		"system_dns": []string{"188.162.1.1"},
+	})
+	rr1 := httptest.NewRecorder()
+	mux.ServeHTTP(rr1, httptest.NewRequest(http.MethodPost, "/api/network-change", bytes.NewReader(body1)))
+	if rr1.Code != http.StatusOK {
+		t.Fatalf("network-change cellular status=%d", rr1.Code)
+	}
+	cellKey := engine.DialPolicy().CurrentNetKey()
+	if cellKey == "" {
+		t.Fatal("expected non-empty salted network key after cellular /api/network-change")
+	}
+
+	body2, _ := json.Marshal(map[string]any{
+		"net_type":   "wifi",
+		"reason":     "available",
+		"system_dns": []string{"192.168.1.1"},
+	})
+	rr2 := httptest.NewRecorder()
+	mux.ServeHTTP(rr2, httptest.NewRequest(http.MethodPost, "/api/network-change", bytes.NewReader(body2)))
+	wifiKey := engine.DialPolicy().CurrentNetKey()
+	if wifiKey == "" || wifiKey == cellKey {
+		t.Fatalf("expected distinct wifi network key, got wifi=%q cell=%q", wifiKey, cellKey)
+	}
+}

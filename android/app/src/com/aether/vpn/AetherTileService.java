@@ -1,5 +1,6 @@
 package com.aether.vpn;
 
+import android.app.ActivityOptions;
 import android.app.PendingIntent;
 import android.content.ComponentName;
 import android.content.Context;
@@ -27,6 +28,7 @@ public class AetherTileService extends TileService {
     private static final String TAG = "AetherTile";
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private volatile Boolean cachedHasConfig = null;
     private final ExecutorService bgExec = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "aether-tile-bg");
         t.setDaemon(true);
@@ -70,35 +72,51 @@ public class AetherTileService extends TileService {
             return;
         }
 
-        // Validate encrypted config off the main UI thread (AUD-27, CODE-P3-03: never pass plaintext PSK in Intent).
-        final Context appCtx = getApplicationContext();
-        bgExec.execute(() -> {
-            final boolean valid = AetherConfigStore.hasValidConfig(appCtx);
-            mainHandler.post(() -> {
-                if (!valid) {
-                    openMainActivity(false);
-                    return;
-                }
-                Intent vpnPerm = VpnService.prepare(AetherTileService.this);
-                if (vpnPerm != null) {
-                    openMainActivity(true);
-                    return;
-                }
-                renderTile(Tile.STATE_ACTIVE, "Aether Helix", "Подключение...");
-                Intent connect = new Intent(AetherTileService.this, AetherVpnService.class);
-                connect.setAction(AetherVpnService.ACTION_CONNECT);
-                try {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        startForegroundService(connect);
-                    } else {
-                        startService(connect);
-                    }
-                } catch (Exception e) {
-                    Log.e(TAG, "Tile startForegroundService failed", e);
-                    openMainActivity(true);
-                }
-            });
-        });
+        // Android 14/15 (targetSdk 35) BAL & FGS rules: VpnService.prepare(), startForegroundService(),
+        // and startActivityAndCollapse() MUST execute synchronously inside onClick() before returning!
+        // Use the pre-warmed cachedHasConfig (from onStartListening) or a microsecond file check.
+        boolean hasCfg = cachedHasConfig != null
+                ? cachedHasConfig
+                : AetherConfigStore.hasConfigFile(this);
+        if (!hasCfg) {
+            openMainActivity(false);
+            return;
+        }
+        Intent vpnPerm = VpnService.prepare(this);
+        if (vpnPerm != null) {
+            openMainActivity(true);
+            return;
+        }
+        renderTile(Tile.STATE_ACTIVE, "Aether Helix", "Подключение...");
+        Intent connect = new Intent(this, AetherVpnService.class);
+        connect.setAction(AetherVpnService.ACTION_CONNECT);
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(connect);
+            } else {
+                startService(connect);
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "Tile startForegroundService failed; opening MainActivity", e);
+            openMainActivity(true);
+        }
+    }
+
+    // Lazy inner helper so API 34 ActivityOptions.setPendingIntentBackgroundActivityStartMode
+    // never affects class verification on Android 8-13 (minSdk=26).
+    private static final class Api34TileActivityHelper {
+        static void startActivityAndCollapseCompat(TileService svc, Intent intent, int reqCode) {
+            ActivityOptions opts = ActivityOptions.makeBasic();
+            opts.setPendingIntentBackgroundActivityStartMode(
+                    ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+            );
+            PendingIntent pi = PendingIntent.getActivity(
+                    svc, reqCode, intent,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE,
+                    opts.toBundle()
+            );
+            svc.startActivityAndCollapse(pi);
+        }
     }
 
     private void openMainActivity(boolean autoConnect) {
@@ -109,18 +127,18 @@ public class AetherTileService extends TileService {
         }
         try {
             if (Build.VERSION.SDK_INT >= 34) {
-                PendingIntent pi = PendingIntent.getActivity(
-                        this, 77, intent,
-                        PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
-                );
-                startActivityAndCollapse(pi);
+                Api34TileActivityHelper.startActivityAndCollapseCompat(this, intent, autoConnect ? 78 : 77);
             } else {
                 //noinspection deprecation
                 startActivityAndCollapse(intent);
             }
         } catch (Exception e) {
             Log.w(TAG, "startActivityAndCollapse failed, falling back to startActivity", e);
-            startActivity(intent);
+            try {
+                startActivity(intent);
+            } catch (Exception ex) {
+                Log.e(TAG, "Fallback startActivity also failed", ex);
+            }
         }
     }
 
@@ -145,12 +163,14 @@ public class AetherTileService extends TileService {
             int targetState = Tile.STATE_INACTIVE;
             String targetSub = "Настроить";
             try {
+                boolean validCfg = AetherConfigStore.hasValidConfig(appCtx);
+                cachedHasConfig = validCfg;
                 JSONObject st = AetherConfigStore.loadState(appCtx);
                 if (st.optBoolean("running", false) && AetherCoreBridge.isApiAlive(appCtx)) {
                     targetState = Tile.STATE_ACTIVE;
                     targetSub = st.optString("carrier", "HELIX").toUpperCase();
                 } else {
-                    targetSub = AetherConfigStore.hasValidConfig(appCtx) ? "Отключено" : "Настроить";
+                    targetSub = validCfg ? "Отключено" : "Настроить";
                 }
             } catch (Exception e) {
                 Log.w(TAG, "Tile bg status check warning: " + e.getMessage());

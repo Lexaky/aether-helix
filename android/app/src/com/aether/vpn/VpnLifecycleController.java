@@ -246,6 +246,32 @@ public final class VpnLifecycleController {
     }
 
     /**
+     * Determines whether the UI should remain in the "connecting" state across 2s status polls
+     * (prevents MainActivity from flipping the button back to "Connect" during a 7-25s dial).
+     */
+    public static boolean isUiConnecting(
+            boolean coreRunning,
+            boolean storeWantConnected,
+            boolean storeRunning,
+            long storeUpdatedMs,
+            long localConnectReqMs,
+            long nowMs
+    ) {
+        if (coreRunning) {
+            return false;
+        }
+        if (localConnectReqMs > 0L && nowMs >= localConnectReqMs && (nowMs - localConnectReqMs) < 40_000L) {
+            // If :vpn has already persisted a terminal failure/disconnect after our click, stop showing connecting.
+            if (storeUpdatedMs >= localConnectReqMs && !storeWantConnected && !storeRunning) {
+                return false;
+            }
+            return true;
+        }
+        return storeWantConnected && !storeRunning && storeUpdatedMs > 0L
+                && nowMs >= storeUpdatedMs && (nowMs - storeUpdatedMs) < 45_000L;
+    }
+
+    /**
      * Extracts a clean aether:// or aether-pool:// URI from a deep link, QR payload, or shared text.
      */
     public static String extractAetherUri(String raw) {

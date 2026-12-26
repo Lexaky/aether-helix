@@ -200,6 +200,9 @@ func newControlMuxWithDialer(engine *core.ClientEngine, tunMgr tunController, cr
 			if outer != nil && len(netMeta.SystemDNS) > 0 {
 				outer.SetSystemDNS(netMeta.SystemDNS)
 			}
+			if nid := buildAndroidNetIdentity(netMeta.NetType, netMeta.SystemDNS); nid != "" {
+				engine.NotifyNetworkIdentity(nid)
+			}
 		}
 		applyAndroidConfigDefaults(&cfg)
 		tunMgr.SetMailMode(cfg.Carrier == core.CarrierMail)
@@ -249,7 +252,11 @@ func newControlMuxWithDialer(engine *core.ClientEngine, tunMgr tunController, cr
 		}
 		tunMgr.ResetDNSConn()
 		tunMgr.ResetNetwork()
-		engine.NotifyNetworkChange()
+		if nid := buildAndroidNetIdentity(req.NetType, req.SystemDNS); nid != "" {
+			engine.NotifyNetworkIdentity(nid)
+		} else {
+			engine.NotifyNetworkChange()
+		}
 		engine.TriggerNetworkHandover()
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true}`))
@@ -380,4 +387,17 @@ func newControlMuxWithDialer(engine *core.ClientEngine, tunMgr tunController, cr
 	})
 
 	return mux
+}
+
+func buildAndroidNetIdentity(netType string, sysDNS []string) string {
+	nt := strings.ToLower(strings.TrimSpace(netType))
+	if nt == "" || nt == "unknown" {
+		return ""
+	}
+	for _, d := range sysDNS {
+		if s := strings.ToLower(strings.TrimSpace(d)); s != "" {
+			return "android|" + nt + "|" + s
+		}
+	}
+	return "android|" + nt
 }

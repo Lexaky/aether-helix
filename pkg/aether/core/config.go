@@ -94,11 +94,12 @@ const (
 	StealthDAITAMax = "daita-max" // EXPERIMENTAL/DEPRECATED (§8.3): +188.6% BWO, does not lower post-HS ML AUC
 )
 
-// DesyncMode presets select optional outer TLS ClientHello record fragmentation.
+// DesyncMode presets select optional outer TLS ClientHello desync / fragmentation.
 const (
-	DesyncPresetAuto       = ""                        // Auto: clean start, fast torst + StallBreaker auto-escalation
+	DesyncPresetAuto       = ""                        // Auto: clean start, fast torst + silent-DROP OOB + StallBreaker auto-escalation
 	DesyncPresetTLSRecSoft = reality.DesyncTLSRecSoft  // "tlsrec_soft": 3-4 non-micro TLS 1.3 record fragments with soft jitter
 	DesyncPresetTLSRec     = reality.DesyncTLSRec      // "tlsrec": 2-record TLS split inside SNI
+	DesyncPresetTCPOOB     = reality.DesyncTCPOOB      // "tcp_oob": SNI-mid TCP split + 1-byte TCP MSG_OOB urgent pointer
 )
 
 // DefaultTCPPort is the default Aether listener port (443 for clean HTTPS/Reality parity).
@@ -117,13 +118,15 @@ func NormalizeStealthProfile(p string) string {
 }
 
 // NormalizeDesyncMode maps user/config desync mode input to canonical values:
-// "" (auto), "tlsrec_soft", or "tlsrec".
+// "" (auto), "tlsrec_soft", "tlsrec", or "tcp_oob".
 func NormalizeDesyncMode(m string) string {
 	switch strings.ToLower(strings.TrimSpace(m)) {
 	case DesyncPresetTLSRecSoft, "soft", "soft_frag", "frag":
 		return DesyncPresetTLSRecSoft
 	case DesyncPresetTLSRec:
 		return DesyncPresetTLSRec
+	case DesyncPresetTCPOOB, "oob", "tcpoob":
+		return DesyncPresetTCPOOB
 	default:
 		return DesyncPresetAuto
 	}

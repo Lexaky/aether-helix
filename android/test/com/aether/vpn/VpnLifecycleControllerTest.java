@@ -143,11 +143,35 @@ public final class VpnLifecycleControllerTest {
         passed++;
     }
 
+    private static void testUiConnectingStatePreservedAcrossPolls() {
+        long t0 = 1_000_000L;
+        // 1. User just tapped Connect (t0); 2s later core is still dialing and :vpn hasn't flushed state yet.
+        check(VpnLifecycleController.isUiConnecting(false, false, false, t0 - 5000L, t0, t0 + 2000L),
+                "keep connecting during initial 2s dial before store write");
+        // 2. :vpn persisted want_connected=true, running=false -> stays connecting for full 7.5s Mail/Helix dial.
+        check(VpnLifecycleController.isUiConnecting(false, true, false, t0 + 500L, t0, t0 + 8000L),
+                "keep connecting while :vpn reports want_connected=true");
+        // 3. Even when started from Quick Tile (localConnectReqMs=0), store want_connected=true shows connecting.
+        check(VpnLifecycleController.isUiConnecting(false, true, false, t0 + 500L, 0L, t0 + 5000L),
+                "show connecting when started from Quick Settings Tile");
+        // 4. Once :vpn persists a failure after t0 (want_connected=false), immediately drop connecting state.
+        check(!VpnLifecycleController.isUiConnecting(false, false, false, t0 + 3000L, t0, t0 + 3500L),
+                "clear connecting immediately on post-click failure");
+        // 5. Once coreRunning=true, connecting becomes false.
+        check(!VpnLifecycleController.isUiConnecting(true, true, true, t0 + 7000L, t0, t0 + 7500L),
+                "clear connecting once connected");
+        // 6. Stale >45s want_connected never hangs UI forever.
+        check(!VpnLifecycleController.isUiConnecting(false, true, false, t0, 0L, t0 + 50_000L),
+                "expire stale connecting state after 45s");
+        passed++;
+    }
+
     public static void main(String[] args) {
         testStartupConnectAndDisconnectSerialization();
         testVpnPermissionRevoke();
         testNetworkChangePropagationAndDebounce();
         testExtractAetherUriDeepLinkAndQr();
-        System.out.println("VpnLifecycleControllerTest: " + passed + "/4 PASS");
+        testUiConnectingStatePreservedAcrossPolls();
+        System.out.println("VpnLifecycleControllerTest: " + passed + "/5 PASS");
     }
 }

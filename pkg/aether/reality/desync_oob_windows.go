@@ -16,8 +16,8 @@ var (
 const winMsgOOB = 0x1
 
 func sendTCPOOB(c net.Conn, b byte) error {
-	tc, ok := c.(*net.TCPConn)
-	if !ok {
+	tc := unwrapTCPConn(c)
+	if tc == nil {
 		return nil
 	}
 	rc, err := tc.SyscallConn()

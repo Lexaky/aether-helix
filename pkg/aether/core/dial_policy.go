@@ -58,6 +58,7 @@ type DialEvent struct {
 	AckedBytes      int64
 	RxBytes         int64
 	Curtain         bool
+	RotationOnly    bool // true for rotation-only helpers (no streak / desync escalation)
 }
 
 // DialDecision summarizes the state transition chosen by DialPolicy.Observe.
@@ -71,6 +72,7 @@ type DialDecision struct {
 	FragSuppressed    bool
 	RotatedSNI        bool
 	RevertedFrag      bool
+	EscalatedDesync   bool
 	TriggeredPQFall   bool
 	ThrottledBurn     bool
 	BurstCount        int
@@ -114,10 +116,15 @@ type DialPolicy struct {
 	forceClassicOuterPQ     bool
 	pqTimeoutStreak         int32
 	desyncTimeoutStreak     int32
+	plainTimeoutStreak      int32
 	lastPQStrikeAttempt     uint64
 	lastDesyncStrikeAttempt uint64
+	lastPlainStrikeAttempt  uint64
 	fragSuppressedOnNet     bool
 	fragSuppressedUntil     time.Time // Back-compat / fallback expiry when no named network is bound
+	oobFailedOnNet          bool
+	oobProvenOnNet          bool
+	silentDropEscalated     bool
 	lastDesyncEscalate      time.Time
 	lastStallSNIRotate      time.Time
 	curtainBurstStart       time.Time
@@ -364,10 +371,15 @@ func (p *DialPolicy) ResetForStart(baseDesyncMode string) {
 	p.forceClassicOuterPQ = false
 	p.pqTimeoutStreak = 0
 	p.desyncTimeoutStreak = 0
+	p.plainTimeoutStreak = 0
 	p.lastPQStrikeAttempt = 0
 	p.lastDesyncStrikeAttempt = 0
+	p.lastPlainStrikeAttempt = 0
 	p.fragSuppressedOnNet = false
 	p.fragSuppressedUntil = time.Time{}
+	p.oobFailedOnNet = false
+	p.oobProvenOnNet = false
+	p.silentDropEscalated = false
 	p.lastDesyncEscalate = time.Time{}
 	p.lastStallSNIRotate = time.Time{}
 	p.curtainBurstStart = time.Time{}
@@ -407,10 +419,14 @@ func (p *DialPolicy) desyncModeLocked(cfgDesyncMode string) string {
 	case 2:
 		return reality.DesyncTLSRec
 	default:
-		if NormalizeDesyncMode(cfgDesyncMode) == DesyncPresetTLSRecSoft {
+		switch NormalizeDesyncMode(cfgDesyncMode) {
+		case DesyncPresetTLSRecSoft:
 			return reality.DesyncTLSRecSoft
+		case DesyncPresetTLSRec:
+			return reality.DesyncTLSRec
+		default:
+			return reality.DesyncTCPOOB
 		}
-		return reality.DesyncTLSRec
 	}
 }
 
@@ -602,7 +618,14 @@ func (p *DialPolicy) restoreProfileLocked(netKey string, now time.Time) bool {
 	p.preferredSNI = prof.WorkingSNI
 	p.preferredMode = prof.DesyncMode
 	p.fragSuppressedOnNet = prof.SuppressFragmentation
-	if prof.SuppressFragmentation {
+	if prof.DesyncMode == reality.DesyncTCPOOB {
+		p.desyncLevel = initialDesyncLevel(prof.DesyncMode)
+		p.oobProvenOnNet = true
+		p.silentDropEscalated = true
+		if prof.SuppressFragmentation {
+			p.fragSuppressedUntil = prof.ExpiresAt
+		}
+	} else if prof.SuppressFragmentation {
 		p.fragSuppressedUntil = prof.ExpiresAt
 		p.desyncLevel = 0
 	} else {
@@ -639,7 +662,7 @@ func (p *DialPolicy) Observe(ev DialEvent) DialDecision {
 			}
 		}
 		// Persist current network's learned state before switching away.
-		if p.currentNetKey != "" && (p.preferredSNI != "" || p.fragSuppressedOnNet || p.forceClassicOuterPQ) {
+		if p.currentNetKey != "" && (p.preferredSNI != "" || p.fragSuppressedOnNet || p.forceClassicOuterPQ || p.oobProvenOnNet) {
 			p.saveProfileLocked(now, p.preferredSNI, p.desyncModeLocked(ev.BaseDesyncMode), ev.Carrier, !p.forceClassicOuterPQ)
 		}
 		// Full transient reset for the new network.
@@ -650,10 +673,15 @@ func (p *DialPolicy) Observe(ev DialEvent) DialDecision {
 		p.forceClassicOuterPQ = false
 		p.pqTimeoutStreak = 0
 		p.desyncTimeoutStreak = 0
+		p.plainTimeoutStreak = 0
 		p.lastPQStrikeAttempt = 0
 		p.lastDesyncStrikeAttempt = 0
+		p.lastPlainStrikeAttempt = 0
 		p.fragSuppressedOnNet = false
 		p.fragSuppressedUntil = time.Time{}
+		p.oobFailedOnNet = false
+		p.oobProvenOnNet = false
+		p.silentDropEscalated = false
 		p.lastDesyncEscalate = time.Time{}
 		p.lastStallSNIRotate = time.Time{}
 		p.curtainBurstStart = time.Time{}
@@ -679,14 +707,21 @@ func (p *DialPolicy) Observe(ev DialEvent) DialDecision {
 		p.lastErrPhase = ""
 		p.pqTimeoutStreak = 0
 		p.desyncTimeoutStreak = 0
+		p.plainTimeoutStreak = 0
 		p.lastPQStrikeAttempt = 0
 		p.lastDesyncStrikeAttempt = 0
+		p.lastPlainStrikeAttempt = 0
 		if ev.SNI != "" {
 			p.preferredSNI = ev.SNI
 		}
+		curMode := p.desyncModeLocked(ev.BaseDesyncMode)
+		if curMode == reality.DesyncTCPOOB || ev.DesyncMode == reality.DesyncTCPOOB {
+			p.oobProvenOnNet = true
+			p.oobFailedOnNet = false
+		}
 		base := initialDesyncLevel(ev.BaseDesyncMode)
 		decayed := false
-		if p.desyncLevel > base && !p.lastDesyncEscalate.IsZero() && now.Sub(p.lastDesyncEscalate) >= 10*time.Minute {
+		if p.desyncLevel > base && !p.silentDropEscalated && !p.lastDesyncEscalate.IsZero() && now.Sub(p.lastDesyncEscalate) >= 10*time.Minute {
 			p.desyncLevel--
 			p.lastDesyncEscalate = now
 			decayed = true
@@ -755,15 +790,45 @@ func (p *DialPolicy) Observe(ev DialEvent) DialDecision {
 			}
 		}
 
-		// 2. Fragmentation Death-Spiral Breaker (§2.3 attempt-dedup + §2.5 per-network persistence).
-		if ev.DesyncMode != reality.DesyncNone && initialDesyncLevel(ev.BaseDesyncMode) == 0 {
+		// 2. Fragmentation / OOB Timeout Breaker (§2.3 attempt-dedup + §2.5 per-network persistence).
+		if !ev.RotationOnly && ev.DesyncMode != reality.DesyncNone && initialDesyncLevel(ev.BaseDesyncMode) == 0 {
 			if ev.AttemptID == 0 || p.lastDesyncStrikeAttempt != ev.AttemptID {
 				p.lastDesyncStrikeAttempt = ev.AttemptID
 				p.desyncTimeoutStreak++
-				if p.desyncTimeoutStreak >= 2 {
+				if ev.DesyncMode == reality.DesyncTCPOOB {
+					// Initial silent-drop OOB probe reverts after 1 miss so multi-SNI cluster blocks
+					// never burn extra attempts; once OOB has succeeded on this network (oobProvenOnNet),
+					// require 2 independent misses before discarding a proven working OOB profile.
+					limit := int32(1)
+					if p.oobProvenOnNet {
+						limit = 2
+					}
+					if p.desyncTimeoutStreak >= limit {
+						wasLevel := p.desyncLevel
+						p.desyncLevel = 0
+						p.desyncTimeoutStreak = 0
+						p.plainTimeoutStreak = 0
+						p.oobFailedOnNet = true
+						p.oobProvenOnNet = false
+						p.silentDropEscalated = false
+						if limit >= 2 {
+							p.sniCooldown = make(map[string]time.Time, 8)
+						}
+						if p.currentNetKey != "" {
+							p.saveProfileLocked(now, "", reality.DesyncNone, ev.Carrier, !p.forceClassicOuterPQ)
+						}
+						if wasLevel > 0 {
+							dec.RevertedFrag = true
+							dec.Changed = true
+							dec.Reason = "oob_reverted_single_seg"
+						}
+					}
+				} else if p.desyncTimeoutStreak >= 2 {
 					wasLevel := p.desyncLevel
 					p.desyncLevel = 0
 					p.desyncTimeoutStreak = 0
+					p.plainTimeoutStreak = 0
+					p.silentDropEscalated = false
 					p.fragSuppressedOnNet = true
 					p.fragSuppressedUntil = now.Add(defaultNetworkProfileTTL)
 					p.sniCooldown = make(map[string]time.Time, 8)
@@ -787,6 +852,7 @@ func (p *DialPolicy) Observe(ev DialEvent) DialDecision {
 				if p.pqTimeoutStreak >= 2 || len(ev.Candidates) <= 1 {
 					if !p.forceClassicOuterPQ {
 						p.forceClassicOuterPQ = true
+						p.plainTimeoutStreak = 0
 						p.sniCooldown = make(map[string]time.Time, 8)
 						if p.currentNetKey != "" {
 							p.saveProfileLocked(now, "", p.desyncModeLocked(ev.BaseDesyncMode), ev.Carrier, false)
@@ -794,6 +860,33 @@ func (p *DialPolicy) Observe(ev DialEvent) DialDecision {
 						dec.TriggeredPQFall = true
 						dec.Changed = true
 					}
+				}
+			}
+		}
+
+		// 4. Silent ClientHello DROP Escalation (e.g. mobile TSPU silently dropping unfragmented
+		// ClientHello without TCP RST): after 4 independent plain client_hello_sent timeouts
+		// across distinct SNIs (or fewer when fewer SNI candidates exist, e.g. exhausting a 4-SNI
+		// pool before blaming desync), probe DesyncTCPOOB (SNI-mid TCP split + 1-byte TCP MSG_OOB
+		// urgent pointer) if OOB has not failed on this network.
+		if !ev.RotationOnly && !dec.TriggeredPQFall && ev.DesyncMode == reality.DesyncNone && initialDesyncLevel(ev.BaseDesyncMode) == 0 && p.desyncLevel == 0 && !p.oobFailedOnNet {
+			if ev.AttemptID == 0 || p.lastPlainStrikeAttempt != ev.AttemptID {
+				p.lastPlainStrikeAttempt = ev.AttemptID
+				p.plainTimeoutStreak++
+				plainLimit := int32(4)
+				if len(ev.Candidates) > 0 && int32(len(ev.Candidates)) < plainLimit {
+					plainLimit = int32(len(ev.Candidates))
+				}
+				if p.plainTimeoutStreak >= plainLimit {
+					p.desyncLevel = 3 // DesyncTCPOOB
+					p.plainTimeoutStreak = 0
+					p.desyncTimeoutStreak = 0
+					p.silentDropEscalated = true
+					p.lastDesyncEscalate = now
+					p.stallEscalations++
+					dec.EscalatedDesync = true
+					dec.Changed = true
+					dec.Reason = "silent_drop_escalate_tcp_oob"
 				}
 			}
 		}
