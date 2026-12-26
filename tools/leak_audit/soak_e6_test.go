@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"runtime"
 	"runtime/pprof"
@@ -29,7 +30,43 @@ import (
 	"proto-lab/pkg/fep"
 )
 
-var e6SoakDuration = flag.Duration("e6-soak", 8*time.Second, "duration for E6 multi-subsystem stress & leak soak test (e.g. -e6-soak=24h)")
+var (
+	e6SoakDuration  = flag.Duration("e6-soak", 8*time.Second, "duration for E6 multi-subsystem stress & leak soak test (e.g. -e6-soak=24h)")
+	e6SoakPace      = flag.Duration("e6-pace", 0, "optional inter-iteration sleep per worker for low-CPU 24h VPS soak (e.g. 150ms)")
+	e6ReportEvery   = flag.Duration("e6-report-interval", 0, "optional periodic telemetry & pprof snapshot interval (e.g. 30m)")
+	e6ProfileDir    = flag.String("e6-profile-dir", "", "optional directory to save periodic start/mid/end pprof heap & goroutine profiles")
+)
+
+func sleepOrStop(d time.Duration, stopCh <-chan struct{}) bool {
+	if d <= 0 {
+		return true
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-stopCh:
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+func saveSoakProfile(dir, tag string) {
+	if dir == "" {
+		return
+	}
+	_ = os.MkdirAll(dir, 0o755)
+	if p := pprof.Lookup("goroutine"); p != nil {
+		var buf bytes.Buffer
+		_ = p.WriteTo(&buf, 1)
+		_ = os.WriteFile(filepath.Join(dir, tag+"_goroutine.txt"), buf.Bytes(), 0o644)
+	}
+	runtime.GC()
+	if f, err := os.Create(filepath.Join(dir, tag+"_heap.pprof")); err == nil {
+		_ = pprof.WriteHeapProfile(f)
+		_ = f.Close()
+	}
+}
 
 type e6SoakStats struct {
 	midSnap     runtimeSnap
@@ -126,6 +163,10 @@ func runE6MultiSubsystemSoak(t *testing.T, dur time.Duration) e6SoakStats {
 		errCount    atomic.Int64
 	)
 
+	pace := *e6SoakPace
+	reportEvery := *e6ReportEvery
+	profDir := strings.TrimSpace(*e6ProfileDir)
+
 	var wg sync.WaitGroup
 
 	// Worker 1: HLXA + Conflux multiplexed TCP session cycles with frequent ratchets
@@ -169,6 +210,9 @@ func runE6MultiSubsystemSoak(t *testing.T, dur time.Duration) e6SoakStats {
 			if err != nil {
 				errCount.Add(1)
 				legWG.Wait()
+				if !sleepOrStop(pace, stopCh) {
+					return
+				}
 				continue
 			}
 			st, err := sess.OpenStream()
@@ -192,6 +236,9 @@ func runE6MultiSubsystemSoak(t *testing.T, dur time.Duration) e6SoakStats {
 			}
 			_ = sess.Close()
 			legWG.Wait()
+			if !sleepOrStop(pace, stopCh) {
+				return
+			}
 		}
 	}()
 
@@ -247,6 +294,9 @@ func runE6MultiSubsystemSoak(t *testing.T, dur time.Duration) e6SoakStats {
 			srvPtr.Store(nil)
 			_ = cli.Close()
 			_ = srv.Close()
+			if !sleepOrStop(pace, stopCh) {
+				return
+			}
 		}
 	}()
 
@@ -299,6 +349,9 @@ func runE6MultiSubsystemSoak(t *testing.T, dur time.Duration) e6SoakStats {
 				errCount.Add(1)
 			}
 			_ = st.Close()
+			if !sleepOrStop(pace, stopCh) {
+				return
+			}
 		}
 	}()
 
@@ -306,7 +359,11 @@ func runE6MultiSubsystemSoak(t *testing.T, dur time.Duration) e6SoakStats {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		tick := time.NewTicker(900 * time.Millisecond)
+		rotEvery := 900 * time.Millisecond
+		if pace > 0 && dur >= time.Minute {
+			rotEvery = 30 * time.Second
+		}
+		tick := time.NewTicker(rotEvery)
 		defer tick.Stop()
 		n := 0
 		for {
@@ -371,20 +428,60 @@ func runE6MultiSubsystemSoak(t *testing.T, dur time.Duration) e6SoakStats {
 			})
 			policyIters.Add(1)
 			i++
-			if i%50 == 0 {
+			if pace > 0 {
+				if !sleepOrStop(pace, stopCh) {
+					return
+				}
+			} else if i%50 == 0 {
 				time.Sleep(2 * time.Millisecond)
 			}
 		}
 	}()
 
-	// Midpoint telemetry snapshot
-	time.Sleep(dur / 2)
-	mid := settleAndSnapshot()
-	t.Logf("[E6 MIDPOINT] %s | tcp=%d udp=%d xhttp=%d rot=%d revoke=%d policy=%d errs=%d",
-		mid, tcpIters.Load(), udpIters.Load(), xhttpIters.Load(),
-		rotIters.Load(), revokeIters.Load(), policyIters.Load(), errCount.Load())
+	// Periodic telemetry & midpoint snapshot loop
+	startAt := time.Now()
+	endAt := startAt.Add(dur)
+	midAt := startAt.Add(dur / 2)
+	var mid runtimeSnap
+	midTaken := false
+	tickIdx := 0
+	var repTicker *time.Ticker
+	var repC <-chan time.Time
+	if reportEvery > 0 {
+		repTicker = time.NewTicker(reportEvery)
+		repC = repTicker.C
+		defer repTicker.Stop()
+	}
+	saveSoakProfile(profDir, "start")
+	endTimer := time.NewTimer(dur)
+	defer endTimer.Stop()
+	midTimer := time.NewTimer(dur / 2)
+	defer midTimer.Stop()
 
-	time.Sleep(dur - dur/2)
+	for done := false; !done; {
+		select {
+		case <-endTimer.C:
+			done = true
+		case <-midTimer.C:
+			if !midTaken {
+				mid = settleAndSnapshot()
+				midTaken = true
+				saveSoakProfile(profDir, "midpoint")
+				t.Logf("[E6 MIDPOINT %s] %s | tcp=%d udp=%d xhttp=%d rot=%d revoke=%d policy=%d errs=%d",
+					time.Since(startAt).Round(time.Second), mid, tcpIters.Load(), udpIters.Load(), xhttpIters.Load(),
+					rotIters.Load(), revokeIters.Load(), policyIters.Load(), errCount.Load())
+			}
+		case <-repC:
+			tickIdx++
+			snap := settleAndSnapshot()
+			saveSoakProfile(profDir, fmt.Sprintf("tick_%03d", tickIdx))
+			t.Logf("[E6 TICK #%d elapsed=%s rem=%s] %s | tcp=%d udp=%d xhttp=%d rot=%d revoke=%d policy=%d errs=%d",
+				tickIdx, time.Since(startAt).Round(time.Second), time.Until(endAt).Round(time.Second),
+				snap, tcpIters.Load(), udpIters.Load(), xhttpIters.Load(),
+				rotIters.Load(), revokeIters.Load(), policyIters.Load(), errCount.Load())
+		}
+	}
+	_ = midAt
 	close(stopCh)
 	wg.Wait()
 
@@ -433,6 +530,7 @@ func TestE6MultiSubsystemSoakAudit(t *testing.T) {
 		after, settleDur, deltaG, deltaHeapMiB, hp.Len(),
 		st.tcpIters, st.udpIters, st.xhttpIters,
 		st.rotIters, st.revokeIters, st.kickedTotal, st.policyIters, st.errCount)
+	saveSoakProfile(strings.TrimSpace(*e6ProfileDir), "final")
 
 	if st.tcpIters < 5 || st.udpIters < 5 || st.xhttpIters < 5 || st.rotIters < 2 || st.revokeIters < 2 {
 		t.Fatalf("soak workloads made insufficient progress: tcp=%d udp=%d xhttp=%d rot=%d revoke=%d",
