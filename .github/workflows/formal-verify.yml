@@ -28,8 +28,8 @@ jobs:
 
       - name: Install Verifpal 1.6.9 (Linux amd64)
         run: |
-          curl -fsSL -o verifpal.zip https://github.com/symbolicsoft/verifpal/releases/download/v1.6.9/verifpal_1.6.9_linux_amd64.zip
-          curl -fsSL -o checksums.txt https://github.com/symbolicsoft/verifpal/releases/download/v1.6.9/verifpal_1.6.9_checksums.txt
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o verifpal.zip https://github.com/symbolicsoft/verifpal/releases/download/v1.6.9/verifpal_1.6.9_linux_amd64.zip
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o checksums.txt https://github.com/symbolicsoft/verifpal/releases/download/v1.6.9/verifpal_1.6.9_checksums.txt
           grep -E ' \*?verifpal_1\.6\.9_linux_amd64\.zip$' checksums.txt | awk '{print $1 "  verifpal.zip"}' | sha256sum -c -
           unzip -o verifpal.zip -d /tmp/verifpal
           chmod +x /tmp/verifpal/verifpal
@@ -56,7 +56,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ocaml gcc libc6-dev
-          curl -fsSL -o /tmp/proverif2.05.tar.gz https://bblanche.gitlabpages.inria.fr/proverif/proverif2.05.tar.gz
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o /tmp/proverif2.05.tar.gz https://bblanche.gitlabpages.inria.fr/proverif/proverif2.05.tar.gz
           echo "4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4  /tmp/proverif2.05.tar.gz" | sha256sum -c -
           tar -xzf /tmp/proverif2.05.tar.gz -C /tmp
           (cd /tmp/proverif2.05 && ./build -nointeract native)
