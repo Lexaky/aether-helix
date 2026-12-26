@@ -5,7 +5,8 @@ All notable changes to Aether-Helix are documented in this file.
 ## [Unreleased]
 
 ### Changed — Faster and safer `tcp_oob` fallback (`docs/research/experiments/LTE-2026-12-26.md`)
-- `DialPolicy` probes `tcp_oob` after 2 silent ClientHello drops instead of 4. Median cold connect on Yota LTE: `11.7 s` (n=24), was `19.8 s` (n=5).
+- When the first leg gets no ServerHello within 1.8 s on a network without a proven plain ClientHello, the second Happy Eyeballs leg uses `tcp_oob` instead of an identical ClientHello over `h2connect`. Median cold connect on Yota LTE: `2.7 s` (n=24), was `19.8 s` (n=5).
+- `DialPolicy` probes `tcp_oob` after 2 silent ClientHello drops instead of 4 (`11.7 s` without the hedge, n=24).
 - A failed `tcp_oob` probe disables it for 3 minutes instead of until the next network change.
 - Two frozen `tcp_oob` flows within 45 s revert to plain ClientHellos: some LTE paths pass the handshake and then freeze the flow after ~20 KB.
 - A successful dial is credited to the desync mode it actually used, not to the mode the policy has moved on to.

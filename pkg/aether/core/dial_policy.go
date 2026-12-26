@@ -136,6 +136,7 @@ type DialPolicy struct {
 	oobFreezesFlows         bool      // tcp_oob handshakes pass here, but the flows freeze afterwards
 	firstOOBFreeze          time.Time
 	oobProvenOnNet          bool
+	plainProvenOnNet        bool // a ClientHello without desync has completed a handshake on this network
 	silentDropEscalated     bool
 	lastDesyncEscalate      time.Time
 	lastStallSNIRotate      time.Time
@@ -393,6 +394,7 @@ func (p *DialPolicy) ResetForStart(baseDesyncMode string) {
 	p.oobFreezesFlows = false
 	p.firstOOBFreeze = time.Time{}
 	p.oobProvenOnNet = false
+	p.plainProvenOnNet = false
 	p.silentDropEscalated = false
 	p.lastDesyncEscalate = time.Time{}
 	p.lastStallSNIRotate = time.Time{}
@@ -631,6 +633,7 @@ func (p *DialPolicy) restoreProfileLocked(netKey string, now time.Time) bool {
 	}
 	p.preferredSNI = prof.WorkingSNI
 	p.preferredMode = prof.DesyncMode
+	p.plainProvenOnNet = prof.DesyncMode == reality.DesyncNone && prof.WorkingSNI != ""
 	p.fragSuppressedOnNet = prof.SuppressFragmentation
 	if prof.DesyncMode == reality.DesyncTCPOOB {
 		p.desyncLevel = initialDesyncLevel(prof.DesyncMode)
@@ -647,6 +650,16 @@ func (p *DialPolicy) restoreProfileLocked(netKey string, now time.Time) bool {
 	}
 	p.forceClassicOuterPQ = prof.ForceClassicOuterPQ
 	return true
+}
+
+// HedgeWithOOB reports whether the second Happy Eyeballs leg should use tcp_oob because the plain
+// first leg is still silent. It is limited to networks where no plain ClientHello has worked yet,
+// so that a slow answer on a clean network does not put an urgent byte on the wire.
+func (p *DialPolicy) HedgeWithOOB(baseDesyncMode string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return initialDesyncLevel(baseDesyncMode) == 0 && p.desyncLevel == 0 &&
+		!p.plainProvenOnNet && !p.oobFreezesFlows && !p.now().Before(p.oobFailedUntil)
 }
 
 // ladderTopLocked is the highest level the RST/curtain ladder may reach: tcp_oob (3), or tlsrec (2)
@@ -706,6 +719,7 @@ func (p *DialPolicy) Observe(ev DialEvent) DialDecision {
 		p.oobFreezesFlows = false
 		p.firstOOBFreeze = time.Time{}
 		p.oobProvenOnNet = false
+		p.plainProvenOnNet = false
 		p.silentDropEscalated = false
 		p.lastDesyncEscalate = time.Time{}
 		p.lastStallSNIRotate = time.Time{}
@@ -743,10 +757,19 @@ func (p *DialPolicy) Observe(ev DialEvent) DialDecision {
 		if ev.DesyncMode == reality.DesyncTCPOOB {
 			p.oobProvenOnNet = true
 			p.oobFailedUntil = time.Time{}
-		} else if ev.DesyncMode == reality.DesyncNone && p.silentDropEscalated && !p.oobProvenOnNet {
-			// A plain leg won the race before tcp_oob was ever needed: only some SNIs are dropped.
-			p.desyncLevel = base
-			p.silentDropEscalated = false
+			if base == 0 && p.desyncLevel == 0 && !p.plainProvenOnNet && !p.oobFreezesFlows {
+				// A hedged tcp_oob leg (HedgeWithOOB) answered while the plain leg was still silent.
+				p.desyncLevel = 3
+				p.silentDropEscalated = true
+				p.lastDesyncEscalate = now
+			}
+		} else if ev.DesyncMode == reality.DesyncNone {
+			p.plainProvenOnNet = true
+			if p.silentDropEscalated && !p.oobProvenOnNet {
+				// A plain leg won the race before tcp_oob was ever needed: only some SNIs are dropped.
+				p.desyncLevel = base
+				p.silentDropEscalated = false
+			}
 		}
 		decayed := false
 		if p.desyncLevel > base && !p.silentDropEscalated && !p.lastDesyncEscalate.IsZero() && now.Sub(p.lastDesyncEscalate) >= 10*time.Minute {
@@ -909,6 +932,7 @@ func (p *DialPolicy) Observe(ev DialEvent) DialDecision {
 					p.plainTimeoutStreak = 0
 					p.desyncTimeoutStreak = 0
 					p.silentDropEscalated = true
+					p.plainProvenOnNet = false
 					p.oobFreezesFlows = false
 					p.firstOOBFreeze = time.Time{}
 					p.lastDesyncEscalate = now

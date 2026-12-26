@@ -621,6 +621,10 @@ func (e *ClientEngine) dialRealityConn(ctx context.Context, cfg Config, addr, sn
 	if err != nil {
 		return nil, err
 	}
+	forcedMode, hedged := dialDesyncFromContext(ctx)
+	if hedged {
+		rOpts.DesyncMode = forcedMode
+	}
 	carrier := "h2connect"
 	if direct {
 		carrier = "direct"
@@ -663,7 +667,11 @@ func (e *ClientEngine) dialRealityConn(ctx context.Context, cfg Config, addr, sn
 			chosen = ba
 			choiceProb = bp
 			sni = ba.SNI
-			rOpts.DesyncMode = ba.DesyncMode
+			if hedged {
+				chosen.DesyncMode = forcedMode
+			} else {
+				rOpts.DesyncMode = ba.DesyncMode
+			}
 			rOpts.DisableOuterPQ = !ba.OuterPQ
 		}
 	}
@@ -698,6 +706,10 @@ func (e *ClientEngine) dialSingleHelixCarrier(ctx context.Context, cfg Config, c
 	rOpts, err := e.buildRealityDialOptions(cfg)
 	if err != nil {
 		return nil, err
+	}
+
+	if mode, ok := dialDesyncFromContext(ctx); ok {
+		rOpts.DesyncMode = mode
 	}
 
 	// CODE-P0-06: Never fire Android Cronet against raw-IP or self-signed Reality servers.
@@ -953,10 +965,17 @@ func (e *ClientEngine) dialHelixLeg(cfg Config, preferred string) (io.ReadWriteC
 		case <-timer.C:
 			if launched == 1 && len(order) >= 2 {
 				launched = 2
-				go func(c string) {
+				second, legCtx := order[1], ctx
+				if order[0] == "direct" && e.DialPolicy().HedgeWithOOB(cfg.DesyncMode) {
+					// direct and h2connect send the same ClientHello, so a silent drop of the first
+					// predicts a drop of the second. Vary the desync mode instead of the carrier.
+					second, legCtx = "direct", withDialDesync(ctx, reality.DesyncTCPOOB)
+					e.Logf("No ServerHello after %v on a network without a proven plain ClientHello -> hedging with desync=%s", stagger, reality.DesyncTCPOOB)
+				}
+				go func(ctx context.Context, c string) {
 					conn, err := e.dialSingleHelixCarrier(ctx, cfg, c)
 					resCh <- dialRes{conn: conn, carrier: c, err: err}
-				}(order[1])
+				}(legCtx, second)
 			}
 		}
 	}

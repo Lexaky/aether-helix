@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"testing"
 	"time"
@@ -140,4 +141,116 @@ func TestCensorEmulatorYotaSilentDropNeedsURG(t *testing.T) {
 	if err := dial(3 * time.Second); err != nil {
 		t.Fatalf("tcp_oob failed through the emulated filter: %v", err)
 	}
+}
+
+// tcp_oob is hedged only while the network has shown neither a working plain hello nor a reason to
+// avoid tcp_oob, and a hedge that wins becomes the mode of the network.
+func TestDialPolicyHedgeWithOOB(t *testing.T) {
+	now := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	p := NewDialPolicy(func() time.Time { return now })
+	cands := []string{"a.example", "b.example"}
+	success := func(mode string) {
+		p.Observe(DialEvent{Kind: DialEventDialSuccess, SNI: "a.example", DesyncMode: mode, Candidates: cands})
+	}
+	network := func(id string) {
+		p.Observe(DialEvent{Kind: DialEventNetworkChanged, NetworkIdentity: id, Candidates: cands})
+	}
+
+	network("wifi")
+	if !p.HedgeWithOOB("") || p.HedgeWithOOB(DesyncPresetTLSRec) {
+		t.Fatal("an unknown network must allow the hedge in auto mode only")
+	}
+	success(reality.DesyncNone)
+	if p.HedgeWithOOB("") {
+		t.Fatal("hedging although plain hellos work here")
+	}
+	// A stray tcp_oob success must not move a network where plain hellos work.
+	success(reality.DesyncTCPOOB)
+	if got := p.CurrentDesyncMode(""); got != reality.DesyncNone {
+		t.Fatalf("proven plain network switched to %q", got)
+	}
+
+	network("lte")
+	success(reality.DesyncTCPOOB)
+	if got := p.CurrentDesyncMode(""); got != reality.DesyncTCPOOB {
+		t.Fatalf("winning hedge was not adopted, mode %q", got)
+	}
+	network("wifi")
+	if p.HedgeWithOOB("") {
+		t.Fatal("the remembered profile lost that plain hellos work")
+	}
+	network("lte")
+	if got := p.CurrentDesyncMode(""); got != reality.DesyncTCPOOB {
+		t.Fatalf("adopted mode was not remembered, got %q", got)
+	}
+
+	// A hedge that times out is not repeated until oobRetryAfter has passed.
+	network("dead")
+	p.Observe(DialEvent{
+		Kind: DialEventDialTimeout, AttemptID: p.NextAttemptID(), Phase: reality.DialPhaseClientHelloSent,
+		SNI: "a.example", DesyncMode: reality.DesyncTCPOOB, Candidates: cands,
+	})
+	if p.HedgeWithOOB("") {
+		t.Fatal("hedging again right after a failed hedge")
+	}
+	now = now.Add(oobRetryAfter)
+	if !p.HedgeWithOOB("") {
+		t.Fatal("a failed hedge disabled tcp_oob for longer than oobRetryAfter")
+	}
+}
+
+func startOOBTestEngine(t *testing.T, rules censoremu.Rules, prepare func(*ClientEngine)) (*ClientEngine, *censoremu.Proxy) {
+	t.Helper()
+	srv, srvPort, psk := startCensorTestServer(t)
+	proxy := startLocalCensorProxy(t, "127.0.0.1:"+itoa(srvPort), rules)
+	eng := NewClientEngine()
+	eng.DisableBenignSampler(true)
+	if prepare != nil {
+		prepare(eng)
+	}
+	if err := eng.Start(makeCensorClientConfig(srv, proxy.Port(), psk)); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(eng.Stop)
+	return eng, proxy
+}
+
+// The first connect on a Yota-like network must not wait for the plain leg to time out (4 s).
+func TestCensorEmulatorColdStartHedgesOOB(t *testing.T) {
+	echoAddr, stopEcho := startLocalEchoTarget(t)
+	defer stopEcho()
+	var start time.Time
+	eng, _ := startOOBTestEngine(t, censoremu.Rules{DropCHWithoutURG: true}, func(*ClientEngine) { start = time.Now() })
+	verifyEchoStream(t, eng, echoAddr, []byte("cold start"))
+	elapsed := time.Since(start)
+	if elapsed >= 4*time.Second {
+		t.Fatalf("cold start took %v, the hedge did not help", elapsed)
+	}
+	if got := eng.CurrentDesyncMode(); got != reality.DesyncTCPOOB {
+		t.Fatalf("mode after the hedge won = %q", got)
+	}
+	t.Logf("cold start through a URG-only filter: %v", elapsed.Round(time.Millisecond))
+}
+
+// A path that freezes urgent-byte flows but passes plain ones must end up on plain hellos.
+func TestCensorEmulatorFrozenOOBFlowsRecover(t *testing.T) {
+	echoAddr, stopEcho := startLocalEchoTarget(t)
+	defer stopEcho()
+	eng, proxy := startOOBTestEngine(t, censoremu.Rules{FreezeURGAfterBytes: 20 * 1024}, func(eng *ClientEngine) {
+		p := eng.DialPolicy()
+		// A remembered network profile survives Start.
+		p.Observe(DialEvent{Kind: DialEventNetworkChanged, NetworkIdentity: "lte"})
+		p.Observe(DialEvent{Kind: DialEventDialSuccess, SNI: "sni-ok1.example", DesyncMode: reality.DesyncTCPOOB})
+		if got := eng.CurrentDesyncMode(); got != reality.DesyncTCPOOB {
+			t.Fatalf("setup: mode %q", got)
+		}
+	})
+	elapsed := verifyEchoStream(t, eng, echoAddr, bytes.Repeat([]byte("freeze"), 40000))
+	if proxy.FrozenLegs() == 0 {
+		t.Fatal("setup: no flow was frozen")
+	}
+	if got := eng.CurrentDesyncMode(); got == reality.DesyncTCPOOB {
+		t.Fatalf("still on tcp_oob after %d frozen flows", proxy.FrozenLegs())
+	}
+	t.Logf("recovered in %v after %d frozen flows, mode %q", elapsed.Round(time.Millisecond), proxy.FrozenLegs(), eng.CurrentDesyncMode())
 }

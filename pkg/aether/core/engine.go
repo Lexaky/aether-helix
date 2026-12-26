@@ -102,6 +102,18 @@ func dialAttemptIDFromContext(ctx context.Context) uint64 {
 	return 0
 }
 
+type dialDesyncCtxKey struct{}
+
+// withDialDesync makes the Reality dials under ctx use mode instead of the policy's current choice.
+func withDialDesync(ctx context.Context, mode string) context.Context {
+	return context.WithValue(ctx, dialDesyncCtxKey{}, mode)
+}
+
+func dialDesyncFromContext(ctx context.Context) (string, bool) {
+	mode, ok := ctx.Value(dialDesyncCtxKey{}).(string)
+	return mode, ok
+}
+
 type helixDialFlight struct {
 	done chan struct{}
 	sess *conflux.Session
