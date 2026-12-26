@@ -120,9 +120,11 @@ func TestPhaseCUDPSidecarFastPathBrutalAndFallback(t *testing.T) {
 		t.Fatalf("Brutal UDP bulk payload mismatch")
 	}
 
-	// 3. Blocked UDP test: point client at a dead UDP port -> seamless fallback to TCP Conflux!
+	// 3. Blocked UDP test: stop server UDP-Sidecar and point client at a dead UDP port
+	// so neither initial probe nor Stork CmdUDPMigrate can attach -> seamless fallback to TCP Conflux!
+	_ = srv.UDPSidecar().Close()
 	blockedCfg := cfg
-	blockedCfg.UDPSidecarPort = allocFreePort(t) // nothing listening on UDP here
+	blockedCfg.UDPSidecarPort = allocFreeUDPPort(t) // nothing listening on UDP here
 	eng2 := NewClientEngine()
 	if err := eng2.Start(blockedCfg); err != nil {
 		t.Fatalf("ClientEngine Start (blocked UDP): %v", err)
