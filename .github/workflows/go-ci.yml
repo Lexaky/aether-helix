@@ -36,7 +36,9 @@ jobs:
           ls -lh /tmp/aether-server-linux /tmp/aether-pc.exe /tmp/libaether_core_arm64.so /tmp/libaether_core_armv7.so
 
       - name: Run unit & integration tests with race detector
-        run: go test -race -p=1 -count=1 ./pkg/... ./cmd/...
+        run: |
+          go test -race -p=1 -count=1 ./pkg/... ./cmd/...
+          go test -tags full_carriers -race -count=1 -run "TestAnyTLSV2|TestUDPOverHelix" ./pkg/aether/core
 
   fuzz-smoke:
     name: Fuzz Smoke (Pre-Auth Parsers & Crypto Framing)

@@ -19,7 +19,6 @@ import (
 
 	"proto-lab/pkg/aether/conflux"
 	"proto-lab/pkg/aether/diag"
-	"proto-lab/pkg/aether/netguise_huma"
 )
 
 // UDP-over-Helix framed datagram constants (CmdRelayUDP = 0x06):
@@ -1587,7 +1586,6 @@ func (e *ClientEngine) OpenUDPRelay(ctx context.Context) (*UDPRelaySession, erro
 	}
 
 	e.mu.Lock()
-	cfg := e.cfg
 	carrier := e.activeCarrier
 	runCtx := e.runCtx
 	e.mu.Unlock()
@@ -1654,24 +1652,8 @@ func (e *ClientEngine) OpenUDPRelay(ctx context.Context) (*UDPRelaySession, erro
 			return nil, openCtx.Err()
 		}
 		switch c {
-		case CarrierMasque, CarrierObscura:
-			return e.openOptStream(c)
-
-		case CarrierAnyTLS:
-			pool, perr := e.ensureAnyTLS()
-			if perr != nil {
-				return nil, perr
-			}
-			return pool.OpenStream(openCtx)
-
-		case CarrierHuma:
-			rOpts, rerr := e.buildRealityDialOptions(cfg)
-			if rerr != nil {
-				return nil, rerr
-			}
-			return netguise_huma.DialWithOptions(fmt.Sprintf("%s:%d", cfg.ServerHost, cfg.TCPPort), e.currentDialSNI(cfg), cfg.PSK, netguise_huma.ClientOptions{
-				RealityOpts: rOpts,
-			}), nil
+		case CarrierMasque, CarrierObscura, CarrierAnyTLS, CarrierHuma:
+			return e.openOptUDPRelayStream(openCtx, c)
 
 		default:
 			return nil, fmt.Errorf("unknown carrier %s", c)

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"proto-lab/pkg/aether/anytls_tcp"
 	"proto-lab/pkg/aether/conflux"
 	"proto-lab/pkg/aether/diag"
 	"proto-lab/pkg/aether/netutil"
@@ -143,7 +142,6 @@ type ClientEngine struct {
 	helixSess   *conflux.Session
 	helixFlight *helixDialFlight
 	udpSidecar  *udpsidecar.Client
-	anytlsPool  *anytls_tcp.ClientPool
 	opt         optClientCarriers
 	failoverMgr atomic.Pointer[FailoverManager]
 	stopGen     atomic.Uint64
@@ -715,12 +713,16 @@ func (e *ClientEngine) Start(cfg Config) error {
 	e.activeCarrier = selected
 	e.mu.Unlock()
 
-	if selected == CarrierMasque || selected == CarrierObscura {
-		// If optional UDP carrier isn't compiled in slim build, fall back seamlessly to Helix v7.2!
-		if _, err := e.openOptStream(selected); err != nil {
-			e.Logf("Carrier [%s] unavailable (%v), falling back to Aether-Helix v7.2...", selected, err)
+	if selected == CarrierMasque || selected == CarrierObscura ||
+		(!fullCarriersEnabled && (selected == CarrierAnyTLS || selected == CarrierHuma)) {
+		// If optional carrier isn't compiled in slim build, fall back seamlessly to Aether-Helix!
+		if _, _, err := e.openOptStream(context.Background(), selected); err != nil {
+			e.Logf("Carrier [%s] unavailable (%v), falling back to Aether-Helix...", selected, err)
 			e.failovers.Add(1)
 			selected = CarrierHelix
+			e.mu.Lock()
+			e.activeCarrier = selected
+			e.mu.Unlock()
 		}
 	}
 	// AUD-01: NEVER silently downgrade from Helix to unencrypted AnyTLS on warmup failure!
@@ -937,10 +939,6 @@ func (e *ClientEngine) stopLocked() {
 	if e.helixSess != nil {
 		_ = e.helixSess.Close()
 		e.helixSess = nil
-	}
-	if e.anytlsPool != nil {
-		e.anytlsPool.Close()
-		e.anytlsPool = nil
 	}
 	e.closeOptCarriersLocked()
 	e.sessMu.Unlock()

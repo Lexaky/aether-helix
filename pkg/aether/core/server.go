@@ -6,12 +6,10 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"proto-lab/pkg/aether/anytls_tcp"
 	"proto-lab/pkg/aether/conflux"
 	"proto-lab/pkg/aether/diag"
 	"proto-lab/pkg/aether/helix_crypto"
 	"proto-lab/pkg/aether/mail_carrier"
-	"proto-lab/pkg/aether/netguise_huma"
 	"proto-lab/pkg/aether/reality"
 	"proto-lab/pkg/aether/telemetry"
 	"proto-lab/pkg/aether/udpsidecar"
@@ -98,8 +96,6 @@ type Server struct {
 	mailSrvs         []*mail_carrier.Server
 	userStore        *users.Store
 	ownsUserStore    bool
-	humaSrv          *netguise_huma.Server
-	anytlsSrv        *anytls_tcp.Server
 	Diag             *diag.Recorder
 	Telemetry        *telemetry.Collector
 	serverStaticPub  []byte
@@ -289,10 +285,10 @@ func (s *Server) CertPinB64() string {
 
 // SetAnyTLSPaddingScheme updates the live Stage 2 AnyTLS v2 server-pushed PaddingScheme.
 func (s *Server) SetAnyTLSPaddingScheme(raw string) error {
-	if s.anytlsSrv == nil {
-		return fmt.Errorf("anytls server not initialized")
+	if s.opt == nil {
+		return errOptionalCarrierDisabled
 	}
-	return s.anytlsSrv.SetPaddingScheme(raw)
+	return s.opt.SetAnyTLSPaddingScheme(raw)
 }
 
 // EffectiveSNI returns the SNI used by the server certificate.

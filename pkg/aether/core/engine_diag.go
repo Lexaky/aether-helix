@@ -13,12 +13,10 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"proto-lab/pkg/aether/anytls_tcp"
 	"proto-lab/pkg/aether/conflux"
 	"proto-lab/pkg/aether/diag"
 	"proto-lab/pkg/aether/helix_crypto"
 	"proto-lab/pkg/aether/mail_carrier"
-	"proto-lab/pkg/aether/netguise_huma"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -423,88 +421,7 @@ func (e *ClientEngine) RunDiagnosticSelfTestContext(parent context.Context, cfg 
 		results = append(results, res)
 	}
 
-	// 2. AnyTLS v2
-	{
-		res := CarrierTestResult{Carrier: "anytls", ParallelTot: 3}
-		if optErr != nil {
-			res.Error = optErr.Error()
-		} else if parent.Err() != nil {
-			res.Error = parent.Err().Error()
-		} else {
-			pool := anytls_tcp.NewClientPoolWithOptions(fmt.Sprintf("%s:%d", cfg.ServerHost, cfg.TCPPort), cfg.SNI, cfg.PSK, anytls_tcp.PoolOptions{
-				RealityOpts:    rOpts,
-				EnableIdlePool: false,
-			})
-			open := func() (io.ReadWriteCloser, error) { return pool.OpenStream(parent) }
-			var e1, e2 error
-			res.ExampleOK, res.ExampleMs, e1 = fetchTLS(open, "example.com")
-			res.ConnectOK = res.ExampleOK
-			res.ConnectMs = res.ExampleMs
-			res.InstagramOK, res.InstagramMs, e2 = fetchTLS(open, "www.instagram.com")
-			var wg sync.WaitGroup
-			var okCnt atomic.Int32
-			for i := 0; i < 3; i++ {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					if ok, _, _ := fetchTLS(open, "example.com"); ok {
-						okCnt.Add(1)
-					}
-				}()
-			}
-			wg.Wait()
-			res.ParallelOK = int(okCnt.Load())
-			res.KeepaliveOK, _, _ = fetchTLS(open, "example.com")
-			if e1 != nil {
-				res.Error = "example: " + e1.Error()
-			} else if e2 != nil {
-				res.Error = "instagram: " + e2.Error()
-			}
-			pool.Close()
-		}
-		results = append(results, res)
-	}
-
-	// 3. NetGuise-Huma v2 (AUD-33: real parallel check instead of hardcoded ParallelOK=3)
-	{
-		res := CarrierTestResult{Carrier: "huma", ParallelTot: 3}
-		if optErr != nil {
-			res.Error = optErr.Error()
-		} else {
-			open := func() (io.ReadWriteCloser, error) {
-				return netguise_huma.DialWithOptions(fmt.Sprintf("%s:%d", cfg.ServerHost, cfg.TCPPort), cfg.SNI, cfg.PSK, netguise_huma.ClientOptions{
-					RealityOpts: rOpts,
-				}), nil
-			}
-			var e1, e2 error
-			res.ExampleOK, res.ExampleMs, e1 = fetchTLS(open, "example.com")
-			res.ConnectOK = res.ExampleOK
-			res.ConnectMs = res.ExampleMs
-			res.InstagramOK, res.InstagramMs, e2 = fetchTLS(open, "www.instagram.com")
-			var wg sync.WaitGroup
-			var okCnt atomic.Int32
-			for i := 0; i < 3; i++ {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					if ok, _, _ := fetchTLS(open, "example.com"); ok {
-						okCnt.Add(1)
-					}
-				}()
-			}
-			wg.Wait()
-			res.ParallelOK = int(okCnt.Load())
-			res.KeepaliveOK, _, _ = fetchTLS(open, "example.com")
-			if e1 != nil {
-				res.Error = "example: " + e1.Error()
-			} else if e2 != nil {
-				res.Error = "instagram: " + e2.Error()
-			}
-		}
-		results = append(results, res)
-	}
-
-	results = append(results, e.optSelfTest(cfg, fetchTLS)...)
+	results = append(results, e.optSelfTest(parent, cfg, rOpts, optErr, fetchTLS)...)
 	e.Logf("Diag Self-Test finished across %d carriers", len(results))
 	return results
 }

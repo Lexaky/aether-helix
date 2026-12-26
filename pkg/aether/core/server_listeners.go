@@ -16,13 +16,11 @@ import (
 
 	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/net/http2"
-	"proto-lab/pkg/aether/anytls_tcp"
 	"proto-lab/pkg/aether/conflux"
 	"proto-lab/pkg/aether/diag"
 	"proto-lab/pkg/aether/h2connect"
 	"proto-lab/pkg/aether/helix_crypto"
 	"proto-lab/pkg/aether/mail_carrier"
-	"proto-lab/pkg/aether/netguise_huma"
 	"proto-lab/pkg/aether/netutil"
 	"proto-lab/pkg/aether/reality"
 	"proto-lab/pkg/aether/telemetry"
@@ -45,8 +43,6 @@ type serverListenerSet struct {
 	mailSrvs             []*mail_carrier.Server
 	mailRetryCfgs        []mail_carrier.Config
 	mailCfgCount         int
-	humaSrv              *netguise_huma.Server
-	anytlsSrv            *anytls_tcp.Server
 	certPinHex           string
 	certPin              [32]byte
 	activeDonor          string
@@ -88,7 +84,12 @@ func startServerListeners(boot *serverBootstrap, srvRef *atomic.Pointer[Server])
 		HandleServerStreamFullWithOptions(st, "helix", rec, nil, proxyOpts)
 	})
 
-	// Phase C: Start lightweight zero-dependency Helix-UDP-Sidecar (LWO/CPS + SW-RLNC + Olympus RL-CC + Stork).
+	bindHost := ""
+	if cfg.AllowPrivateForTest {
+		bindHost = "127.0.0.1"
+	}
+
+	// Phase C: Start lightweight zero-dependency Helix-UDP-Sidecar (LWO/CPS + SW-RLNC + Bounded BBRv3 + Stork).
 	var udpSidecarSrv *udpsidecar.Server
 	var udpSidecarActualPort uint16
 	if cfg.UDPSidecarPort >= 0 {
@@ -96,7 +97,7 @@ func startServerListeners(boot *serverBootstrap, srvRef *atomic.Pointer[Server])
 		if uPort == 0 {
 			uPort = cfg.TCPPort
 		}
-		us, uerr := udpsidecar.StartServer(fmt.Sprintf(":%d", uPort), boot.srvPub, cfg.PSK, func(sess *conflux.Session, bst *udpsidecar.BulkStream) {
+		us, uerr := udpsidecar.StartServer(fmt.Sprintf("%s:%d", bindHost, uPort), boot.srvPub, cfg.PSK, func(sess *conflux.Session, bst *udpsidecar.BulkStream) {
 			HandleServerStreamFullWithOptions(bst, "udp-brutal", rec, nil, proxyOpts)
 		})
 		if uerr != nil {
@@ -156,21 +157,6 @@ func startServerListeners(boot *serverBootstrap, srvRef *atomic.Pointer[Server])
 		})
 	}
 
-	humaSrv := netguise_huma.NewServerWithOptions(cfg.PSK, netguise_huma.ServerOptions{}, func(st io.ReadWriteCloser) {
-		HandleServerStreamFullWithOptions(st, "huma", rec, helixReg.HandleCarrierLeg, proxyOpts)
-	})
-	humaSrv.SetDiag(rec)
-
-	anytlsRC := fep.NewReplayCache()
-	anytlsSrv := anytls_tcp.NewServerWithOptions(cfg.PSK, anytls_tcp.ServerOptions{
-		PaddingScheme: cfg.AnyTLSPaddingScheme,
-		AllowEKMAuth:  true,
-		ReplayCache:   anytlsRC,
-	}, func(st io.ReadWriteCloser) {
-		HandleServerStreamFullWithOptions(st, "anytls", rec, helixReg.HandleCarrierLeg, proxyOpts)
-	})
-	anytlsSrv.SetDiag(rec)
-
 	probeKey := sha256.Sum256([]byte("aether-selfprobe-" + cfg.PSK))
 	probeAEAD, _ := chacha20poly1305.New(probeKey[:])
 	diagRC := fep.NewReplayCache()
@@ -181,12 +167,19 @@ func startServerListeners(boot *serverBootstrap, srvRef *atomic.Pointer[Server])
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/v1/stream", func(w http.ResponseWriter, r *http.Request) {
-		anytlsSrv.HandleHTTP(w, r, humaSrv)
-	})
+	optSrv, err := startOptServerCarriers(srvCtx, cfg, boot.cert, mux, helixReg, rec, proxyOpts, verifyDiag)
+	if err != nil {
+		if udpSidecarSrv != nil {
+			_ = udpSidecarSrv.Close()
+		}
+		_ = helixReg.Close()
+		return nil, err
+	}
+	coverHandler := optSrv.CoverHandler()
+
 	mux.HandleFunc("/api/v1/diag", func(w http.ResponseWriter, r *http.Request) {
 		if !verifyDiag(r) {
-			humaSrv.ServeHTTP(w, r)
+			coverHandler.ServeHTTP(w, r)
 			return
 		}
 		if r.Method == http.MethodDelete || (r.Method == http.MethodPost && r.URL.Query().Get("reset") == "1") {
@@ -197,7 +190,7 @@ func startServerListeners(boot *serverBootstrap, srvRef *atomic.Pointer[Server])
 	})
 	mux.HandleFunc("/api/v1/telemetry/stats", func(w http.ResponseWriter, r *http.Request) {
 		if !verifyDiag(r) {
-			humaSrv.ServeHTTP(w, r)
+			coverHandler.ServeHTTP(w, r)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -205,24 +198,24 @@ func startServerListeners(boot *serverBootstrap, srvRef *atomic.Pointer[Server])
 	})
 	mux.HandleFunc("/api/v1/probe", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
-			humaSrv.ServeHTTP(w, r)
+			coverHandler.ServeHTTP(w, r)
 			return
 		}
 		ct, err := io.ReadAll(io.LimitReader(r.Body, 4096))
 		if err != nil || len(ct) < 12+chacha20poly1305.Overhead {
-			humaSrv.ServeHTTP(w, r)
+			coverHandler.ServeHTTP(w, r)
 			return
 		}
 		plain, err := probeAEAD.Open(nil, ct[:12], ct[12:], nil)
 		if err != nil || string(plain) != "AETHER-PROBE-V1" {
-			humaSrv.ServeHTTP(w, r)
+			coverHandler.ServeHTTP(w, r)
 			return
 		}
 		var probeKey16 [16]byte
 		probeTag := sha256.Sum256(append([]byte("probe:"), ct[:12]...))
 		copy(probeKey16[:], probeTag[:16])
 		if !probeRC.CheckAndAdd(probeKey16) {
-			humaSrv.ServeHTTP(w, r)
+			coverHandler.ServeHTTP(w, r)
 			return
 		}
 		rec.Record(diag.Event{Carrier: "probe", Kind: "self_probe_ok", Peer: r.RemoteAddr})
@@ -233,7 +226,7 @@ func startServerListeners(boot *serverBootstrap, srvRef *atomic.Pointer[Server])
 		_, _ = w.Write(resp)
 	})
 	mux.HandleFunc(h2connect.EndpointPath, h2connect.NewServerHandlerWithOptions(legacyPSK, h2connect.ServerOptions{
-		CoverHandler:        humaSrv,
+		CoverHandler:        coverHandler,
 		ReplayCache:         h2RC,
 		AcceptLegacyHeaders: true,
 		UserResolver:        extractHTTPRequestUser,
@@ -256,7 +249,7 @@ func startServerListeners(boot *serverBootstrap, srvRef *atomic.Pointer[Server])
 		ServerStaticPriv: boot.srvStaticPriv,
 		AnonPQRing:       boot.anonPQRing,
 		UserLookup:       xhttpUserLookup,
-		CoverHandler:     humaSrv,
+		CoverHandler:     coverHandler,
 		ReplayCache:      xhttpRC,
 	}, func(st io.ReadWriteCloser) {
 		rec.Record(diag.Event{Carrier: "helix", Kind: "session_ok", Detail: map[string]any{"via": "xhttp"}})
@@ -309,7 +302,7 @@ func startServerListeners(boot *serverBootstrap, srvRef *atomic.Pointer[Server])
 			_ = udpSidecarSrv.Close()
 		}
 		_ = helixReg.Close()
-		_ = humaSrv.Close()
+		optSrv.Close()
 	}
 
 	var mailCfgs []mail_carrier.Config
@@ -355,13 +348,7 @@ func startServerListeners(boot *serverBootstrap, srvRef *atomic.Pointer[Server])
 		}
 	}
 
-	optSrv, err := startOptServerCarriers(srvCtx, cfg, boot.cert, mux, humaSrv, helixReg, rec, verifyDiag)
-	if err != nil {
-		cleanupListeners()
-		return nil, err
-	}
-
-	mux.Handle("/", humaSrv)
+	mux.Handle("/", coverHandler)
 
 	var ln *reality.Listener
 	httpSrv := &http.Server{
@@ -395,7 +382,7 @@ func startServerListeners(boot *serverBootstrap, srvRef *atomic.Pointer[Server])
 		return nil, err
 	}
 
-	rawLn, err := netutil.ListenTCPNoMPTCP(srvCtx, "tcp", fmt.Sprintf(":%d", cfg.TCPPort))
+	rawLn, err := netutil.ListenTCPNoMPTCP(srvCtx, "tcp", fmt.Sprintf("%s:%d", bindHost, cfg.TCPPort))
 	if err != nil {
 		optSrv.Close()
 		cleanupListeners()
@@ -520,8 +507,6 @@ func startServerListeners(boot *serverBootstrap, srvRef *atomic.Pointer[Server])
 		mailSrvs:             mailSrvs,
 		mailRetryCfgs:        mailRetryCfgs,
 		mailCfgCount:         len(mailCfgs),
-		humaSrv:              humaSrv,
-		anytlsSrv:            anytlsSrv,
 		certPinHex:           pinHex,
 		certPin:              certPin,
 		activeDonor:          ln.ActiveDonor(),

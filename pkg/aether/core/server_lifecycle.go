@@ -47,8 +47,6 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 		mailSrvs:        ls.mailSrvs,
 		userStore:       boot.userStore,
 		ownsUserStore:   boot.ownsUserStore,
-		humaSrv:         ls.humaSrv,
-		anytlsSrv:       ls.anytlsSrv,
 		Diag:            boot.rec,
 		Telemetry:       boot.telCol,
 		serverStaticPub: boot.srvPub,
@@ -251,9 +249,6 @@ func (s *Server) Close() error {
 	}
 	if s.ownsUserStore && s.userStore != nil {
 		_ = s.userStore.Close()
-	}
-	if s.humaSrv != nil {
-		_ = s.humaSrv.Close()
 	}
 	if s.anonPQRing != nil {
 		s.anonPQRing.Close()

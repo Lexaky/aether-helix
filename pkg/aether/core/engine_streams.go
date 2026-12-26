@@ -7,11 +7,9 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"proto-lab/pkg/aether/anytls_tcp"
 	"proto-lab/pkg/aether/conflux"
 	"proto-lab/pkg/aether/diag"
 	"proto-lab/pkg/aether/helix_crypto"
-	"proto-lab/pkg/aether/netguise_huma"
 	"proto-lab/pkg/aether/netutil"
 	"proto-lab/pkg/aether/telemetry"
 	"proto-lab/pkg/aether/udpsidecar"
@@ -468,37 +466,6 @@ func (e *ClientEngine) ensureHelixContext(ctx context.Context) (*conflux.Session
 	}
 }
 
-func (e *ClientEngine) ensureAnyTLS() (*anytls_tcp.ClientPool, error) {
-	e.sessMu.Lock()
-	defer e.sessMu.Unlock()
-	if e.anytlsPool != nil {
-		return e.anytlsPool, nil
-	}
-	e.mu.Lock()
-	cfg := e.cfg
-	e.mu.Unlock()
-	rOpts, err := e.buildRealityDialOptions(cfg)
-	if err != nil {
-		return nil, err
-	}
-	e.anytlsPool = anytls_tcp.NewClientPoolWithOptions(fmt.Sprintf("%s:%d", cfg.ServerHost, cfg.TCPPort), e.currentDialSNI(cfg), cfg.PSK, anytls_tcp.PoolOptions{
-		RealityOpts:    rOpts,
-		EnableIdlePool: true,
-	})
-	return e.anytlsPool, nil
-}
-
-// ActiveAnyTLSPaddingMD5 returns the MD5 digest of the active AnyTLS v2 PaddingScheme (if initialized).
-func (e *ClientEngine) ActiveAnyTLSPaddingMD5() string {
-	e.sessMu.Lock()
-	pool := e.anytlsPool
-	e.sessMu.Unlock()
-	if pool == nil {
-		return ""
-	}
-	return pool.PaddingSchemeMD5()
-}
-
 // nextFailoverCarrier defines safe failover transitions.
 // AUD-01: NEVER silently downgrade from CarrierHelix to unencrypted CarrierAnyTLS or CarrierHuma!
 func nextFailoverCarrier(c CarrierMode) (CarrierMode, bool) {
@@ -643,30 +610,12 @@ func (e *ClientEngine) DialTargetContext(ctx context.Context, target string) (io
 			}
 			return st, false, nil
 
-		case CarrierMasque, CarrierObscura:
-			st, err = e.openOptStream(c)
+		case CarrierMasque, CarrierObscura, CarrierAnyTLS, CarrierHuma:
+			var retryable bool
+			st, retryable, err = e.openOptStream(ctx, c)
 			if err != nil {
-				return nil, true, err
+				return nil, retryable, err
 			}
-
-		case CarrierAnyTLS:
-			pool, perr := e.ensureAnyTLS()
-			if perr != nil {
-				return nil, false, perr
-			}
-			st, err = pool.OpenStream(ctx)
-			if err != nil {
-				return nil, ctx.Err() == nil, err
-			}
-
-		case CarrierHuma:
-			rOpts, rerr := e.buildRealityDialOptions(cfg)
-			if rerr != nil {
-				return nil, false, rerr
-			}
-			st = netguise_huma.DialWithOptions(fmt.Sprintf("%s:%d", cfg.ServerHost, cfg.TCPPort), e.currentDialSNI(cfg), cfg.PSK, netguise_huma.ClientOptions{
-				RealityOpts: rOpts,
-			})
 		default:
 			return nil, false, fmt.Errorf("unknown carrier %s", c)
 		}

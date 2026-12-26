@@ -6,11 +6,9 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"proto-lab/pkg/aether/anytls_tcp"
 	"proto-lab/pkg/aether/diag"
 	"proto-lab/pkg/aether/h2connect"
 	"proto-lab/pkg/aether/mail_carrier"
-	"proto-lab/pkg/aether/netguise_huma"
 	"proto-lab/pkg/aether/reality"
 	"proto-lab/pkg/aether/telemetry"
 	"proto-lab/pkg/aether/xhttp_carrier"
@@ -818,28 +816,7 @@ func (e *ClientEngine) dialSingleHelixCarrier(ctx context.Context, cfg Config, c
 		}
 		return st, xerr
 	}
-	var raw io.ReadWriteCloser
-	switch c {
-	case "anytls":
-		// CODE-P2-06: Per-leg ClientPool MUST NOT spawn idle background connections or stall Happy Eyeballs cancel.
-		pool := anytls_tcp.NewClientPoolWithOptions(addr, sni, cfg.PSK, anytls_tcp.PoolOptions{
-			RealityOpts:    rOpts,
-			EnableIdlePool: false,
-		})
-		st, serr := pool.OpenStream(ctx)
-		if serr != nil {
-			pool.Close()
-			err = serr
-		} else {
-			raw = &anytlsOwnedStream{ReadWriteCloser: st, pool: pool}
-		}
-	case "huma":
-		raw = netguise_huma.DialWithOptions(addr, sni, cfg.PSK, netguise_huma.ClientOptions{
-			RealityOpts: rOpts,
-		})
-	default:
-		raw, err = e.dialOptHelixCarrier(ctx, cfg, c)
-	}
+	raw, err := e.dialOptHelixCarrier(ctx, cfg, addr, sni, rOpts, c)
 	if err != nil {
 		return nil, err
 	}
@@ -1020,17 +997,6 @@ func (e *ClientEngine) dialHelixLeg(cfg Config, preferred string) (io.ReadWriteC
 		}
 	}
 	return nil, "", fmt.Errorf("all helix physical carriers failed: %w", lastErr)
-}
-
-type anytlsOwnedStream struct {
-	io.ReadWriteCloser
-	pool *anytls_tcp.ClientPool
-}
-
-func (a *anytlsOwnedStream) Close() error {
-	err := a.ReadWriteCloser.Close()
-	a.pool.Close()
-	return err
 }
 
 func (e *ClientEngine) getFailoverManager() *FailoverManager {

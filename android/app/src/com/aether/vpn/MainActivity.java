@@ -52,15 +52,12 @@ public class MainActivity extends Activity {
     private static final int REQ_QR_SCAN = 4203;
     private static final String DEFAULT_SNI = "github.com";
 
-    private static final String[] CARRIER_KEYS = {"auto", "mail", "helix", "anytls", "obscura", "huma", "masque"};
+    private static final String[] CARRIER_KEYS = {"auto", "mail", "helix", "xhttp"};
     private static final String[] CARRIER_LABELS = {
-            "AUTO — Aether-Helix v8.3.0 (HLXA PQ-FS + R5 Chain + R7 Sub + R8 Parity)",
+            "AUTO — Aether-Helix v8.3.0 (Direct Reality + H2Connect, HLXA PQ-FS)",
             "MAIL — БС-Почта (белые списки через черновики IMAP: Яндекс / Rambler / Mail.ru)",
-            "HELIX — v7.5 Direct + H2Connect + Cronet + MultiPath + cmdDATAGRAM",
-            "ANYTLS — AnyTLS v2 (Reality Chrome 133+ + PaddingScheme)",
-            "OBSCURA — Obscura-FEC UDP (опциональный режим)",
-            "HUMA — NetGuise-Huma v2 GET-only (анти-ML TCP)",
-            "MASQUE — QUICstep UDP (опциональный режим)"
+            "HELIX — Direct + H2Connect + MultiPath + cmdDATAGRAM",
+            "XHTTP — CDN-совместимый Split-HTTP (packet-up + stream-down)"
     };
 
     private static final String[] MAIL_PROVIDER_KEYS = {

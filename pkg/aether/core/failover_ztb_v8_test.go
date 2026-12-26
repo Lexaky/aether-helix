@@ -28,7 +28,7 @@ func allocFreePort(t *testing.T) int {
 
 func allocFreeUDPPort(t *testing.T) int {
 	t.Helper()
-	pc, err := net.ListenPacket("udp", ":0")
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("allocFreeUDPPort: %v", err)
 	}

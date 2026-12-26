@@ -1272,7 +1272,10 @@ func TestUDPOverHelixDatagramPathAndAnyTLSFallback(t *testing.T) {
 		t.Fatalf("expected server diag to record UDP_DATAGRAM event")
 	}
 
-	// 2. Non-Conflux carrier (AnyTLS) MUST seamlessly fall back to CmdRelayUDP (0x06) stream!
+	// 2. Non-Conflux carrier (AnyTLS, full_carriers builds) MUST seamlessly fall back to CmdRelayUDP (0x06) stream!
+	if !fullCarriersEnabled {
+		return
+	}
 	engA := NewClientEngine()
 	defer engA.Stop()
 	cfgA := cfgH
