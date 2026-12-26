@@ -460,12 +460,40 @@ func runC4SelectorBenchmark(selectorName string, seed int64) selectorBenchMetric
 	}
 }
 
+// meanC4SelectorBenchmark averages the benchmark over consecutive seeds. One seed has 60 sessions
+// per scenario, so a single lost session moves a scenario by 1.67 points: comparing selectors on
+// one seed fails for about one seed in ten without any change in behavior.
+func meanC4SelectorBenchmark(name string, firstSeed int64, seeds int) selectorBenchMetrics {
+	mean := selectorBenchMetrics{Name: name, PerScenarioOK: make(map[string]float64)}
+	var p95, cooled float64
+	n := float64(seeds)
+	for s := 0; s < seeds; s++ {
+		m := runC4SelectorBenchmark(name, firstSeed+int64(s))
+		mean.SuccessRate += m.SuccessRate / n
+		mean.MedianAtt += m.MedianAtt / n
+		mean.MeanAtt += m.MeanAtt / n
+		p95 += float64(m.P95TTFBMs) / n
+		cooled += float64(m.CooledSNIs) / n
+		for scen, ok := range m.PerScenarioOK {
+			mean.PerScenarioOK[scen] += ok / n
+		}
+	}
+	mean.P95TTFBMs = int64(p95 + 0.5)
+	mean.CooledSNIs = int(cooled + 0.5)
+	return mean
+}
+
 func TestC4DialBanditHeldOutBenchmark(t *testing.T) {
-	const seed int64 = 2026
+	const (
+		seed  int64 = 2026
+		seeds       = 30
+		// maxScenarioLoss is the tolerated per-scenario success gap in percentage points.
+		maxScenarioLoss = 0.5
+	)
 	names := []string{"DialBandit", "DialPolicy", "Fixed", "Random", "Oracle"}
 	results := make(map[string]selectorBenchMetrics, len(names))
 	for _, n := range names {
-		m := runC4SelectorBenchmark(n, seed)
+		m := meanC4SelectorBenchmark(n, seed, seeds)
 		results[n] = m
 		t.Logf("%-11s | success=%6.2f%% | med_att=%.1f | mean_att=%.3f | p95_ttfb=%4dms | cooled=%3d | scen=%v",
 			m.Name, m.SuccessRate, m.MedianAtt, m.MeanAtt, m.P95TTFBMs, m.CooledSNIs, m.PerScenarioOK)
@@ -482,7 +510,7 @@ func TestC4DialBanditHeldOutBenchmark(t *testing.T) {
 		t.Fatalf("C4 burned SNIs regression: bandit=%d > policy=%d", b.CooledSNIs, p.CooledSNIs)
 	}
 	for scen, pOK := range p.PerScenarioOK {
-		if b.PerScenarioOK[scen] < pOK {
+		if b.PerScenarioOK[scen] < pOK-maxScenarioLoss {
 			t.Fatalf("C4 scenario %s success regression: bandit=%.2f%% < policy=%.2f%%", scen, b.PerScenarioOK[scen], pOK)
 		}
 	}

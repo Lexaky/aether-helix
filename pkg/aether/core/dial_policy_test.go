@@ -189,23 +189,8 @@ func TestDialPolicySilentDropEscalatesToTCPOOBAndRemembersProfile(t *testing.T) 
 		t.Fatalf("expected SNI rotation to www.figma.com after attempt 1, got %q", got)
 	}
 
-	// Attempts 2 & 3 (distinct AttemptIDs): rotate through remaining SNIs before escalating to OOB.
-	for step := 2; step <= 3; step++ {
-		d := p.Observe(DialEvent{
-			Kind:       DialEventDialTimeout,
-			AttemptID:  p.NextAttemptID(),
-			Phase:      reality.DialPhaseClientHelloSent,
-			SNI:        p.CurrentSNI(cands, ""),
-			DesyncMode: reality.DesyncNone,
-			Candidates: cands,
-		})
-		if d.EscalatedDesync || d.NextDesyncMode != reality.DesyncNone {
-			t.Fatalf("attempt %d prematurely escalated before all 4 distinct SNIs failed: %+v", step, d)
-		}
-	}
-
-	// Attempt 4 (distinct AttemptID=4): 4th silent ClientHello DROP -> escalates to DesyncTCPOOB!
-	d4 := p.Observe(DialEvent{
+	// Attempt 2 (distinct AttemptID): 2nd silent ClientHello DROP on another SNI -> escalates to DesyncTCPOOB!
+	d2 := p.Observe(DialEvent{
 		Kind:       DialEventDialTimeout,
 		AttemptID:  p.NextAttemptID(),
 		Phase:      reality.DialPhaseClientHelloSent,
@@ -213,14 +198,14 @@ func TestDialPolicySilentDropEscalatesToTCPOOBAndRemembersProfile(t *testing.T) 
 		DesyncMode: reality.DesyncNone,
 		Candidates: cands,
 	})
-	if !d4.EscalatedDesync || d4.NextDesyncMode != reality.DesyncTCPOOB || d4.NextDesyncLevel != 3 {
-		t.Fatalf("expected 4th silent ClientHello DROP to escalate to tcp_oob (level 3), got %+v", d4)
+	if !d2.EscalatedDesync || d2.NextDesyncMode != reality.DesyncTCPOOB || d2.NextDesyncLevel != 3 {
+		t.Fatalf("expected 2nd silent ClientHello DROP to escalate to tcp_oob (level 3), got %+v", d2)
 	}
 
-	// Attempt 5 succeeds on DesyncTCPOOB -> remembered in per-network profile & immune to 10m decay!
+	// The next attempt succeeds on DesyncTCPOOB -> remembered in per-network profile & immune to 10m decay!
 	p.Observe(DialEvent{
 		Kind:       DialEventDialSuccess,
-		SNI:        d4.NextSNI,
+		SNI:        d2.NextSNI,
 		DesyncMode: reality.DesyncTCPOOB,
 		Carrier:    "direct",
 		Candidates: cands,
@@ -228,7 +213,7 @@ func TestDialPolicySilentDropEscalatesToTCPOOBAndRemembersProfile(t *testing.T) 
 	now = now.Add(15 * time.Minute)
 	p.Observe(DialEvent{
 		Kind:       DialEventDialSuccess,
-		SNI:        d4.NextSNI,
+		SNI:        d2.NextSNI,
 		DesyncMode: reality.DesyncTCPOOB,
 		Carrier:    "direct",
 		Candidates: cands,
@@ -250,9 +235,9 @@ func TestDialPolicySilentDropEscalatesToTCPOOBAndRemembersProfile(t *testing.T) 
 	}
 
 	// On a hostile network where initial tcp_oob probe ALSO times out:
-	// 1st probe miss reverts immediately to DesyncNone and marks oobFailedOnNet so it NEVER loops!
+	// 1st probe miss reverts immediately to DesyncNone and keeps tcp_oob off for oobRetryAfter.
 	p.Observe(DialEvent{Kind: DialEventNetworkChanged, NetworkIdentity: "Cellular|hostile-no-urg", Candidates: cands})
-	for i := 0; i < 4; i++ {
+	for i := 0; i < silentDropStrikes; i++ {
 		p.Observe(DialEvent{
 			Kind:       DialEventDialTimeout,
 			AttemptID:  p.NextAttemptID(),
@@ -276,7 +261,7 @@ func TestDialPolicySilentDropEscalatesToTCPOOBAndRemembersProfile(t *testing.T) 
 	if !rev.RevertedFrag || rev.NextDesyncMode != reality.DesyncNone {
 		t.Fatalf("expected failed initial tcp_oob probe to revert cleanly to DesyncNone, got %+v", rev)
 	}
-	// Further plain timeouts on this network must NOT re-enter tcp_oob (zero oscillation!).
+	// Further plain timeouts within oobRetryAfter must NOT re-enter tcp_oob (zero oscillation!).
 	for i := 0; i < 3; i++ {
 		dLoop := p.Observe(DialEvent{
 			Kind:       DialEventDialTimeout,
@@ -289,6 +274,15 @@ func TestDialPolicySilentDropEscalatesToTCPOOBAndRemembersProfile(t *testing.T) 
 		if dLoop.NextDesyncMode != reality.DesyncNone {
 			t.Fatalf("oscillation regression: re-entered %q after oob failed on network", dLoop.NextDesyncMode)
 		}
+	}
+
+	// One lost probe must not disable the only working mode until the next network change.
+	now = now.Add(oobRetryAfter)
+	for i := 0; i < silentDropStrikes; i++ {
+		plainDrop(p, cands)
+	}
+	if got := p.CurrentDesyncMode(""); got != reality.DesyncTCPOOB {
+		t.Fatalf("tcp_oob was not probed again after oobRetryAfter, got %q", got)
 	}
 
 	// Verify explicit DesyncPresetTCPOOB normalization + URI roundtrip.

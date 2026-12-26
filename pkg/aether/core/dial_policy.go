@@ -28,6 +28,16 @@ import (
 const (
 	defaultNetworkProfileTTL  = 24 * time.Hour
 	defaultMaxNetworkProfiles = 32
+
+	// silentDropStrikes is how many independent plain ClientHello timeouts are blamed on the SNI
+	// before tcp_oob is probed. On Yota LTE plain hellos to our server failed 31/31 across all
+	// SNIs, so every further strike only adds a 4 s timeout to the first connect
+	// (docs/research/experiments/LTE-2026-12-26.md).
+	silentDropStrikes = 2
+	// oobRetryAfter bounds how long one failed tcp_oob probe keeps tcp_oob disabled.
+	oobRetryAfter = 3 * time.Minute
+	// oobFreezeWindow is the period in which two frozen tcp_oob flows revert to plain hellos.
+	oobFreezeWindow = 45 * time.Second
 )
 
 // DialEventKind identifies a dial/stall/network transition fed into DialPolicy.Observe.
@@ -122,7 +132,9 @@ type DialPolicy struct {
 	lastPlainStrikeAttempt  uint64
 	fragSuppressedOnNet     bool
 	fragSuppressedUntil     time.Time // Back-compat / fallback expiry when no named network is bound
-	oobFailedOnNet          bool
+	oobFailedUntil          time.Time // tcp_oob is not probed again before this moment
+	oobFreezesFlows         bool      // tcp_oob handshakes pass here, but the flows freeze afterwards
+	firstOOBFreeze          time.Time
 	oobProvenOnNet          bool
 	silentDropEscalated     bool
 	lastDesyncEscalate      time.Time
@@ -377,7 +389,9 @@ func (p *DialPolicy) ResetForStart(baseDesyncMode string) {
 	p.lastPlainStrikeAttempt = 0
 	p.fragSuppressedOnNet = false
 	p.fragSuppressedUntil = time.Time{}
-	p.oobFailedOnNet = false
+	p.oobFailedUntil = time.Time{}
+	p.oobFreezesFlows = false
+	p.firstOOBFreeze = time.Time{}
 	p.oobProvenOnNet = false
 	p.silentDropEscalated = false
 	p.lastDesyncEscalate = time.Time{}
@@ -635,6 +649,15 @@ func (p *DialPolicy) restoreProfileLocked(netKey string, now time.Time) bool {
 	return true
 }
 
+// ladderTopLocked is the highest level the RST/curtain ladder may reach: tcp_oob (3), or tlsrec (2)
+// once tcp_oob has been seen to freeze flows on this network.
+func (p *DialPolicy) ladderTopLocked() int32 {
+	if p.oobFreezesFlows {
+		return 2
+	}
+	return 3
+}
+
 // Observe processes one dial/stall/network event under a single lock and returns the resulting Decision.
 func (p *DialPolicy) Observe(ev DialEvent) DialDecision {
 	p.mu.Lock()
@@ -679,7 +702,9 @@ func (p *DialPolicy) Observe(ev DialEvent) DialDecision {
 		p.lastPlainStrikeAttempt = 0
 		p.fragSuppressedOnNet = false
 		p.fragSuppressedUntil = time.Time{}
-		p.oobFailedOnNet = false
+		p.oobFailedUntil = time.Time{}
+		p.oobFreezesFlows = false
+		p.firstOOBFreeze = time.Time{}
 		p.oobProvenOnNet = false
 		p.silentDropEscalated = false
 		p.lastDesyncEscalate = time.Time{}
@@ -714,12 +739,15 @@ func (p *DialPolicy) Observe(ev DialEvent) DialDecision {
 		if ev.SNI != "" {
 			p.preferredSNI = ev.SNI
 		}
-		curMode := p.desyncModeLocked(ev.BaseDesyncMode)
-		if curMode == reality.DesyncTCPOOB || ev.DesyncMode == reality.DesyncTCPOOB {
-			p.oobProvenOnNet = true
-			p.oobFailedOnNet = false
-		}
 		base := initialDesyncLevel(ev.BaseDesyncMode)
+		if ev.DesyncMode == reality.DesyncTCPOOB {
+			p.oobProvenOnNet = true
+			p.oobFailedUntil = time.Time{}
+		} else if ev.DesyncMode == reality.DesyncNone && p.silentDropEscalated && !p.oobProvenOnNet {
+			// A plain leg won the race before tcp_oob was ever needed: only some SNIs are dropped.
+			p.desyncLevel = base
+			p.silentDropEscalated = false
+		}
 		decayed := false
 		if p.desyncLevel > base && !p.silentDropEscalated && !p.lastDesyncEscalate.IsZero() && now.Sub(p.lastDesyncEscalate) >= 10*time.Minute {
 			p.desyncLevel--
@@ -808,7 +836,7 @@ func (p *DialPolicy) Observe(ev DialEvent) DialDecision {
 						p.desyncLevel = 0
 						p.desyncTimeoutStreak = 0
 						p.plainTimeoutStreak = 0
-						p.oobFailedOnNet = true
+						p.oobFailedUntil = now.Add(oobRetryAfter)
 						p.oobProvenOnNet = false
 						p.silentDropEscalated = false
 						if limit >= 2 {
@@ -865,15 +893,14 @@ func (p *DialPolicy) Observe(ev DialEvent) DialDecision {
 		}
 
 		// 4. Silent ClientHello DROP Escalation (e.g. mobile TSPU silently dropping unfragmented
-		// ClientHello without TCP RST): after 4 independent plain client_hello_sent timeouts
-		// across distinct SNIs (or fewer when fewer SNI candidates exist, e.g. exhausting a 4-SNI
-		// pool before blaming desync), probe DesyncTCPOOB (SNI-mid TCP split + 1-byte TCP MSG_OOB
-		// urgent pointer) if OOB has not failed on this network.
-		if !ev.RotationOnly && !dec.TriggeredPQFall && ev.DesyncMode == reality.DesyncNone && initialDesyncLevel(ev.BaseDesyncMode) == 0 && p.desyncLevel == 0 && !p.oobFailedOnNet {
+		// ClientHello without TCP RST): after silentDropStrikes independent plain client_hello_sent
+		// timeouts across distinct SNIs, probe DesyncTCPOOB (SNI-mid TCP split + 1-byte TCP MSG_OOB
+		// urgent pointer) unless a probe failed on this network within oobRetryAfter.
+		if !ev.RotationOnly && !dec.TriggeredPQFall && ev.DesyncMode == reality.DesyncNone && initialDesyncLevel(ev.BaseDesyncMode) == 0 && p.desyncLevel == 0 && !now.Before(p.oobFailedUntil) {
 			if ev.AttemptID == 0 || p.lastPlainStrikeAttempt != ev.AttemptID {
 				p.lastPlainStrikeAttempt = ev.AttemptID
 				p.plainTimeoutStreak++
-				plainLimit := int32(4)
+				plainLimit := int32(silentDropStrikes)
 				if len(ev.Candidates) > 0 && int32(len(ev.Candidates)) < plainLimit {
 					plainLimit = int32(len(ev.Candidates))
 				}
@@ -882,6 +909,8 @@ func (p *DialPolicy) Observe(ev DialEvent) DialDecision {
 					p.plainTimeoutStreak = 0
 					p.desyncTimeoutStreak = 0
 					p.silentDropEscalated = true
+					p.oobFreezesFlows = false
+					p.firstOOBFreeze = time.Time{}
 					p.lastDesyncEscalate = now
 					p.stallEscalations++
 					dec.EscalatedDesync = true
@@ -933,7 +962,7 @@ func (p *DialPolicy) Observe(ev DialEvent) DialDecision {
 			case p.desyncLevel == 1:
 				p.desyncLevel = 2
 			default:
-				p.desyncLevel = 3
+				p.desyncLevel = p.ladderTopLocked()
 				p.markSNICooldownLocked(prevSNI, now, 2*time.Minute)
 				p.activeSNIIdx++
 				dec.RotatedSNI = true
@@ -999,6 +1028,37 @@ func (p *DialPolicy) Observe(ev DialEvent) DialDecision {
 			}
 		}
 
+		// Some paths pass a tcp_oob ClientHello and then freeze the flow after ~20 KB, while plain
+		// flows to the same address complete. Rotating SNIs cannot fix that; dropping tcp_oob can.
+		if initialDesyncLevel(ev.BaseDesyncMode) == 0 && p.desyncModeLocked(ev.BaseDesyncMode) == reality.DesyncTCPOOB {
+			if p.firstOOBFreeze.IsZero() || now.Sub(p.firstOOBFreeze) > oobFreezeWindow {
+				p.firstOOBFreeze = now
+			} else {
+				p.desyncLevel = 0
+				p.oobFreezesFlows = true
+				p.oobProvenOnNet = false
+				p.silentDropEscalated = false
+				p.firstOOBFreeze = time.Time{}
+				p.plainTimeoutStreak = 0
+				p.lastDesyncEscalate = now
+				p.stallEscalations++
+				p.sniCooldown = make(map[string]time.Time, 8)
+				if p.currentNetKey != "" {
+					p.saveProfileLocked(now, "", reality.DesyncNone, ev.Carrier, !p.forceClassicOuterPQ)
+				}
+				return DialDecision{
+					Changed:        true,
+					BurstCount:     burst,
+					NextSNI:        p.currentSNILocked(ev.Candidates, ev.SNI, now),
+					NextDesyncMode: reality.DesyncNone,
+					ForceClassicPQ: p.forceClassicOuterPQ,
+					FragSuppressed: suppressed,
+					RevertedFrag:   true,
+					Reason:         "oob_flow_freeze_reverted",
+				}
+			}
+		}
+
 		p.stallEscalations++
 		p.lastDesyncEscalate = now
 		dec := DialDecision{Changed: true, BurstCount: burst, Reason: "early_curtain_escalate"}
@@ -1015,7 +1075,7 @@ func (p *DialPolicy) Observe(ev DialEvent) DialDecision {
 		} else if p.desyncLevel < 2 {
 			p.desyncLevel = 2
 		} else {
-			p.desyncLevel = 3
+			p.desyncLevel = p.ladderTopLocked()
 			p.markSNICooldownLocked(prevSNI, now, 2*time.Minute)
 			p.activeSNIIdx++
 			p.lastStallSNIRotate = now

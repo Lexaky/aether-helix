@@ -198,17 +198,21 @@ func (e *ClientEngine) currentDialSNI(cfg Config) string {
 }
 
 func (e *ClientEngine) onHealthyRealityDial(cfg Config) {
-	e.onHealthyRealityDialWithMeta(cfg, e.currentDialSNI(cfg), "direct")
+	p := e.DialPolicy()
+	e.onHealthyRealityDialWithMeta(cfg, e.currentDialSNI(cfg), "direct",
+		p.CurrentDesyncMode(cfg.DesyncMode), cfg.OuterPQ && !p.ForceClassicOuterPQ())
 }
 
-func (e *ClientEngine) onHealthyRealityDialWithMeta(cfg Config, sni, carrier string) {
+// onHealthyRealityDialWithMeta credits a success to the desync mode and OuterPQ choice this leg
+// actually used: a parallel leg may have moved the policy on while this one was still dialing.
+func (e *ClientEngine) onHealthyRealityDialWithMeta(cfg Config, sni, carrier, desyncMode string, outerPQ bool) {
 	p := e.DialPolicy()
 	p.Observe(DialEvent{
 		Kind:           DialEventDialSuccess,
 		SNI:            sni,
-		DesyncMode:     p.CurrentDesyncMode(cfg.DesyncMode),
+		DesyncMode:     desyncMode,
 		BaseDesyncMode: cfg.DesyncMode,
-		OuterPQ:        cfg.OuterPQ && !p.ForceClassicOuterPQ(),
+		OuterPQ:        outerPQ,
 		ConfigOuterPQ:  cfg.OuterPQ,
 		Carrier:        carrier,
 		Candidates:     e.dialSNICandidates(cfg),
@@ -670,7 +674,7 @@ func (e *ClientEngine) dialRealityConn(ctx context.Context, cfg Config, addr, sn
 	e.recordDialDecision(attID, dctx, allowed, chosen, choiceProb, selectorMode, shadowArm, shadowProb, ttfbMs, err)
 
 	if err == nil {
-		e.onHealthyRealityDialWithMeta(cfg, sni, carrier)
+		e.onHealthyRealityDialWithMeta(cfg, sni, carrier, rOpts.DesyncMode, !rOpts.DisableOuterPQ)
 	} else {
 		phase, hasPhase := reality.ErrorDialPhase(err)
 		if hasPhase && phase == reality.DialPhaseTCPConnect {
@@ -755,7 +759,7 @@ func (e *ClientEngine) dialSingleHelixCarrier(ctx context.Context, cfg Config, c
 				}
 			}
 		} else {
-			e.onHealthyRealityDialWithMeta(cfg, sni, "h2connect")
+			e.onHealthyRealityDialWithMeta(cfg, sni, "h2connect", rOpts.DesyncMode, !rOpts.DisableOuterPQ)
 		}
 		return conn, derr
 	}

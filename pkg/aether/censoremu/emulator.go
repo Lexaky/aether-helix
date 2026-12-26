@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -29,6 +30,10 @@ type Rules struct {
 	RSTSingleSegCH   bool  // Rule 3: send TCP RST after unfragmented 1-segment ClientHello
 	RefuseTCP        bool  // Rule 4: close/reset TCP immediately before any TLS bytes
 	FreezeAfterBytes int64 // Rule 5: silently freeze the 1st passed leg after N bytes forwarded
+
+	// Field rules measured on Yota LTE (docs/research/experiments/LTE-2026-12-26.md):
+	DropCHWithoutURG    bool  // Silently drop every ClientHello that carries no TCP urgent byte, whatever its SNI
+	FreezeURGAfterBytes int64 // Silently freeze every flow that carried an urgent byte after N bytes
 
 	// Extended §C3 rules:
 	DropSecondCHSegment bool            // Forward 1st TCP segment of split CH, silently drop 2nd segment
@@ -103,12 +108,12 @@ func Start(upstream string, rules Rules, opts Options) (*Proxy, error) {
 	return p, nil
 }
 
-func (p *Proxy) Addr() string        { return p.ln.Addr().String() }
-func (p *Proxy) Port() int           { return p.ln.Addr().(*net.TCPAddr).Port }
-func (p *Proxy) Dials() int64        { return p.dials.Load() }
-func (p *Proxy) Passed() int64       { return p.passed.Load() }
-func (p *Proxy) Interfered() int64   { return p.interfered.Load() }
-func (p *Proxy) FrozenLegs() int64   { return p.frozenLegs.Load() }
+func (p *Proxy) Addr() string      { return p.ln.Addr().String() }
+func (p *Proxy) Port() int         { return p.ln.Addr().(*net.TCPAddr).Port }
+func (p *Proxy) Dials() int64      { return p.dials.Load() }
+func (p *Proxy) Passed() int64     { return p.passed.Load() }
+func (p *Proxy) Interfered() int64 { return p.interfered.Load() }
+func (p *Proxy) FrozenLegs() int64 { return p.frozenLegs.Load() }
 
 // SetRules atomically replaces active middlebox rules mid-session.
 func (p *Proxy) SetRules(r Rules) {
@@ -204,6 +209,12 @@ func (p *Proxy) handleConn(cli net.Conn, connIdx int64) {
 		return
 	}
 	firstSeg := buf[:n]
+	// The urgent byte must be looked for before anything past the first segment is read:
+	// reading beyond the urgent mark discards it.
+	hasURG := false
+	if rules.DropCHWithoutURG || rules.FreezeURGAfterBytes > 0 {
+		hasURG = waitUrgent(cli, 50*time.Millisecond)
+	}
 
 	// Inspect TLS ClientHello framing in the first TCP read.
 	isTLSHandshake := len(firstSeg) >= 5 && firstSeg[0] == 0x16 && firstSeg[1] == 0x03
@@ -225,6 +236,13 @@ func (p *Proxy) handleConn(cli net.Conn, connIdx int64) {
 
 	// Time-of-day + probabilistic gate for active rules.
 	if inWindow {
+		// The record type alone decides: tcp_split sends as little as 2 bytes in its first segment.
+		if rules.DropCHWithoutURG && firstSeg[0] == 0x16 && !hasURG {
+			p.interfered.Add(1)
+			p.holdSilently(cli)
+			return
+		}
+
 		// Probabilistic generic blackhole (when DropProb > 0 and no narrower specific rule matches).
 		hasSpecific := rules.DropMultiSegCH || rules.DropSecondCHSegment || rules.RSTSingleSegCH ||
 			rules.BlackholeSNI != "" || len(rules.BlackholeSNIs) > 0 || len(rules.BlockSNIIP) > 0
@@ -290,7 +308,13 @@ func (p *Proxy) handleConn(cli net.Conn, connIdx int64) {
 
 	// Rule 5: Silently freeze the 1st passed connection after ~16 KiB of traffic.
 	freezeLimit := rules.FreezeAfterBytes
-	if inWindow && freezeLimit > 0 && p.frozenLegs.CompareAndSwap(0, 1) {
+	freeze := inWindow && freezeLimit > 0 && p.frozenLegs.CompareAndSwap(0, 1)
+	if !freeze && inWindow && hasURG && rules.FreezeURGAfterBytes > 0 {
+		freezeLimit = rules.FreezeURGAfterBytes
+		p.frozenLegs.Add(1)
+		freeze = true
+	}
+	if freeze {
 		p.interfered.Add(1)
 		var total atomic.Int64
 		copyWithLimit := func(dst, src net.Conn) {
@@ -322,11 +346,33 @@ func (p *Proxy) handleConn(cli net.Conn, connIdx int64) {
 	}
 
 	done := make(chan struct{}, 2)
-	go func() { _, _ = io.Copy(up, cli); done <- struct{}{} }()
+	// The plain io.Reader keeps Go away from splice(2), which stops at a TCP urgent mark on Linux.
+	go func() { _, _ = io.Copy(up, struct{ io.Reader }{cli}); done <- struct{}{} }()
 	go func() { _, _ = io.Copy(cli, up); done <- struct{}{} }()
 	select {
 	case <-done:
 	case <-p.stopCh:
+	}
+}
+
+// waitUrgent polls c for a TCP urgent byte for at most wait.
+func waitUrgent(c net.Conn, wait time.Duration) bool {
+	sc, ok := c.(syscall.Conn)
+	if !ok {
+		return false
+	}
+	rc, err := sc.SyscallConn()
+	if err != nil {
+		return false
+	}
+	for deadline := time.Now().Add(wait); ; time.Sleep(2 * time.Millisecond) {
+		found := false
+		if err := rc.Control(func(fd uintptr) { found = urgentPending(fd) }); err != nil {
+			return false
+		}
+		if found || time.Now().After(deadline) {
+			return found
+		}
 	}
 }
 
@@ -420,11 +466,11 @@ type ArmSpec struct {
 
 // DialResult models a censor environment's response to one dial attempt.
 type DialResult struct {
-	Success       bool
-	Phase         string // "connected" | "tcp_connect" | "client_hello_sent"
-	TTFBMs        int64
-	EarlyDrop60s  bool
-	IsRST         bool
+	Success      bool
+	Phase        string // "connected" | "tcp_connect" | "client_hello_sent"
+	TTFBMs       int64
+	EarlyDrop60s bool
+	IsRST        bool
 }
 
 // SimScenario defines a deterministic censor environment for bandit benchmarking.
@@ -468,12 +514,12 @@ func TrainingScenarios() []SimScenario {
 }
 
 // HeldOutScenarios returns 6 unseen censor environments strictly held out from bandit tuning (§C3, §C4):
-//   1. heldout_sni_cluster_block: first 3 SNIs silently blackholed; only sni3/sni4 pass
-//   2. heldout_probabilistic_tspu: sni0/sni1 have 80% drop prob; sni2 has 40%; sni3 clean (5% loss)
-//   3. heldout_evening_pq_and_frag_drop: evening hours drop OuterPQ and multi-seg desync; 1-seg classic passes
-//   4. heldout_sni_ip_rst_needs_desync: 1-seg CH on sni0..sni2 gets RST unless desync=tlsrec_soft, sni3 passes clean
-//   5. heldout_mid_session_rule_swap: first 25 sessions sni0 works; then censor switches to blocking sni0..sni1 -> sni2 works
-//   6. heldout_early_curtain_trap: sni0 connects fast but suffers 90% 16KB early-drop within 60s; sni2 is stable
+//  1. heldout_sni_cluster_block: first 3 SNIs silently blackholed; only sni3/sni4 pass
+//  2. heldout_probabilistic_tspu: sni0/sni1 have 80% drop prob; sni2 has 40%; sni3 clean (5% loss)
+//  3. heldout_evening_pq_and_frag_drop: evening hours drop OuterPQ and multi-seg desync; 1-seg classic passes
+//  4. heldout_sni_ip_rst_needs_desync: 1-seg CH on sni0..sni2 gets RST unless desync=tlsrec_soft, sni3 passes clean
+//  5. heldout_mid_session_rule_swap: first 25 sessions sni0 works; then censor switches to blocking sni0..sni1 -> sni2 works
+//  6. heldout_early_curtain_trap: sni0 connects fast but suffers 90% 16KB early-drop within 60s; sni2 is stable
 func HeldOutScenarios() []SimScenario {
 	return []SimScenario{
 		{
