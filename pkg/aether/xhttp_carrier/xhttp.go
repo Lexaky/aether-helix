@@ -101,12 +101,13 @@ type serverSession struct {
 	userSecret string
 	hasUser    bool
 
-	upMu     sync.Mutex
-	upCond   *sync.Cond
-	upNext   uint64
-	upOOO    map[uint64][]byte
-	upBuf    bytes.Buffer
-	upClosed bool
+	upMu       sync.Mutex
+	upCond     *sync.Cond
+	upNext     uint64
+	upOOO      map[uint64][]byte
+	upOOOBytes int
+	upBuf      bytes.Buffer
+	upClosed   bool
 
 	downMu     sync.Mutex
 	downWriter http.ResponseWriter
@@ -161,20 +162,31 @@ func (s *serverSession) pushUpload(seq uint64, body []byte) error {
 			if !ok {
 				break
 			}
+			if s.upBuf.Len()+len(nxt) > defaultMaxPipeBytes {
+				break
+			}
 			delete(s.upOOO, s.upNext)
+			s.upOOOBytes -= len(nxt)
 			_, _ = s.upBuf.Write(nxt)
 			s.upNext++
 		}
 		s.upCond.Broadcast()
 		return nil
 	}
+	if seq >= s.upNext+uint64(defaultMaxReorderSlots)*2 {
+		return errors.New("xhttp sequence far outside reorder window")
+	}
 	if len(s.upOOO) >= defaultMaxReorderSlots {
 		return errors.New("xhttp reorder window exceeded")
 	}
 	if _, dup := s.upOOO[seq]; !dup {
+		if s.upBuf.Len()+s.upOOOBytes+len(body) > defaultMaxPipeBytes {
+			return errors.New("xhttp upload buffer full")
+		}
 		cp := make([]byte, len(body))
 		copy(cp, body)
 		s.upOOO[seq] = cp
+		s.upOOOBytes += len(body)
 	}
 	return nil
 }
@@ -250,6 +262,7 @@ func (s *serverSession) Close() error {
 		s.upMu.Lock()
 		s.upClosed = true
 		s.upOOO = nil
+		s.upOOOBytes = 0
 		s.upCond.Broadcast()
 		s.upMu.Unlock()
 
@@ -315,7 +328,14 @@ func NewServer(psk string, opts ServerOptions, onStream func(io.ReadWriteCloser)
 func (s *Server) BasePath() string { return s.basePath }
 
 func (s *Server) gcLoop() {
-	t := time.NewTicker(10 * time.Second)
+	interval := s.sessionIdle / 2
+	if interval < 100*time.Millisecond {
+		interval = 100 * time.Millisecond
+	}
+	if interval > 10*time.Second {
+		interval = 10 * time.Second
+	}
+	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
 		select {
@@ -725,6 +745,22 @@ func randomPaddingQuery() string {
 	return hex.EncodeToString(raw)[:n]
 }
 
+type trackedConn struct {
+	net.Conn
+	onClose func()
+	once    sync.Once
+}
+
+func (tc *trackedConn) Close() error {
+	err := tc.Conn.Close()
+	tc.once.Do(func() {
+		if tc.onClose != nil {
+			tc.onClose()
+		}
+	})
+	return err
+}
+
 func makeChromeUTLSHTTPClient(opts DialOptions, sni string) (*http.Client, func()) {
 	dialBase := opts.DialContext
 	if dialBase == nil {
@@ -741,13 +777,54 @@ func makeChromeUTLSHTTPClient(opts DialOptions, sni string) (*http.Client, func(
 		return addr
 	}
 
+	var connMu sync.Mutex
+	conns := make(map[*trackedConn]struct{})
+	closedAll := false
+	track := func(c net.Conn) (net.Conn, error) {
+		tc := &trackedConn{Conn: c}
+		tc.onClose = func() {
+			connMu.Lock()
+			delete(conns, tc)
+			connMu.Unlock()
+		}
+		connMu.Lock()
+		if closedAll {
+			connMu.Unlock()
+			_ = c.Close()
+			return nil, net.ErrClosed
+		}
+		conns[tc] = struct{}{}
+		connMu.Unlock()
+		return tc, nil
+	}
+	closeTracked := func(closeIdle func()) {
+		connMu.Lock()
+		closedAll = true
+		active := make([]*trackedConn, 0, len(conns))
+		for tc := range conns {
+			active = append(active, tc)
+		}
+		clear(conns)
+		connMu.Unlock()
+		if closeIdle != nil {
+			closeIdle()
+		}
+		for _, tc := range active {
+			_ = tc.Close()
+		}
+	}
+
 	if opts.UsePlainHTTP {
 		tr := &http.Transport{
 			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				return dialBase(ctx, network, dialAddr(addr))
+				raw, err := dialBase(ctx, network, dialAddr(addr))
+				if err != nil {
+					return nil, err
+				}
+				return track(raw)
 			},
 		}
-		return &http.Client{Transport: tr}, tr.CloseIdleConnections
+		return &http.Client{Transport: tr}, func() { closeTracked(tr.CloseIdleConnections) }
 	}
 
 	dialTLS := func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
@@ -769,15 +846,20 @@ func makeChromeUTLSHTTPClient(opts DialOptions, sni string) (*http.Client, func(
 			_ = raw.Close()
 			return nil, err
 		}
-		return uconn, nil
+		return track(uconn)
 	}
 
 	tr := &http2.Transport{
-		DialTLSContext:  dialTLS,
-		ReadIdleTimeout: 30 * time.Second,
-		PingTimeout:     10 * time.Second,
+		DialTLSContext: dialTLS,
+		// E6 leak audit: keep ReadIdleTimeout=0 on per-session xhttp transports because x/net/http2's
+		// readIdleTimer (time.AfterFunc(ReadIdleTimeout, cc.healthCheck)) pins the closed ClientConn,
+		// uTLS UConn, ML-KEM-768 state, and HPACK/Framer buffers (~130 KB/conn) in Go's timer heap
+		// until ReadIdleTimeout expires. Liveness is already enforced by per-POST context timeouts,
+		// xmux connection rotation, and Conflux keepalives.
+		ReadIdleTimeout: 0,
+		PingTimeout:     0,
 	}
-	return &http.Client{Transport: tr}, tr.CloseIdleConnections
+	return &http.Client{Transport: tr}, func() { closeTracked(tr.CloseIdleConnections) }
 }
 
 type clientStream struct {
