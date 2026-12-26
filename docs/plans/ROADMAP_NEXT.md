@@ -107,7 +107,9 @@
 
 ---
 
-## Этап 6 (P2). R3 — HTTP/2-Native Shaping для CDN `Helix-XHTTP`
+## Этап 6 (P2). R3 — HTTP/2-Native Shaping и DoS-аудит для CDN `Helix-XHTTP` — **ВЫПОЛНЕНО (локальный H2 WAF-прокси, 2026-12-26)**
+
+> **Статус (2026-12-26):** Пройден сквозной E2E-тест `HLXA` + `Authorization: Bearer r4.<b64>` (`1546 B` <= 4 KiB WAF) через TLS 1.3 HTTP/2 reverse-proxy с ротацией эпох `AnonPQKeyRing` (`pkg/aether/xhttp_carrier/r3_proxy_e2e_test.go`, `0` утечек `UserID`), закрыты 3 реальных DoS-ограничения в `xhttp.go` (`upOOOBytes <= defaultMaxPipeBytes`, отброс далёких `seq`, адаптивный `gcLoop`) и устранён 88 MiB timer-heap leak `ReadIdleTimeout = 30s` ([R3-2026-12-26.md](../research/experiments/R3-2026-12-26.md)). Живой прогон через внешний Cloudflare CDN остаётся опциональной проверкой при наличии внешнего домена.
 
 **Цель:** приблизить паттерны DATA-чанков и мультиплексирования `Helix-XHTTP` к реальному браузерному HTTP/2 поверх CDN (опора: `arXiv:2609.05119`).
 
@@ -121,7 +123,9 @@
 
 ---
 
-## Этап 7 (P2). R9 — Честный локальный DPI-оракул для CircumVolve-lite
+## Этап 7 (P2). R9 — Честный локальный DPI-оракул для CircumVolve-lite — **ВЫПОЛНЕНО (2026-12-26)**
+
+> **Статус (2026-12-26):** Реализован локальный loopback Go-оракул `tools/censoremu_eval` (6 сценариев на базе реального `pkg/aether/censoremu`, включая Yota LTE `DropCHWithoutURG` и AWS `FreezeURGAfterBytes`) и подключён по умолчанию (`--oracle censoremu`) в `tools/dpi_adversary/circumvolve.py` с автотестами `tools/dpi_adversary/test_circumvolve_oracle.py`. Строго `127.0.0.1`.
 
 **Цель:** заменить старый mock-оракул в `tools/dpi_adversary/circumvolve.py` на версионированный детерминированный эмулятор (rule-based TSPU/GFW правила + обученные ML-модели из Этапа 3), чтобы поиск параметров обхода опирался на реальные сигналы.
 
@@ -131,7 +135,9 @@
 
 ---
 
-## Этап 8 (P3 / Pre-Release). Подготовка к независимому внешнему криптоаудиту (v9.0 Freeze)
+## Этап 8 (P3 / Pre-Release). Подготовка к независимому внешнему криптоаудиту (v9.0 Freeze) — **PRE-AUDIT ПОДГОТОВЛЕН (2026-12-26)**
+
+> **Статус (2026-12-26):** Подготовлены 1-к-1 матрица трассируемости [docs/spec/TRACEABILITY.md](../spec/TRACEABILITY.md), воспроизводимый Docker-скрипт Tamarin [docs/formal/run_tamarin_docker.sh](../formal/run_tamarin_docker.sh) и конфигурируемый многоподсистемный soak-тест утечек `tools/leak_audit/soak_e6_test.go` (`-e6-soak=24h`, [E6-2026-12-26.md](../research/experiments/E6-2026-12-26.md)). Заморозка v9.0, внешний криптоаудит и переход подписей манифеста на FIPS 204 `ML-DSA` (Dovetail) остаются на релизный этап v9.0.
 
 **Цель:** перевести проект из статуса «личный исследовательский протокол» в состояние, пригодное для сторонней профессиональной проверки безопасности.
 

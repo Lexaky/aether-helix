@@ -286,6 +286,7 @@ func main() {
 		snis    = flag.String("snis", "", "comma-separated SNI list")
 		modes   = flag.String("modes", "none", "comma-separated: none,tlsrec_soft,tlsrec,tcp_split,tcp_oob,tlsrec+split,split_sni,oob_first,disorder,disorder_oob")
 		pq      = flag.Bool("pq", false, "send the 2-segment X25519MLKEM768 ClientHello")
+		pqModes = flag.String("pq-modes", "", "optional comma-separated bool list (e.g. false,true) for randomized C5 OuterPQ A/B interleaving")
 		repeat  = flag.Int("n", 1, "repeats per cell")
 		timeout = flag.Duration("timeout", 5*time.Second, "TCP connect and handshake timeout")
 		gap     = flag.Duration("gap", 200*time.Millisecond, "pause between trials")
@@ -305,6 +306,14 @@ func main() {
 		}
 	}
 
+	pqList := []bool{*pq}
+	if strings.TrimSpace(*pqModes) != "" {
+		pqList = nil
+		for _, tok := range list(*pqModes) {
+			pqList = append(pqList, strings.EqualFold(tok, "true") || tok == "1")
+		}
+	}
+
 	var trials []func() Result
 	for _, addr := range list(*targets) {
 		for i := 0; i < *repeat; i++ {
@@ -318,24 +327,27 @@ func main() {
 			}
 			for _, sni := range list(*snis) {
 				for _, mode := range list(*modes) {
-					switch *test {
-					case "hello":
-						trials = append(trials, func() Result {
-							uc, _, res := handshake(addr, sni, mode, *pq, *timeout)
-							if uc != nil {
-								_ = uc.Close()
+					for _, usePQ := range pqList {
+						a, s, m, p := addr, sni, mode, usePQ
+						switch *test {
+						case "hello":
+							trials = append(trials, func() Result {
+								uc, _, res := handshake(a, s, m, p, *timeout)
+								if uc != nil {
+									_ = uc.Close()
+								}
+								res.Test = "hello"
+								return res
+							})
+						case "bulk":
+							h := *host
+							if h == "" {
+								h = s
 							}
-							res.Test = "hello"
-							return res
-						})
-					case "bulk":
-						h := *host
-						if h == "" {
-							h = sni
+							trials = append(trials, func() Result {
+								return bulk(a, s, h, *path, m, *want, *timeout, *idle)
+							})
 						}
-						trials = append(trials, func() Result {
-							return bulk(addr, sni, h, *path, mode, *want, *timeout, *idle)
-						})
 					}
 				}
 			}

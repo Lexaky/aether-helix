@@ -27,7 +27,10 @@ import math
 import os
 import random
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass, field
@@ -46,6 +49,8 @@ DONOR_H2_TARGET_BITS = 1.72  # Real interleaved HTTP/2 directional bigram entrop
 class EvasionGenome:
     name: str
     # Outer TLS / Reality ClientHello parameters
+    desync_mode: str = "tlsrec_soft"  # "" (none) | "tlsrec_soft" | "tlsrec" | "tcp_oob"
+    outer_pq: bool = False
     tlsrec_splits: List[int] = field(default_factory=lambda: [32, 84, 156])
     segment_delay_ms: float = 4.0
     # Morph NetGuise & Anti-Local-Order parameters
@@ -67,6 +72,9 @@ class EvasionGenome:
     crossover_loss_p: float = 0.035
 
     def clamp(self) -> "EvasionGenome":
+        if self.desync_mode not in ("", "tlsrec_soft", "tlsrec", "tcp_oob"):
+            self.desync_mode = "tlsrec_soft"
+        self.outer_pq = bool(self.outer_pq)
         splits = sorted(set(max(12, min(480, int(x))) for x in (self.tlsrec_splits or [32, 88, 160])))
         if len(splits) > 6:
             splits = splits[:6]
@@ -115,45 +123,96 @@ def _js_divergence_bits(p: Dict[Any, float], q: Dict[Any, float]) -> float:
     return 0.5 * (kl_pm + kl_qm)
 
 
-def evaluate_genome(g: EvasionGenome, seed: int = 2026) -> Dict[str, Any]:
-    """Evaluates a candidate Helix EvasionGenome against 4 hostile DPI detectors."""
+_CENSOREMU_BIN: Optional[Path] = None
+_CENSOREMU_CACHE: Dict[Tuple[str, bool], Dict[str, Any]] = {}
+
+
+def _ensure_censoremu_binary() -> Optional[Path]:
+    """Builds tools/censoremu_eval once into a temp exe for fast deterministic loopback scoring (R9)."""
+    global _CENSOREMU_BIN
+    if _CENSOREMU_BIN is not None and _CENSOREMU_BIN.exists():
+        return _CENSOREMU_BIN
+    if shutil.which("go") is None:
+        return None
+    repo_root = Path(__file__).resolve().parents[2]
+    if not (repo_root / "tools" / "censoremu_eval" / "main.go").exists():
+        return None
+    suffix = ".exe" if os.name == "nt" else ""
+    out_bin = Path(tempfile.gettempdir()) / f"aether_censoremu_eval_{os.getpid()}{suffix}"
+    proc = subprocess.run(
+        ["go", "build", "-o", str(out_bin), "./tools/censoremu_eval"],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    if proc.returncode != 0 or not out_bin.exists():
+        return None
+    _CENSOREMU_BIN = out_bin
+    return _CENSOREMU_BIN
+
+
+def query_censoremu_oracle(desync_mode: str, outer_pq: bool) -> Optional[Dict[str, Any]]:
+    """Executes the real Go pkg/aether/censoremu loopback oracle (strictly 127.0.0.1)."""
+    key = (desync_mode, bool(outer_pq))
+    if key in _CENSOREMU_CACHE:
+        return _CENSOREMU_CACHE[key]
+    bin_path = _ensure_censoremu_binary()
+    if bin_path is None:
+        return None
+    cmd = [str(bin_path), f"-desync={desync_mode}", "-timeout-ms=350"]
+    if outer_pq:
+        cmd.append("-outer-pq")
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    if proc.returncode != 0:
+        return None
+    data = json.loads(proc.stdout)
+    _CENSOREMU_CACHE[key] = data
+    return data
+
+
+def evaluate_genome(g: EvasionGenome, seed: int = 2026, oracle: str = "censoremu") -> Dict[str, Any]:
+    """Evaluates a candidate Helix EvasionGenome against real Go censoremu (R9) or explicit mock oracle."""
     g.clamp()
     rng = random.Random(seed)
     diagnostics: List[str] = []
 
-    # 1. Stateful TSPU ClientHello Inspector (models real Rostelecom 3-strike + SNI offset rules)
-    # Typical Chrome PQ ClientHello SNI sits around bytes [115..160]; total CH ~ 1759B.
-    tspu_score = 1.0
-    if len(g.tlsrec_splits) < 2:
-        tspu_score -= 0.65
-        diagnostics.append("TSPU: single-segment or 2-segment PQ ClientHello triggers 3-strike blackhole")
-    elif len(g.tlsrec_splits) == 2:
-        tspu_score -= 0.35
-        diagnostics.append("TSPU: exact 2-segment PQ ClientHello matches known drop heuristic (prefer 3-4 segments)")
+    oracle_used = "mock"
+    censoremu_res: Optional[Dict[str, Any]] = None
+    if oracle == "censoremu":
+        censoremu_res = query_censoremu_oracle(g.desync_mode, g.outer_pq)
 
-    # Check segment sizes: micro-fragments <24B trigger anomaly rules; must split across SNI zone [105..175]
-    prev = 0
-    min_seg = 9999
-    splits_sni = False
-    for off in g.tlsrec_splits:
-        seg = off - prev
-        min_seg = min(min_seg, seg)
-        if 105 <= off <= 175:
-            splits_sni = True
-        prev = off
-    if min_seg < 24:
-        tspu_score -= 0.45
-        diagnostics.append(f"TSPU: micro-fragment {min_seg}B < 24B flagged by stateful TLS record reassembler")
-    if not splits_sni:
-        tspu_score -= 0.30
-        diagnostics.append("TSPU: no TLS record split inside SNI extension window [105..175]B")
-    if g.segment_delay_ms < 1.0:
-        tspu_score -= 0.08
-        diagnostics.append("TSPU: 0ms inter-fragment delay risks TCP coalescing before DPI")
-    elif g.segment_delay_ms > 15.0:
-        tspu_score -= 0.12
-        diagnostics.append("TSPU: excessive segment_delay_ms (>15ms) degrades handshake latency")
-    tspu_score = max(0.0, min(1.0, tspu_score))
+    if censoremu_res is not None:
+        oracle_used = censoremu_res.get("oracle", "censoremu-v1")
+        tspu_score = float(censoremu_res["pass_rate"])
+        for sc in censoremu_res.get("scenarios", []):
+            if not sc.get("passed"):
+                diagnostics.append(f"censoremu[{sc['name']}]: FAILED ({sc.get('error', 'blocked')})")
+    else:
+        # Fallback analytical mock (only when --oracle mock or Go toolchain unavailable)
+        tspu_score = 1.0
+        if len(g.tlsrec_splits) < 2:
+            tspu_score -= 0.65
+            diagnostics.append("TSPU(mock): single-segment or 2-segment ClientHello triggers blackhole")
+        elif len(g.tlsrec_splits) == 2:
+            tspu_score -= 0.35
+            diagnostics.append("TSPU(mock): exact 2-segment ClientHello matches drop heuristic")
+        prev = 0
+        min_seg = 9999
+        splits_sni = False
+        for off in g.tlsrec_splits:
+            seg = off - prev
+            min_seg = min(min_seg, seg)
+            if 105 <= off <= 175:
+                splits_sni = True
+            prev = off
+        if min_seg < 24:
+            tspu_score -= 0.45
+            diagnostics.append(f"TSPU(mock): micro-fragment {min_seg}B < 24B flagged")
+        if not splits_sni:
+            tspu_score -= 0.30
+            diagnostics.append("TSPU(mock): no split inside SNI window [105..175]B")
+        tspu_score = max(0.0, min(1.0, tspu_score))
 
     # 2. Simulate 40 flows of early-window traffic to score NetGuise + LocalOrder + NetLexicon!
     raw_app_sizes = [120, 290, 480, 620, 310, 1450, 900, 1450, 1450, 210, 1450, 1450, 380, 740, 180, 1450]
@@ -261,8 +320,10 @@ def evaluate_genome(g: EvasionGenome, seed: int = 2026) -> Dict[str, Any]:
         - lat_penalty
     )
     return {
+        "oracle": oracle_used,
         "fitness": round(fitness, 4),
         "tspu_score": round(tspu_score, 4),
+        "censoremu": censoremu_res,
         "early_ml_score": round(early_ml_score, 4),
         "local_order_score": round(local_order_score, 4),
         "netlexicon_score": round(netlexicon_score, 4),
@@ -351,6 +412,10 @@ def propose_mutations_deepseek(
 def local_mutate(parent: EvasionGenome, rng: random.Random, label: str) -> EvasionGenome:
     d = asdict(parent)
     d["name"] = label
+    if rng.random() < 0.5:
+        d["desync_mode"] = rng.choice(["", "tlsrec_soft", "tlsrec", "tcp_oob"])
+    if rng.random() < 0.3:
+        d["outer_pq"] = not bool(d.get("outer_pq", False))
     # Mutate 2-3 random dimensions
     if rng.random() < 0.6:
         splits = list(d["tlsrec_splits"])
@@ -373,14 +438,16 @@ def local_mutate(parent: EvasionGenome, rng: random.Random, label: str) -> Evasi
     return EvasionGenome(**d).clamp()
 
 
-def run_evolution(generations: int, model: str, out_path: Path, use_llm: bool) -> Dict[str, Any]:
+def run_evolution(generations: int, model: str, out_path: Path, use_llm: bool, oracle: str = "censoremu") -> Dict[str, Any]:
     api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip() if use_llm else ""
     rng = random.Random(202612)
 
     # Deliberately imperfect initial seed population so evolution must discover real fixes!
     population: List[EvasionGenome] = [
         EvasionGenome(
-            name="seed-naive-2seg",
+            name="seed-naive-pq",
+            desync_mode="",
+            outer_pq=True,
             tlsrec_splits=[16, 190],
             segment_delay_ms=0.0,
             netguise_early_frames=8,
@@ -389,17 +456,19 @@ def run_evolution(generations: int, model: str, out_path: Path, use_llm: bool) -
             h2wf_early_bursts=3,
         ).clamp(),
         EvasionGenome(
-            name="seed-heavy-pad",
+            name="seed-oob-classic",
+            desync_mode="tcp_oob",
+            outer_pq=False,
             tlsrec_splits=[40, 130, 210],
-            segment_delay_ms=14.0,
-            netguise_early_frames=20,
-            netguise_byte_budget=3200,
-            local_order_run_thresh=2,
-            micro_chaff_min_b=140,
-            micro_chaff_max_b=320,
+            segment_delay_ms=4.0,
+            netguise_early_frames=14,
+            netguise_byte_budget=1400,
+            local_order_run_thresh=4,
         ).clamp(),
         EvasionGenome(
-            name="seed-baseline-v80",
+            name="seed-classic-plain",
+            desync_mode="",
+            outer_pq=False,
             tlsrec_splits=[32, 84, 148],
             segment_delay_ms=5.0,
             netguise_early_frames=12,
@@ -413,15 +482,15 @@ def run_evolution(generations: int, model: str, out_path: Path, use_llm: bool) -
     history: List[Dict[str, Any]] = []
 
     for gen in range(1, generations + 1):
-        scored = [(g, evaluate_genome(g, seed=2026 + gen)) for g in population]
+        scored = [(g, evaluate_genome(g, seed=2026 + gen, oracle=oracle)) for g in population]
         scored.sort(key=lambda pair: pair[1]["fitness"], reverse=True)
         best_g, best_m = scored[0]
         history.append({"generation": gen, "best_name": best_g.name, "fitness": best_m["fitness"], "metrics": best_m})
         print(
-            f"[Gen {gen}/{generations}] best={best_g.name} fitness={best_m['fitness']:.4f} "
-            f"(TSPU={best_m['tspu_score']:.2f}, EarlyML={best_m['early_ml_score']:.2f}, "
-            f"LocalOrd={best_m['local_order_score']:.2f}, NetLex={best_m['netlexicon_score']:.2f}, "
-            f"BWO={best_m['bwo_frac']*100:.1f}%)"
+            f"[Gen {gen}/{generations} oracle={best_m['oracle']}] best={best_g.name} "
+            f"(desync={best_g.desync_mode or 'none'}, pq={best_g.outer_pq}) fitness={best_m['fitness']:.4f} "
+            f"(CensorEmu={best_m['tspu_score']:.2f}, EarlyML={best_m['early_ml_score']:.2f}, "
+            f"LocalOrd={best_m['local_order_score']:.2f}, BWO={best_m['bwo_frac']*100:.1f}%)"
         )
 
         if gen == generations:
@@ -439,13 +508,14 @@ def run_evolution(generations: int, model: str, out_path: Path, use_llm: bool) -
             next_pop.append(local_mutate(parent, rng, f"local-gen{gen}-{len(next_pop)}"))
         population = next_pop
 
-    final_scored = [(g, evaluate_genome(g, seed=202699)) for g in population]
+    final_scored = [(g, evaluate_genome(g, seed=202699, oracle=oracle)) for g in population]
     final_scored.sort(key=lambda pair: pair[1]["fitness"], reverse=True)
     winner_g, winner_m = final_scored[0]
 
     artifact = {
-        "protocol": "Aether-Helix v8.1",
-        "engine": "CircumVolve (ACM CCS 2026)",
+        "protocol": "Aether-Helix v8.3",
+        "engine": "CircumVolve (R9 real censoremu oracle)",
+        "oracle": winner_m["oracle"],
         "llm_provider": "deepseek" if (api_key and llm_accepted > 0) else "local-evolution",
         "llm_model": model if (api_key and llm_accepted > 0) else "deterministic-mutator",
         "llm_calls": llm_calls,
@@ -457,18 +527,19 @@ def run_evolution(generations: int, model: str, out_path: Path, use_llm: bool) -
     }
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(artifact, indent=2, ensure_ascii=False), encoding="utf-8")
-    print(f"[CircumVolve] Saved optimal Helix v8.1 evasion policy -> {out_path}")
+    print(f"[CircumVolve] Saved optimal Helix v8.3 evasion policy -> {out_path}")
     return artifact
 
 
 def main():
-    ap = argparse.ArgumentParser(description="CircumVolve LLM-Guided DPI Evasion Lab for Aether-Helix v8.1")
+    ap = argparse.ArgumentParser(description="CircumVolve DPI Evasion Lab for Aether-Helix v8.3 (R9)")
     ap.add_argument("--generations", type=int, default=4)
     ap.add_argument("--model", default="deepseek-chat")
+    ap.add_argument("--oracle", choices=["censoremu", "mock"], default="censoremu", help="DPI oracle backend (default: real Go censoremu loopback oracle)")
     ap.add_argument("--out", default="tools/dpi_adversary/circumvolve_best_policy.json")
     ap.add_argument("--offline", action="store_true", help="Disable LLM API calls and use local mutator only")
     args = ap.parse_args()
-    run_evolution(args.generations, args.model, Path(args.out), use_llm=not args.offline)
+    run_evolution(args.generations, args.model, Path(args.out), use_llm=not args.offline, oracle=args.oracle)
 
 
 if __name__ == "__main__":

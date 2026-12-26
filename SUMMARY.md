@@ -1,6 +1,6 @@
 # Aether-Helix — Итоговая сводка проекта (`SUMMARY.md`)
 
-> **Дата среза:** 2026-12-26 · **Версия:** `v8.3.0+` (после коммита `8d248d1`) · **Лицензия:** [MIT](LICENSE)
+> **Дата среза:** 2026-12-26 · **Версия:** `v8.3.0+` (завершение планов V2 & Roadmap) · **Лицензия:** [MIT](LICENSE)
 >
 > Этот документ объединяет всё, что было исследовано, проверено в лаборатории и в поле, внедрено в код, отклонено по честным экспериментам и ещё остаётся открытым. Главный принцип сводки — **нулевой marketing-bias**: каждая сильная сторона подкреплена тестом/кодом/замером, а каждый пробел и отрицательный результат названы прямо.
 
@@ -21,8 +21,8 @@
 | Ядро Go (`pkg/aether/`, 21 пакет) | ~77 500 строк Go (прод + тесты) | `go vet` + `go test -race -p=1` PASS |
 | Приложения (`cmd/`: `aether-pc`, `aether-android-core`, `aether-server`) | ~13 400 строк Go | Кросс-сборка 4 бинарей в CI |
 | Android-приложение (`android/`) | Java + `sing-tun` gVisor (`arm64-v8a` + `armeabi-v7a`) | `VpnLifecycleControllerTest` 5/5 PASS в CI, живая установка на Android 15 |
-| Формальные модели (`docs/formal/`) | 6 моделей Verifpal 1.6.9 (`30/30` запросов) + ProVerif 2.05 (`helix_v76.pv`) + Tamarin (`helix_v76.spthy`, локально) | `.github/workflows/formal-verify.yml` GREEN |
-| Спецификация и golden-векторы (`docs/spec/`) | `WIRE_FORMAT.md`, `THREAT_MODEL.md`, `OPERATIONS.md`, `test_vectors.json` (13 групп) | `TestSpecGoldenVectors` + 8 fuzz-целей в CI |
+| Формальные модели (`docs/formal/`) | 6 моделей Verifpal 1.6.9 (`30/30` запросов) + ProVerif 2.05 (`helix_v76.pv`, с OPAM SHA-256 fallback) + Tamarin Docker-скрипт (`run_tamarin_docker.sh`) | `.github/workflows/formal-verify.yml` GREEN |
+| Спецификация и аудит (`docs/spec/`) | `WIRE_FORMAT.md`, `THREAT_MODEL.md`, `OPERATIONS.md`, `TRACEABILITY.md`, `test_vectors.json` (13 групп) | `TestSpecGoldenVectors` + 8 fuzz-целей + slim & `full_carriers` в CI |
 | GitHub Actions CI (`.github/workflows/`) | `go-ci.yml` (5 джоб), `formal-verify.yml` (2 джобы), `release.yml`, `tlsident-nightly.yml` | Все push-workflow GREEN, `govulncheck`: **0 известных CVE** |
 | Живой стенд | VPS `aether-server v8.3.0` + Windows `dist/aether-pc.exe` + Android `dist/aether-android.apk` | Проверено вживую на домашнем Wi-Fi и мобильной Yota LTE (вкл. `tcp_oob`) |
 
@@ -56,11 +56,11 @@
 ### 2.3. Транспортный стек и клиенты
 - **`Conflux` (`pkg/aether/conflux`):** многопутевой мультиплексор, `B2` сокращение избыточных ACK/служебных записей (**`-18.3%`** внешних записей/МБ, **`-32.6%`** клиентской доли на скачивании при `+0.73%` p95 latency, [B2-2026-12-25.md](docs/research/experiments/B2-2026-12-25.md)), `opAttachV2`, `CmdManifest`, `CmdUDPMigrate`, `cmdDATAGRAM`.
 - **Каналы резервирования и белых списков:**
-  - `Helix-XHTTP` (`pkg/aether/xhttp_carrier`): CDN Split-HTTP (`packet-up`/`stream-down`) + R4 PQ `Authorization: Bearer r4.<b64>` (CDN не видит `UserID`).
+  - `Helix-XHTTP` (`pkg/aether/xhttp_carrier`): CDN Split-HTTP (`packet-up`/`stream-down`) + R4 PQ `Authorization: Bearer r4.<b64>` (`1546 B` <= 4 KiB WAF; проверено E2E через TLS 1.3 HTTP/2 reverse-proxy, `0` утечек `UserID`, закрыты DoS-границы `upOOOBytes <= 2 MiB` и 30s `ReadIdleTimeout` timer-heap leak, [R3-2026-12-26.md](docs/research/experiments/R3-2026-12-26.md)).
   - `Mail-Drafts` (`pkg/aether/mail_carrier`): работа через черновики IMAP (Яндекс / Rambler / Mail.ru) для жёстких белых списков с E2E `HLX9`.
   - `ZTB v2` (`pkg/aether/ztb`): RAM-only Zero-Trust мост для каскадов `Direct -> CDN XHTTP -> RU-Bridge`.
-  - `UDP-Sidecar` (`pkg/aether/udpsidecar`, опциональный): **R6** гибридный `Block K=6` ↔ `SW-RLNC W=12` (`p* = 0.030`), 1-RTT Stork-миграция, выровненный Go↔Python Olympus RL-CC с 8 golden-векторами (`TestOlympusSharedGoldenVectors`).
-  - `AnyTLS v2` и `NetGuise-Huma v2` (дополнительные TCP-носители).
+  - `UDP-Sidecar` (`pkg/aether/udpsidecar`, опциональный): **R6** гибридный `Block K=6` ↔ `SW-RLNC W=12` (`p* = 0.030`), 1-RTT Stork-миграция, детерминированный ограниченный контроллер скорости `BBRv3+SW-RLNC` (`OlympusWeightBytes() == 0`; по итогам честной проверки Direction D [D-2026-12-26.md](docs/research/experiments/D-2026-12-26.md) веса MLP `rlcc_weights.go` удалены, Jain fairness рядом с RFC 9438 TCP CUBIC = `0.989`).
+  - `AnyTLS v2` и `NetGuise-Huma v2` вынесены под `//go:build full_carriers` (**E7**: `0 / 14 932` полевых побед; `-100 KiB` server, `-148 KiB` pc, [E7-2026-12-26.md](docs/research/experiments/E7-2026-12-26.md)).
 - **Клиенты и эксплуатация:**
   - **Windows TUI (`cmd/aether-pc`):** WinTun, Split Tunneling (РФ/LAN + пользовательские списки), fail-closed WFP `StrictMode` Kill Switch, человекочитаемая диагностика ошибок, пресеты `Desync`.
   - **Android APK (`android/`, `cmd/aether-android-core`):** `sing-tun` gVisor, изолированный `:vpn`-процесс (`SO_PEERCRED` + `AETHER_API_TOKEN`, Keystore AES-256-GCM), Quick Settings Tile (вкл. фикс Android 15/ColorOS), QR/deep-link `aether://`, кнопка Always-On VPN, IP-pinned DoH/DoT против спуфинга DNS, телеметрия отключена по умолчанию.
@@ -91,7 +91,7 @@
 | **DialPolicy + фазы + dedup + per-network память + `tcp_oob`** | Plan §2, V2 C2, Yota LTE | **ВЫПОЛНЕНО** | Работает на Windows и Android (вкл. silent-DROP авто-OOB и `aether-net-profiles.json`) |
 | **R4 + R4-wire** (`HLXA`, `AnonPQKeyRing`, XHTTP PQ Bearer) | Landscape, Roadmap | **ВЫПОЛНЕНО** | В коде, golden-векторах, fuzzing и Verifpal `phase[1]` |
 | **R5** (hash-chain & witness transparency для манифестов) | Landscape, Roadmap §1 | **ВЫПОЛНЕНО** | `prev_hash`, детектор split-view, кворум свидетелей, fuzz + Verifpal |
-| **R6** (`SW-RLNC`, `p*=0.030`, 10s `minRTT`, Go↔Py RL-CC parity) | Landscape, Roadmap, V2 D1 | **ВЫПОЛНЕНО (код/сим.)** | 8 общих golden-векторов Go↔Python; **нет** замера на реальной сети (`V2 D2–D5` открыто) |
+| **R6 / Direction D** (`SW-RLNC`, `BBRv3+SW-RLNC`, удаление MLP `rlcc_weights.go`) | Landscape, Roadmap, V2 D1–D5 | **ЗАКРЫТО (честно)** | В честном эмуляторе и реальном Go WAN/TCP-CUBIC тесте MLP проиграл (`-6.29%` goodput, `+8.91 п.п.` потерь на handover); веса `rlcc_weights.go` удалены по правилу V2 §7, Jain vs TCP CUBIC = `0.989` ([D-2026-12-26.md](docs/research/experiments/D-2026-12-26.md)) |
 | **R7** (Block-A-Mole `k=8` SNI-подмножества сквозь CLI и клиент) | Plan §4.1, Roadmap §5 | **ВЫПОЛНЕНО** | `BuildUserURI` + строгое `k=8` на клиенте; при приватном `-donor-pool` 100% выживания при `m=1` |
 | **R8** (`TLSident` 5-стековая матрица + nightly live-гейт) | Landscape, Roadmap §2 | **ВЫПОЛНЕНО** | 5/5 стеков в PR-CI + ночной live-прогон |
 | **Безопасность URI, логов, ротация ключей, Kill Switch, QR, installer** | Plan §4, §6, §7, V2 E2–E5 | **ВЫПОЛНЕНО** | `ShareableConfig`, нет печати PSK, `-prev-server-seed`, Win `StrictMode`, Android Tile/QR/Always-On, `install_server.sh`, split `engine.go`/`server.go`, coverage `aether-server` `74.7%`, Java tests в CI |
@@ -100,32 +100,21 @@
 | **R0 / Этап 3** (полевая телеметрия) | Roadmap §3 | **ВЫПОЛНЕНО (заморожено)** | Собрано 3 257 трасс за 4 дня; сбор выключен по умолчанию в v8.2.7+; полевой ML-вывод аннулирован контролем B/B |
 | **R1/R2 (Этап 4), B1, B2, B4, B3** (анти-ML шейпинг и SAC) | Roadmap §4, V2 B1–B4 | **ЗАКРЫТО (честно)** | B4: SAC удалён. B2: ACK-оптимизация в проде (`-18.3%` recs/MB). Этап 4 и B3: **отклонены по stop-rule** |
 | **C1, C2, C3, C4** (журнал, память, 11-сценарный `censoremu`, `DialBandit`) | V2 C1–C4, Roadmap §7 | **ВЫПОЛНЕНО (опционально)** | В коде и CI (`100%` успех, `-75.7%` лишних попыток); `DialBandit` пока в `off`, не прогнан в полевом `shadow` |
-| **C5** (рандомизированный A/B тест `OuterPQ`) | V2 C5 | **НЕ ВЫПОЛНЕНО** | Выбор `OuterPQ=false` по умолчанию сделан по инцидентной форензике, но без 300+ рандомизированных пар на сеть |
-| **R3** (CDN `Helix-XHTTP` H2-тестирование) | Roadmap §6, Plan §9 | **НЕ ВЫПОЛНЕНО** | Нет E2E-замера через живой Cloudflare / Nginx / Caddy CDN и проверки `Bearer r4.<b64>` под WAF |
-| **R9** (полный локальный DPI-оракул для `circumvolve.py`) | Roadmap §7 | **ЧАСТИЧНО** | Rule-based `pkg/aether/censoremu` (11 сценариев) готов; `circumvolve.py` всё ещё использует mock-оракул |
-| **E1** (честное сравнение с VLESS+Reality, Hysteria2, AmneziaWG) | V2 E1 | **НЕ ВЫПОЛНЕНО** | Самый важный пробел для ответа «зачем Helix вместо готовых протоколов» |
-| **E6, E7** (24ч стресс-тест утечек, сокращение неиспользуемых транспортов) | V2 E6, E7 | **НЕ ВЫПОЛНЕНО** | `tools/leak_audit` есть, но 24ч прогона не было; `anytls`/`huma` ещё в основном бинарнике без данных C1 |
-| **E8 / Этап 8** (заморозка v9.0, внешний криптоаудит, Tamarin Docker, PQ-подписи) | Roadmap §8, V2 E8 | **НЕ ВЫПОЛНЕНО** | Отложено до закрытия E1/E6/E7 и заморозки wire-формата |
+| **C5** (рандомизированный A/B тест `OuterPQ`) | V2 C5 | **ЧАСТИЧНО (Day-1)** | Выполнен рандомизированный Day-1 прогон на PC Wi-Fi (`n=120`, `21.7%` vs `20.0%`, выявлен ~4-мин per-IP burst-блэкхол ТСПУ, [C5-2026-12-26.md](docs/research/experiments/C5-2026-12-26.md)); Day 2–3 с `-gap 20s` и ветка Android LTE требуют многодневного прогона |
+| **R3** (CDN `Helix-XHTTP` H2 + R4 Bearer + DoS аудит) | Roadmap §6, Plan §9 | **ВЫПОЛНЕНО (локальный H2 proxy)** | E2E `HLXA` + `Bearer r4.<b64>` (`1546 B`) через TLS 1.3 HTTP/2 WAF-прокси, исправлены 3 DoS-бага буфера/GC, `0` утечек ([R3-2026-12-26.md](docs/research/experiments/R3-2026-12-26.md)); живой Cloudflare требует внешнего домена |
+| **R9** (локальный DPI-оракул для `circumvolve.py`) | Roadmap §7 | **ВЫПОЛНЕНО** | Создан реальный loopback Go-оракул `tools/censoremu_eval` (6 сценариев, вкл. Yota URG/freeze), подключён как `--oracle censoremu` в `circumvolve.py` + unittest |
+| **E1** (честное сравнение с VLESS+Reality, Hysteria2, AmneziaWG) | V2 E1 | **ИНФРАСТРУКТУРА ГОТОВА** | Реализован и проверен чередующийся стенд `tools/bench/e1_compare.py` с Wilson CI ([E1-2026-12-26.md](docs/research/experiments/E1-2026-12-26.md)); живой 4-way прогон ждёт развёртывания аналогов на том же VPS |
+| **E6, E7** (стресс/leak soak-аудит, прунинг транспортов по данным) | V2 E6, E7 | **ВЫПОЛНЕНО** | E6: пойман и устранён 88 MiB `ReadIdleTimeout` timer-heap leak в `xhttp_carrier` (`+0.61 MiB`, `deltaG=+0`, `-e6-soak=24h` готов, [E6-2026-12-26.md](docs/research/experiments/E6-2026-12-26.md)). E7: `anytls`/`huma` под `full_carriers` ([E7-2026-12-26.md](docs/research/experiments/E7-2026-12-26.md)) |
+| **E8 / Этап 8** (подготовка к внешнему криптоаудиту v9.0) | Roadmap §8, V2 E8 | **PRE-AUDIT ГОТОВ** | Создана 1-к-1 матрица трассируемости `docs/spec/TRACEABILITY.md` и Docker-раннер `docs/formal/run_tamarin_docker.sh`; сам независимый внешний аудит и PQ-подписи Dovetail отложены до v9.0 |
 
 ---
 
-## 4. Чего ещё не хватает (честный список пробелов по приоритету)
+## 4. Что ещё остаётся открытым (только внешние / многодневные задачи)
 
-### Приоритет 1 — Доказательства в реальной сети (главная практическая ценность)
-1. **Сравнение с аналогами (`V2 E1`):** нет объективных замеров на одном VPS и одних сетях (домашний Wi-Fi + Yota/MegaFon LTE) против **VLESS+Reality/XHTTP**, **Hysteria2** и **AmneziaWG** (доля успешных подключений, TTFB, пропускная способность, стабильность при хэндовере, расход батареи на Android). Пока есть только внутренние loopback-бенчмарки (`docs/BENCHMARKS.md`).
-2. **Полевая проверка `DialBandit` (`V2 C4` rollout) и A/B-тест `OuterPQ` (`V2 C5`):** `DialBandit` доказан в 6 отложенных сценариях эмулятора, но ещё не включался даже в теневом режиме (`-dial-bandit=shadow` + `-dial-log`) на реальных устройствах; аналогично, для `OuterPQ` нужен контролируемый A/B-сбор на разных провайдерах.
-3. **Реальный CDN-прогон `Helix-XHTTP` (`Roadmap §6 / R3`):** транспорт `xhttp_carrier` + R4 `Bearer r4.<b64>` протестирован на локальных серверах, но ещё не проверен end-to-end через живой Cloudflare / Caddy / Nginx reverse-proxy (прохождение заголовков через WAF, нормализация H2-чанков, поведение под жёсткой блокировкой IP VPS).
-
-### Приоритет 2 — Надёжность, компактность и воспроизводимость
-4. **24-часовой стресс-тест памяти/горутин (`V2 E6`):** нужен суточный прогон `aether-server` + клиентов под смешанной нагрузкой (TCP + UDP + XHTTP + смена эпох `AnonPQKeyRing` + отзыв пользователей + частые хэндоверы Wi-Fi↔LTE) с `pprof`-снимками на старте/середине/финише.
-5. **Упрощение и обрезка ширины кодовой базы (`V2 E7`):** сейчас в репозитории ~91 тыс. строк Go и 6+ транспортов (`direct`, `h2connect`, `anytls`, `huma`, `xhttp`, `mail`, `udpsidecar`, `ztb`). После сбора локальной статистики C1 невыигрывающие TCP-носители (`anytls`, `huma`) стоит вынести под build-теги, а неактуальный `daita-max` полностью убрать.
-6. **Проверка или удаление Olympus RL-CC (`V2 D2–D5`):** в `udpsidecar` (выключен по умолчанию) в симуляторе Olympus всё ещё даёт более высокие остаточные потери, чем `BBRv3+SW-RLNC`, и не проверялся на `netem`/живом VPS + честности с TCP CUBIC. По правилу `V2 §7`: если нет `>= +10%` goodput при сопоставимых потерях в реальной сети — заменить простой эвристикой и удалить веса.
-7. **`censoremu` под silent-DROP + `tcp_oob` (сделано):** правила `DropCHWithoutURG` и `FreezeURGAfterBytes` закрепляют кейс Yota LTE и замирание потоков с urgent-байтом сквозными тестами.
-8. **Если возвращаться к ML-оценке (`V2 A3`):** текущие парные трассы сняты Go-клиентом на loopback (`n=48..60`). Для научно валидного полевого вывода нужны `>= 1000` пар через **реальный Chromium** + `netem` + живой VPS за 3+ дня (но помня, что базовая структурная утечка `dir_only_auc = 1.0` не лечится дешёвым шейпингом).
-
-### Приоритет 3 — Условия для публичного релиза `v9.0` (если проект выйдет за рамки личного)
-9. **Независимый внешний криптоаудит (`V2 E8` / `Roadmap §8`):** заморозка wire-формата `v9.0`, трассируемость 1-к-1 `WIRE_FORMAT.md ↔ Go ↔ test_vectors.json ↔ Verifpal/ProVerif/Tamarin`, автоматизация Tamarin (`helix_v76.spthy`) в Docker-скрипте, оценка перехода подписей манифеста с Ed25519 на постквантовые (ориентир: Dovetail ML-DSA `ePrint 2026/3543`).
-10. **Экосистема и платформы:** сейчас нет сборок для Linux desktop, macOS и iOS; внешний 32-байтный Reality `SessionID` при прямом подключении (без отдельного PSK/до синхронизации манифеста) ограничен классическим X25519 (зафиксировано в `THREAT_MODEL.md`).
+1. **Живой 4-сторонний замер с аналогами (`V2 E1`):** стенд `tools/bench/e1_compare.py` готов; для итоговой таблицы нужно поднять VLESS+Reality, Hysteria2 и AmneziaWG на том же VPS (`2.26.137.58`) и прогнать чередующийся замер на Wi-Fi и Android LTE.
+2. **Многодневный разреженный сбор `C5` (`-gap 20s`) и полевой `shadow`-прогон `DialBandit` (`C4`):** Day-1 Wi-Fi (`n=120`) завершён; для `>= 300` проб на вариант без срабатывания per-IP burst-блэкхола нужны Day 2–3 на Wi-Fi и ветка на Android LTE (после подключения смартфона).
+3. **Внешний стенд CDN Cloudflare (`R3` live) и суточный прогон (`E6 -e6-soak=24h`):** локальный TLS 1.3 HTTP/2 WAF-прокси и 12-секундный многоподсистемный `-race` soak пройдены (и поймали реальный 88 MiB leak); при желании можно запустить `-e6-soak=24h` на VPS и прогнать `xhttp_carrier` через реальный проксируемый домен Cloudflare.
+4. **Независимый внешний криптоаудит (`E8` / v9.0) и доп. платформы (Linux GUI / macOS / iOS):** трассируемость (`docs/spec/TRACEABILITY.md`) и Docker-скрипт Tamarin готовы; сам внешний аудит и переход манифеста на FIPS 204 `ML-DSA` (Dovetail) остаются на этап v9.0.
 
 ---
 
