@@ -11,13 +11,15 @@
 
 ## Документация и спецификация
 
+- **[SUMMARY.md](SUMMARY.md)** — единая честная сводка проекта: что реально работает, результаты всех исследований/экспериментов, чего ещё не хватает и на каком этапе проект.
 - **[docs/spec/WIRE_FORMAT.md](docs/spec/WIRE_FORMAT.md)** — байтовый формат `HLX9` / `HLC9` / `HLR6`, фрейминг `H14`, Bellare-Hoang `CTX` (`CMT-4`), `SPQR v2`, R4 PQ-FS `maskedUID`, Conflux `opAttachV2` / `CmdManifest`.
 - **[docs/spec/THREAT_MODEL.md](docs/spec/THREAT_MODEL.md)** — модель угроз, границы доверия и явный список ограничений (включая границу между R4 PQ-FS `maskedUID` и классическим 32B Reality `SessionID`).
 - **[docs/spec/test_vectors.json](docs/spec/test_vectors.json)** — детерминированные hex-тест-векторы (13 групп, включая R4 PQ-AKEM, R5 hash-chain/witness манифест и негативные ACVP ML-KEM-768 векторы `ePrint 2026/3388`, автоматически проверяются `TestSpecGoldenVectors` в CI).
 - **[docs/spec/OPERATIONS.md](docs/spec/OPERATIONS.md)** — развёртывание `systemd`, `users.json`, ротация ключей, Caddy/Nginx/Cloudflare CDN для `XHTTP`.
 - **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** — воспроизводимые замеры рукопожатий, пропускной способности и BWO (`tools/bench/run_benchmarks.ps1`).
 - **[docs/formal/README.md](docs/formal/README.md)** — символьные модели Verifpal 1.6.9, ProVerif и Tamarin.
-- **[docs/ROADMAP_NEXT.md](docs/ROADMAP_NEXT.md)** — упорядоченный план следующих целей после R6 и R4-wire с обязательными пост-аудитами на каждом этапе.
+- **[docs/plans/ROADMAP_NEXT.md](docs/plans/ROADMAP_NEXT.md)**, **[docs/plans/IMPROVEMENT_PLAN.md](docs/plans/IMPROVEMENT_PLAN.md)**, **[docs/plans/IMPROVEMENT_PLAN_V2.md](docs/plans/IMPROVEMENT_PLAN_V2.md)** — планы развития, ревью и результаты пост-аудитов.
+- **[docs/research/landscape-2026-12.md](docs/research/landscape-2026-12.md)** и **[docs/research/experiments/](docs/research/experiments/)** — обзор литературы и воспроизводимые отчёты экспериментов (`B1/B4`, `B2`, `C4`).
 
 ---
 
