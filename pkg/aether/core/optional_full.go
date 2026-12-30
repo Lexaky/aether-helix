@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -272,16 +273,24 @@ func defaultHelixOrder(preferred string) []string {
 type optServerCarriers struct {
 	humaSrv   *netguise_huma.Server
 	anytlsSrv *anytls_tcp.Server
+	cover     http.Handler
 }
 
-func startOptServerCarriers(_ context.Context, cfg ServerConfig, _ tls.Certificate, mux *http.ServeMux, helixReg *conflux.ServerRegistry, rec *diag.Recorder, proxyOpts ProxyOptions, _ func(*http.Request) bool) (*optServerCarriers, error) {
-	humaSrv := netguise_huma.NewServerWithOptions(cfg.PSK, netguise_huma.ServerOptions{}, func(st io.ReadWriteCloser) {
+func startOptServerCarriers(_ context.Context, cfg ServerConfig, legacyPSK string, _ tls.Certificate, mux *http.ServeMux, helixReg *conflux.ServerRegistry, rec *diag.Recorder, proxyOpts ProxyOptions, _ func(*http.Request) bool) (*optServerCarriers, error) {
+	staticCover := newStaticCoverHandler()
+	// CO-02 / TR-02: Disable legacy-PSK-only Huma & AnyTLS carriers completely when legacyPSK is empty
+	// (e.g. DisableLegacyPSK is enabled). NEVER fall back to raw cfg.PSK!
+	if strings.TrimSpace(legacyPSK) == "" {
+		return &optServerCarriers{cover: staticCover}, nil
+	}
+
+	humaSrv := netguise_huma.NewServerWithOptions(legacyPSK, netguise_huma.ServerOptions{}, func(st io.ReadWriteCloser) {
 		HandleServerStreamFullWithOptions(st, "huma", rec, helixReg.HandleCarrierLeg, proxyOpts)
 	})
 	humaSrv.SetDiag(rec)
 
 	anytlsRC := fep.NewReplayCache()
-	anytlsSrv := anytls_tcp.NewServerWithOptions(cfg.PSK, anytls_tcp.ServerOptions{
+	anytlsSrv := anytls_tcp.NewServerWithOptions(legacyPSK, anytls_tcp.ServerOptions{
 		PaddingScheme: cfg.AnyTLSPaddingScheme,
 		AllowEKMAuth:  true,
 		ReplayCache:   anytlsRC,
@@ -291,17 +300,24 @@ func startOptServerCarriers(_ context.Context, cfg ServerConfig, _ tls.Certifica
 	anytlsSrv.SetDiag(rec)
 
 	mux.HandleFunc("/api/v1/stream", func(w http.ResponseWriter, r *http.Request) {
-		anytlsSrv.HandleHTTP(w, r, humaSrv)
+		anytlsSrv.HandleHTTP(w, r, staticCover)
 	})
 
 	return &optServerCarriers{
 		humaSrv:   humaSrv,
 		anytlsSrv: anytlsSrv,
+		cover:     staticCover,
 	}, nil
 }
 
 func (o *optServerCarriers) CoverHandler() http.Handler {
-	return o.humaSrv
+	if o != nil && o.humaSrv != nil {
+		return o.humaSrv
+	}
+	if o != nil && o.cover != nil {
+		return o.cover
+	}
+	return newStaticCoverHandler()
 }
 
 func (o *optServerCarriers) SetAnyTLSPaddingScheme(raw string) error {

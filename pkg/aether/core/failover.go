@@ -1,12 +1,14 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -49,6 +51,7 @@ type endpointState struct {
 // FailoverManager coordinates tiered multi-server selection, passive CUSUM/BOCPD health tracking,
 // event-driven burst probing, and hysteresis recovery back to Stage 1.
 type FailoverManager struct {
+	manifestApplyMu   sync.Mutex // CO-03: serializes ApplySignedManifest verify+commit to eliminate TOCTOU races
 	mu                sync.Mutex
 	baseCfg           Config
 	nodes             []*endpointState
@@ -72,6 +75,7 @@ type FailoverManager struct {
 	manifestNextKeyGrace  int64
 	manifestLatestVersion string
 	manifestReleaseURL    string
+	manifestDirectUDPHost string
 }
 
 // NewFailoverManager creates a tiered FailoverManager from cfg.NormalizedEndpoints().
@@ -468,8 +472,11 @@ func (fm *FailoverManager) ApplySignedManifest(
 	if fm == nil || stmt == nil {
 		return false, helix_crypto.ServerManifest{}, errors.New("failover: nil manager or statement")
 	}
+	fm.manifestApplyMu.Lock()
+	defer fm.manifestApplyMu.Unlock()
+
 	fm.mu.Lock()
-	pinned := fm.manifestSignerPub
+	pinned := append(ed25519.PublicKey(nil), fm.manifestSignerPub...)
 	lastEp := fm.manifestEpoch
 	lastHash := fm.manifestLastHash
 	hasHash := fm.manifestHasHash
@@ -500,6 +507,10 @@ func (fm *FailoverManager) ApplySignedManifest(
 
 	fm.mu.Lock()
 	defer fm.mu.Unlock()
+	// CO-03: Re-verify signer pin, monotonic epoch, and R5 hash chain strictly under fm.mu.
+	if len(fm.manifestSignerPub) > 0 && !bytes.Equal(fm.manifestSignerPub, stmt.SignerPub) {
+		return false, helix_crypto.ServerManifest{}, errors.New("failover: manifest signer public key mismatch")
+	}
 	if m.Epoch == fm.manifestEpoch {
 		if fm.manifestHasHash && payHash != fm.manifestLastHash {
 			return false, helix_crypto.ServerManifest{}, helix_crypto.ErrManifestEquivocation
@@ -507,7 +518,12 @@ func (fm *FailoverManager) ApplySignedManifest(
 		return false, m, nil
 	}
 	if m.Epoch < fm.manifestEpoch {
-		return false, m, nil
+		return false, helix_crypto.ServerManifest{}, helix_crypto.ErrManifestRollback
+	}
+	if fm.manifestChainStrict && fm.manifestHasHash {
+		if len(m.PrevManifestHash) != 32 || !bytes.Equal(m.PrevManifestHash, fm.manifestLastHash[:]) {
+			return false, helix_crypto.ServerManifest{}, helix_crypto.ErrManifestChainBroken
+		}
 	}
 	if len(fm.manifestSignerPub) == 0 {
 		fm.manifestSignerPub = append(ed25519.PublicKey(nil), stmt.SignerPub...)
@@ -548,8 +564,23 @@ func (fm *FailoverManager) ApplySignedManifest(
 		fm.manifestLatestVersion = m.LatestVersion
 		fm.manifestReleaseURL = m.ReleaseURL
 	}
+	if h := strings.TrimSpace(m.DirectUDPHost); h != "" {
+		fm.manifestDirectUDPHost = h
+	}
 
 	// Merge any newly advertised backup/CDN/Bridge endpoints (deduplicated by host:port:tier).
+	// CO-03: Preserve ServerStaticPub / ServerCertPin / ShortID / MultiUserAuth / PSK on materialized endpoints!
+	manifestSPub := ""
+	if len(m.ServerStaticPub) == 32 {
+		manifestSPub = EncodeKey32(m.ServerStaticPub)
+	} else {
+		manifestSPub = strings.TrimSpace(fm.baseCfg.ServerStaticPub)
+	}
+	baseExitPSK := strings.TrimSpace(fm.baseCfg.ExitPSK)
+	if baseExitPSK == "" && fm.baseCfg.effectiveTier() != TierBridge {
+		baseExitPSK = strings.TrimSpace(fm.baseCfg.PSK)
+	}
+
 	seen := make(map[string]bool, len(fm.nodes))
 	for _, n := range fm.nodes {
 		k := fmt.Sprintf("%s:%d:%s", n.ep.ServerHost, n.ep.TCPPort, NormalizeTier(n.ep.Tier))
@@ -568,20 +599,46 @@ func (fm *FailoverManager) ApplySignedManifest(
 		if seen[k] {
 			continue
 		}
-		seen[k] = true
 		ep := EndpointConfig{
 			Name:          me.Name,
 			Tier:          tier,
 			ServerHost:    me.Host,
 			TCPPort:       port,
 			UDPPort:       me.UDPPort,
+			PSK:           fm.baseCfg.PSK,
+			ShortID:       fm.baseCfg.ShortID,
+			MultiUserAuth: fm.baseCfg.MultiUserAuth,
 			SNI:           me.SNI,
 			AltSNIs:       append([]string(nil), me.AltSNIs...),
 			Carrier:       CarrierMode(me.Carrier),
 			XHTTPPath:     me.XHTTPPath,
 			XHTTPDialIP:   me.XHTTPDialIP,
-			ExitStaticPub: me.ExitStaticPub,
 		}
+		if ep.SNI == "" {
+			ep.SNI = fm.baseCfg.SNI
+		}
+		if ep.Carrier == "" && tier == TierCDN {
+			ep.Carrier = CarrierXHTTP
+		}
+		if tier == TierBridge {
+			exitPub := strings.TrimSpace(me.ExitStaticPub)
+			if exitPub == "" {
+				exitPub = manifestSPub
+			}
+			// Never materialize an unpinned bridge endpoint or one without an explicit ExitPSK.
+			if exitPub == "" || baseExitPSK == "" {
+				continue
+			}
+			ep.ExitStaticPub = exitPub
+			ep.ExitPSK = baseExitPSK
+		} else {
+			ep.ServerStaticPub = manifestSPub
+			if tier == TierDirect {
+				ep.ServerCertPin = strings.TrimSpace(fm.baseCfg.ServerCertPin)
+			}
+			ep.ExitStaticPub = strings.TrimSpace(me.ExitStaticPub)
+		}
+		seen[k] = true
 		cu, _ := observatory.NewCUSUMDetector(observatory.DefaultCUSUMConfig())
 		bo, _ := observatory.NewBOCPDDetector(observatory.DefaultBOCPDConfig())
 		fm.nodes = append(fm.nodes, &endpointState{
@@ -676,6 +733,17 @@ func (fm *FailoverManager) ManifestAnonPQWire() (uint64, []byte, bool) {
 		return 0, nil, false
 	}
 	return ep, ek, true
+}
+
+// ManifestDirectUDPHost returns the DirectUDPHost advertised in the latest verified Signed Server Statement.
+func (fm *FailoverManager) ManifestDirectUDPHost() string {
+	if fm == nil {
+		return ""
+	}
+	fm.mu.Lock()
+	h := fm.manifestDirectUDPHost
+	fm.mu.Unlock()
+	return h
 }
 
 // ClearManifestAnonPQKey clears a cached R4 anonymity key (e.g. if an offline client encounters an expired epoch).

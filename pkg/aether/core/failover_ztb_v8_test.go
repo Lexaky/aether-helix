@@ -149,6 +149,7 @@ func TestPhaseBMultiServerFailoverAndZTBv2ZeroTrust(t *testing.T) {
 	_, _ = rand.Read(bridgeSeed[:])
 	exitPSK := "exit-" + hex.EncodeToString(exitSeed[:24])
 	bridgePSK := "bridge-" + hex.EncodeToString(bridgeSeed[:24])
+	bridgeRelayPSK := "relay-" + hex.EncodeToString(bridgeSeed[8:32])
 
 	// 1. Start Foreign Exit VPS
 	exitPort := allocFreePort(t)
@@ -156,6 +157,7 @@ func TestPhaseBMultiServerFailoverAndZTBv2ZeroTrust(t *testing.T) {
 		PublicIP:            "127.0.0.1",
 		TCPPort:             exitPort,
 		PSK:                 exitPSK,
+		BridgeRelayPSK:      bridgeRelayPSK,
 		ServerStaticSeed:    exitSeed[:],
 		SNI:                 "github.com",
 		RealityDonor:        donorAddr,
@@ -179,7 +181,7 @@ func TestPhaseBMultiServerFailoverAndZTBv2ZeroTrust(t *testing.T) {
 		BridgeStaticSeed:  bridgeSeed[:],
 		UpstreamAddr:      "127.0.0.1:" + itoa(exitPort),
 		UpstreamSNI:       "github.com",
-		UpstreamPSK:       exitPSK,
+		UpstreamPSK:       bridgeRelayPSK,
 		UpstreamStaticPub: exitSrv.ServerStaticPub(),
 		UpstreamCertPin:   exitSrv.CertPinHex(),
 		MaxJitterMs:       2,

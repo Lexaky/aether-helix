@@ -23,15 +23,18 @@ import (
 // user store, R4 anonymity key ring, diagnostics/telemetry recorders, and donor pool
 // prepared prior to binding network listeners (IMPROVEMENT_PLAN §8.1).
 type serverBootstrap struct {
-	cfg           ServerConfig
-	explicitDonor string
-	seed          []byte
-	srvPub        []byte
-	srvStaticPriv *ecdh.PrivateKey
-	cert          tls.Certificate
-	rsaKey        *rsa.PrivateKey
-	rsaSigner     crypto.Signer
-	certPin       [32]byte
+	cfg               ServerConfig
+	explicitDonor     string
+	seed              []byte
+	srvPub            []byte
+	srvStaticPriv     *ecdh.PrivateKey
+	prevSrvPub        []byte
+	prevSrvStaticPriv *ecdh.PrivateKey
+	cert              tls.Certificate
+	rsaKey            *rsa.PrivateKey
+	rsaSigner         crypto.Signer
+	certPin           [32]byte
+	certPinDualB64    string
 
 	ctx           context.Context
 	cancel        context.CancelFunc
@@ -41,6 +44,7 @@ type serverBootstrap struct {
 	userStore     *users.Store
 	ownsUserStore bool
 	legacyPSK     string
+	adminPSK      string
 	anonPQRing    *helix_crypto.AnonPQKeyRing
 	manifestPub   ed25519.PublicKey
 	manifestPriv  ed25519.PrivateKey
@@ -113,6 +117,19 @@ func prepareServerBootstrap(cfg ServerConfig) (*serverBootstrap, error) {
 	if err != nil {
 		return nil, fmt.Errorf("derive server static key: %w", err)
 	}
+	// CR-11: Derive previous static X25519 keypair for zero-reissue XHTTP key rotation grace.
+	var prevSrvPub []byte
+	var prevSrvStaticPriv *ecdh.PrivateKey
+	if len(cfg.PrevServerStaticSeed) > 0 {
+		prevSrvPub, err = helix_crypto.DeriveServerStaticPubFromSeed(cfg.PrevServerStaticSeed)
+		if err != nil {
+			return nil, fmt.Errorf("derive prev server static pub: %w", err)
+		}
+		prevSrvStaticPriv, err = helix_crypto.DeriveServerStaticKeyFromSeed(cfg.PrevServerStaticSeed)
+		if err != nil {
+			return nil, fmt.Errorf("derive prev server static key: %w", err)
+		}
+	}
 
 	tlsKeyPath := ""
 	rsaKeyPath := ""
@@ -128,7 +145,17 @@ func prepareServerBootstrap(cfg ServerConfig) (*serverBootstrap, error) {
 	if err != nil {
 		return nil, fmt.Errorf("rsa signing key: %w", err)
 	}
-	certPin := certSHA256Pin(cert)
+	// CO-07: Use SPKI SHA-256 (matching reality.CertSPKIPinSHA256) instead of ephemeral leaf DER!
+	certPin, err := certSPKIPinSHA256(cert)
+	if err != nil {
+		return nil, fmt.Errorf("cert spki pin: %w", err)
+	}
+	certPinDualB64 := EncodeKey32(certPin[:])
+	if rsaKey != nil {
+		if rsaPin, rerr := pubKeySPKIPinSHA256(&rsaKey.PublicKey); rerr == nil {
+			certPinDualB64 = certPinDualB64 + "," + EncodeKey32(rsaPin[:])
+		}
+	}
 
 	srvCtx, srvCancel := context.WithCancel(context.Background())
 	rec := diag.NewRecorder("server", cfg.DiagLogPath)
@@ -155,9 +182,22 @@ func prepareServerBootstrap(cfg ServerConfig) (*serverBootstrap, error) {
 			log.Printf("[Aether-Users] fsnotify watch unavailable (%v); SIGHUP reload still active", werr)
 		}
 	}
-	legacyPSK := cfg.PSK
-	if cfg.DisableLegacyPSK && userStore != nil && userStore.HasUsers() {
+	// CO-02 / OP-02: Fail closed when DisableLegacyPSK is enabled — set legacyPSK = ""
+	// UNCONDITIONALLY (never gate on userStore.HasUsers()!) and require UserStore/UsersFile.
+	if cfg.DisableLegacyPSK && userStore == nil {
+		srvCancel()
+		rec.Close()
+		return nil, fmt.Errorf("disable_legacy_psk requires UserStore or UsersFile")
+	}
+	legacyPSK := strings.TrimSpace(cfg.PSK)
+	if cfg.DisableLegacyPSK {
 		legacyPSK = ""
+	}
+	// Dedicated AdminPSK for /api/v1/diag, /api/v1/telemetry/stats, and /api/v1/probe;
+	// falls back to legacyPSK ONLY when DisableLegacyPSK is false.
+	adminPSK := strings.TrimSpace(cfg.AdminPSK)
+	if adminPSK == "" && !cfg.DisableLegacyPSK {
+		adminPSK = legacyPSK
 	}
 
 	// R4 (ePrint 2026/1926 + PQLint ePrint 2026/3182): Epoch-rotated ML-KEM-768 anonymity key ring.
@@ -208,14 +248,18 @@ func prepareServerBootstrap(cfg ServerConfig) (*serverBootstrap, error) {
 				cands = append(cands, explicitDonor)
 			}
 			cands = append(cands, cfg.DonorCandidates...)
-			donorPool = reality.NewDonorPool(cands)
+			donorPool = reality.NewDonorPool(cands, reality.DonorPoolOptions{
+				AllowPrivateForTest: cfg.AllowPrivateForTest,
+			})
 		} else if (explicitDonor == "" || cfg.DonorAuto) && !isLoopbackDonor && !isLocalhostDonor {
 			cands := make([]string, 0, 1+len(reality.DefaultDonors))
 			if cfg.RealityDonor != "" {
 				cands = append(cands, cfg.RealityDonor)
 			}
 			cands = append(cands, reality.DefaultDonors...)
-			donorPool = reality.NewDonorPool(cands)
+			donorPool = reality.NewDonorPool(cands, reality.DonorPoolOptions{
+				AllowPrivateForTest: cfg.AllowPrivateForTest,
+			})
 		}
 	}
 	donorList := cfg.DonorCandidates
@@ -229,28 +273,32 @@ func prepareServerBootstrap(cfg ServerConfig) (*serverBootstrap, error) {
 	}
 
 	return &serverBootstrap{
-		cfg:              cfg,
-		explicitDonor:    explicitDonor,
-		seed:             seed,
-		srvPub:           srvPub,
-		srvStaticPriv:    srvStaticPriv,
-		cert:             cert,
-		rsaKey:           rsaKey,
-		rsaSigner:        rsaSigner,
-		certPin:          certPin,
-		ctx:              srvCtx,
-		cancel:           srvCancel,
-		rec:              rec,
-		telCol:           telCol,
-		proxyOpts:        proxyOpts,
-		userStore:        userStore,
-		ownsUserStore:    ownsUserStore,
-		legacyPSK:        legacyPSK,
-		anonPQRing:       anonPQRing,
-		manifestPub:      manifestPub,
-		manifestPriv:     manifestPriv,
-		donorPool:        donorPool,
-		donorList:        donorList,
-		skipInitialProbe: skipInitialProbe,
+		cfg:               cfg,
+		explicitDonor:     explicitDonor,
+		seed:              seed,
+		srvPub:            srvPub,
+		srvStaticPriv:     srvStaticPriv,
+		prevSrvPub:        prevSrvPub,
+		prevSrvStaticPriv: prevSrvStaticPriv,
+		cert:              cert,
+		rsaKey:            rsaKey,
+		rsaSigner:         rsaSigner,
+		certPin:           certPin,
+		certPinDualB64:    certPinDualB64,
+		ctx:               srvCtx,
+		cancel:            srvCancel,
+		rec:               rec,
+		telCol:            telCol,
+		proxyOpts:         proxyOpts,
+		userStore:         userStore,
+		ownsUserStore:     ownsUserStore,
+		legacyPSK:         legacyPSK,
+		adminPSK:          adminPSK,
+		anonPQRing:        anonPQRing,
+		manifestPub:       manifestPub,
+		manifestPriv:      manifestPriv,
+		donorPool:         donorPool,
+		donorList:         donorList,
+		skipInitialProbe:  skipInitialProbe,
 	}, nil
 }

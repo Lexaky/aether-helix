@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/subtle"
 	"fmt"
 	"net"
 	"net/http"
@@ -27,14 +28,32 @@ type httpConnUserVal struct {
 	userSecret string
 }
 
-func extractHTTPRequestUser(r *http.Request) ([8]byte, string, bool) {
-	if r == nil {
-		return [8]byte{}, "", false
-	}
-	if v, ok := r.Context().Value(httpConnUserKey{}).(httpConnUserVal); ok && v.userSecret != "" {
+// makeHTTPRequestUserResolver returns a UserResolver for H2Connect HTTP requests that re-verifies
+// userStore.LookupSecret(v.userID) in constant time on EVERY HTTP request (CO-02 / XV-CP-02)
+// so a revoked or rotated user cannot reuse an already-open HTTP/2 connection!
+func makeHTTPRequestUserResolver(userStore *users.Store) func(r *http.Request) ([8]byte, string, bool) {
+	return func(r *http.Request) ([8]byte, string, bool) {
+		if r == nil {
+			return [8]byte{}, "", false
+		}
+		v, ok := r.Context().Value(httpConnUserKey{}).(httpConnUserVal)
+		if !ok || v.userSecret == "" {
+			return [8]byte{}, "", false
+		}
+		if userStore != nil {
+			liveSecret, active := userStore.LookupSecret(v.userID)
+			if !active || subtle.ConstantTimeCompare([]byte(liveSecret), []byte(v.userSecret)) != 1 {
+				return [8]byte{}, "", false
+			}
+			userStore.TouchLastSeen(v.userID)
+			return v.userID, liveSecret, true
+		}
 		return v.userID, v.userSecret, true
 	}
-	return [8]byte{}, "", false
+}
+
+func extractHTTPRequestUser(r *http.Request) ([8]byte, string, bool) {
+	return makeHTTPRequestUserResolver(nil)(r)
 }
 
 // ServerConfig configures the unified Aether-Helix v7.5 multi-carrier server.
@@ -51,9 +70,12 @@ type ServerConfig struct {
 	WATMPort                  int                   // Optional WATER WASM TCP port (full_carriers tag)
 	WATMPath                  string                // Optional .wasm WATM module path (full_carriers tag)
 	PSK                       string                // Pre-shared key (legacy single-PSK or fallback when UserStore is also set)
+	AdminPSK                  string                // Dedicated admin PSK for /api/v1/diag, /api/v1/telemetry/stats, /api/v1/probe (CO-02; falls back to PSK only when !DisableLegacyPSK)
+	BridgeRelayPSK            string                // Dedicated bridge relay PSK authorizing ZTB v2 FlagBridgeRelay on Reality listener (CF-03 / XV-CP-03 / RL-14)
+	AllowBridgeRelay          func(userID [8]byte, hasUser bool) bool // Optional bridge relay authorization callback on Reality listener (XV-CP-03)
 	UsersFile                 string                // Optional path to users.json for v8.0 O(1) per-user accounts + hot-reload
 	UserStore                 *users.Store          // Optional pre-constructed in-memory/file UserStore (supersedes UsersFile when set)
-	DisableLegacyPSK          bool                  // When true and UserStore has users, reject legacy single-PSK auth
+	DisableLegacyPSK          bool                  // When true, reject legacy single-PSK auth UNCONDITIONALLY (requires UserStore/UsersFile, CO-02)
 	ServerStaticSeed          []byte                // Independent 32-byte server static X25519 seed (AUD-08; generated if nil)
 	PrevServerStaticSeed      []byte                // §7.6: Optional previous 32-byte server static seed accepted during rotation grace period
 	NextServerStaticPub       []byte                // §7.6: Optional next 32-byte static pubkey advertised in SignedServerStatement before cutover
@@ -81,38 +103,53 @@ type ServerConfig struct {
 	TelemetryDir              string                // Optional R0 multi-day wire-trace & DPI telemetry directory (empty disables)
 }
 
+type userManifestCacheKey struct {
+	uid    [8]byte
+	epoch  uint64
+	isMail bool
+}
+
 type Server struct {
-	cfg              ServerConfig
-	ctx              context.Context
-	cancel           context.CancelFunc
-	httpSrv          *http.Server
-	realityLn        *reality.Listener
-	opt              *optServerCarriers
-	helixReg         *conflux.ServerRegistry
-	udpSidecar       *udpsidecar.Server
-	xhttpSrv         *xhttp_carrier.Server
-	xhttpOriginHTTP  *http.Server
-	mailMu           sync.Mutex
-	mailSrvs         []*mail_carrier.Server
-	userStore        *users.Store
-	ownsUserStore    bool
-	Diag             *diag.Recorder
-	Telemetry        *telemetry.Collector
-	serverStaticPub  []byte
-	anonPQRing       *helix_crypto.AnonPQKeyRing
-	manifestPub      ed25519.PublicKey
-	manifestPriv     ed25519.PrivateKey
-	manifestMu       sync.RWMutex
-	manifestLast     helix_crypto.ServerManifest
-	manifestLastHash [32]byte
-	manifestHasHash  bool
-	manifestWitness  []ed25519.PrivateKey
-	manifestWire     []byte
-	manifestEpoch    uint64
-	certPinHex       string
-	certPin          [32]byte
-	effectiveSNI     string
-	realityDonor     string
+	cfg                   ServerConfig
+	ctx                   context.Context
+	cancel                context.CancelFunc
+	httpSrv               *http.Server
+	realityLn             *reality.Listener
+	opt                   *optServerCarriers
+	helixReg              *conflux.ServerRegistry
+	udpSidecar            *udpsidecar.Server
+	xhttpSrv              *xhttp_carrier.Server
+	xhttpOriginHTTP       *http.Server
+	mailMu                sync.Mutex
+	mailSrvs              []*mail_carrier.Server
+	userStore             *users.Store
+	ownsUserStore         bool
+	Diag                  *diag.Recorder
+	Telemetry             *telemetry.Collector
+	serverStaticSeed      []byte
+	serverStaticPub       []byte
+	anonPQRing            *helix_crypto.AnonPQKeyRing
+	manifestPub           ed25519.PublicKey
+	manifestPriv          ed25519.PrivateKey
+	manifestMu            sync.RWMutex
+	manifestLast          helix_crypto.ServerManifest
+	manifestLastHash      [32]byte
+	manifestHasHash       bool
+	manifestWitness       []ed25519.PrivateKey
+	manifestWire          []byte
+	manifestEpoch         uint64
+	userManifestMu        sync.Mutex
+	userManifestCache     map[userManifestCacheKey][]byte
+	userManifestPrevHash  map[[8]byte][32]byte
+	userManifestLastEpoch map[[8]byte]uint64
+	sessionsMu            sync.RWMutex
+	activeSessions        map[[16]byte]*conflux.Session
+	activeSessionMail     map[[16]byte]bool
+	certPinHex            string
+	certPin               [32]byte
+	certPinDualB64        string
+	effectiveSNI          string
+	realityDonor          string
 }
 
 // ServerStaticPub returns a copy of the server's 32-byte X25519 static public key.
@@ -144,6 +181,188 @@ func (s *Server) SignedManifestBytes() []byte {
 	out := append([]byte(nil), s.manifestWire...)
 	s.manifestMu.RUnlock()
 	return out
+}
+
+func (s *Server) registerActiveSession(sess *conflux.Session, isMail bool) {
+	if s == nil || sess == nil {
+		return
+	}
+	s.sessionsMu.Lock()
+	if s.activeSessions == nil {
+		s.activeSessions = make(map[[16]byte]*conflux.Session)
+		s.activeSessionMail = make(map[[16]byte]bool)
+	}
+	s.activeSessions[sess.ID] = sess
+	if isMail {
+		s.activeSessionMail[sess.ID] = true
+	}
+	s.sessionsMu.Unlock()
+}
+
+func (s *Server) unregisterActiveSession(sid [16]byte) {
+	if s == nil {
+		return
+	}
+	s.sessionsMu.Lock()
+	delete(s.activeSessions, sid)
+	delete(s.activeSessionMail, sid)
+	s.sessionsMu.Unlock()
+}
+
+func (s *Server) unbindUserUDPSessions(uid [8]byte) int {
+	if s == nil || s.udpSidecar == nil || uid == ([8]byte{}) {
+		return 0
+	}
+	var sids [][16]byte
+	s.sessionsMu.RLock()
+	for sid, sess := range s.activeSessions {
+		if sess == nil {
+			continue
+		}
+		if suid, ok := sess.UserID(); ok && suid == uid {
+			sids = append(sids, sid)
+		}
+	}
+	s.sessionsMu.RUnlock()
+	for _, sid := range sids {
+		s.udpSidecar.UnbindSession(sid)
+	}
+	return len(sids)
+}
+
+func (s *Server) fullSNIPool() []string {
+	if s == nil {
+		return nil
+	}
+	alt := s.AllowedAltSNIs()
+	pool := make([]string, 0, 1+len(alt))
+	if eff := strings.TrimSpace(s.effectiveSNI); eff != "" {
+		pool = append(pool, eff)
+	}
+	pool = append(pool, alt...)
+	return reality.NormalizeSNIPool(pool)
+}
+
+func (s *Server) isR7PerUserSNIActive() bool {
+	if s == nil || s.userStore == nil {
+		return false
+	}
+	return len(s.fullSNIPool()) > reality.MinUserSNISubsetSize
+}
+
+// SignedManifestBytesForSession builds/caches a session-appropriate signed ServerManifest (RL-02 / XV-NC-02 / XV-NC-04):
+//   - For multi-user sessions with donor pool > 8, signs a per-user R7 keyed AltSNIs subset (never the full pool!)
+//     while preserving per-user R5 PrevManifestHash chain continuity across epoch rotations.
+//   - For "mail" carrier sessions, strips DirectUDPHost and DirectUDPPort so no direct VPS IP leaks over IMAP.
+func (s *Server) SignedManifestBytesForSession(sess *conflux.Session, isMail bool) []byte {
+	if s == nil || len(s.manifestPriv) != ed25519.PrivateKeySize {
+		return nil
+	}
+	s.manifestMu.RLock()
+	base := s.manifestLast
+	epoch := s.manifestEpoch
+	globalWire := append([]byte(nil), s.manifestWire...)
+	witnesses := append([]ed25519.PrivateKey(nil), s.manifestWitness...)
+	s.manifestMu.RUnlock()
+	if epoch == 0 {
+		return nil
+	}
+	var uid [8]byte
+	var hasUser bool
+	if sess != nil {
+		uid, hasUser = sess.UserID()
+		if sess.HasCarrier("mail") || sess.ActiveCarrier() == "mail" {
+			isMail = true
+		}
+	}
+	needPerUserR7 := hasUser && uid != ([8]byte{}) && s.isR7PerUserSNIActive()
+	needMailStrip := isMail && (strings.TrimSpace(base.DirectUDPHost) != "" || base.DirectUDPPort != 0)
+	if !needPerUserR7 && !needMailStrip {
+		return globalWire
+	}
+
+	key := userManifestCacheKey{uid: uid, epoch: epoch, isMail: needMailStrip}
+	s.userManifestMu.Lock()
+	defer s.userManifestMu.Unlock()
+	if s.userManifestCache == nil {
+		s.userManifestCache = make(map[userManifestCacheKey][]byte)
+		s.userManifestPrevHash = make(map[[8]byte][32]byte)
+		s.userManifestLastEpoch = make(map[[8]byte]uint64)
+	}
+	if cached, ok := s.userManifestCache[key]; ok && len(cached) > 0 {
+		return append([]byte(nil), cached...)
+	}
+
+	m := base
+	m.Epoch = epoch
+	m.ServerStaticPub = append([]byte(nil), s.serverStaticPub...)
+	m.PrevManifestHash = nil
+	if needMailStrip {
+		m.DirectUDPHost = ""
+		m.DirectUDPPort = 0
+	}
+	if needPerUserR7 {
+		m.AltSNIs = s.AllowedAltSNIsForUser(uid, epoch)
+	}
+	if prevH, ok := s.userManifestPrevHash[uid]; ok && s.userManifestLastEpoch[uid] < epoch {
+		m.PrevManifestHash = append([]byte(nil), prevH[:]...)
+	}
+	stmt, err := helix_crypto.SignServerManifest(s.manifestPriv, m)
+	if err != nil {
+		return nil
+	}
+	for _, wPriv := range witnesses {
+		if len(stmt.WitnessSigs) >= 16 {
+			break
+		}
+		if ws, werr := helix_crypto.CoSignManifestWitness(wPriv, stmt); werr == nil {
+			stmt.WitnessSigs = append(stmt.WitnessSigs, ws)
+		}
+	}
+	raw, err := stmt.Marshal()
+	if err != nil {
+		return nil
+	}
+	s.userManifestPrevHash[uid] = helix_crypto.ManifestPayloadHash(stmt.Payload)
+	s.userManifestLastEpoch[uid] = epoch
+	if len(s.userManifestCache) >= 8192 {
+		for k := range s.userManifestCache {
+			if k.epoch < epoch {
+				delete(s.userManifestCache, k)
+			}
+		}
+	}
+	s.userManifestCache[key] = raw
+	return append([]byte(nil), raw...)
+}
+
+func (s *Server) broadcastSignedManifestToActiveSessions() {
+	if s == nil {
+		return
+	}
+	ep := s.SignedManifestEpoch()
+	if ep == 0 {
+		return
+	}
+	type sessEntry struct {
+		sess   *conflux.Session
+		isMail bool
+	}
+	var targets []sessEntry
+	s.sessionsMu.RLock()
+	for sid, sess := range s.activeSessions {
+		if sess != nil && !sess.IsClosed() {
+			targets = append(targets, sessEntry{sess: sess, isMail: s.activeSessionMail[sid]})
+		}
+	}
+	s.sessionsMu.RUnlock()
+	for _, t := range targets {
+		if t.sess.MarkManifestPushed(ep) {
+			if mw := s.SignedManifestBytesForSession(t.sess, t.isMail); len(mw) > 0 {
+				_ = t.sess.SendControlExtension(conflux.CmdManifest, mw)
+			}
+		}
+	}
 }
 
 // SignedManifestEpoch returns the current monotonic epoch of the server's Signed Server Statement.
@@ -254,6 +473,8 @@ func (s *Server) RotateAnonPQEpoch() (uint64, []byte, error) {
 	if _, err := s.UpdateSignedManifest(next); err != nil {
 		return ep, ek, err
 	}
+	// XV-CP-01: Actively push refreshed signed CmdManifest to all currently connected sessions!
+	s.broadcastSignedManifestToActiveSessions()
 	return ep, ek, nil
 }
 
@@ -281,6 +502,22 @@ func (s *Server) CertPinB64() string {
 		return p
 	}
 	return EncodeKey32(s.certPin[:])
+}
+
+// CertPinDualB64 returns the base64url-encoded ECDSA+RSA dual SPKI pin when persistent RSA key is available,
+// or the active single SPKI pin otherwise (CO-07 / XV-CO-02).
+func (s *Server) CertPinDualB64() string {
+	if s == nil {
+		return ""
+	}
+	if s.certPinDualB64 != "" {
+		active := s.CertPinB64()
+		if active == "" || strings.Contains(s.certPinDualB64, active) {
+			return s.certPinDualB64
+		}
+		return active
+	}
+	return s.CertPinB64()
 }
 
 // SetAnyTLSPaddingScheme updates the live Stage 2 AnyTLS v2 server-pushed PaddingScheme.
@@ -402,29 +639,40 @@ func (s *Server) ReloadUsers() error {
 	return s.userStore.Reload()
 }
 
-// KickUser immediately disconnects all active Conflux sessions belonging to userID.
+// KickUser immediately disconnects all active Conflux sessions, Reality conns, XHTTP sessions,
+// and UDP-Sidecar bindings belonging to userID (CO-02 / XV-CP-02).
 func (s *Server) KickUser(userID [8]byte) int {
-	if s == nil || s.helixReg == nil {
+	if s == nil || userID == ([8]byte{}) {
 		return 0
 	}
-	return s.helixReg.KickUser(userID)
+	kicked := 0
+	if s.helixReg != nil {
+		kicked += s.helixReg.KickUser(userID)
+	}
+	if s.realityLn != nil {
+		kicked += s.realityLn.KickUserConns(userID)
+	}
+	if s.xhttpSrv != nil {
+		kicked += s.xhttpSrv.KickUser(userID)
+	}
+	_ = s.unbindUserUDPSessions(userID)
+	return kicked
 }
 
-// AllowedAltSNIsForUser returns a deterministic Block-A-Mole (Stage 5 R7, arXiv:2606.08886)
-// k-anonymous SNI subset (k >= 8) derived from the server's active donor pool for (userID, epoch).
+// AllowedAltSNIsForUser returns a deterministic Block-A-Mole (Stage 5 R7, RL-02 / XV-NC-02)
+// server-secret-keyed k-anonymous SNI subset (k >= 8) derived from the server's active donor pool for (userID, epoch).
 // Returns nil when the server runs in single-donor/loopback mode without a multi-donor pool.
 func (s *Server) AllowedAltSNIsForUser(userID [8]byte, epoch uint64) []string {
 	alt := s.AllowedAltSNIs()
 	if len(alt) == 0 {
 		return nil
 	}
-	pool := make([]string, 0, 1+len(alt))
-	if eff := strings.TrimSpace(s.effectiveSNI); eff != "" {
-		pool = append(pool, eff)
-	}
-	pool = append(pool, alt...)
+	pool := s.fullSNIPool()
 	if userID == ([8]byte{}) || len(pool) <= reality.MinUserSNISubsetSize {
 		return alt
+	}
+	if len(s.serverStaticSeed) > 0 {
+		return reality.DeriveUserSNISubsetKeyed(s.serverStaticSeed, userID, epoch, pool, reality.DefaultUserSNISubsetSize)
 	}
 	return reality.DeriveUserSNISubset(pool, userID, epoch, reality.DefaultUserSNISubsetSize)
 }
@@ -432,19 +680,20 @@ func (s *Server) AllowedAltSNIsForUser(userID [8]byte, epoch uint64) []string {
 // UserURIOptions configures shared R7 Block-A-Mole per-user URI construction used by
 // BOTH the live Server.BuildUserURI() and the offline `aether-server user add/uri` CLI (§4.1).
 type UserURIOptions struct {
-	PublicHost      string
-	TCPPort         int
-	QUICPort        int
-	RTCPort         int
-	PrimarySNI      string
-	DonorPool       []string // Full donor pool; when > MinUserSNISubsetSize, strictly emits the user's k-subset
-	Epoch           uint64   // R7 rotation epoch (0 for initial offline URI, or live SignedManifestEpoch)
-	SubsetSize      int      // Optional override (0 = reality.DefaultUserSNISubsetSize = 8)
-	ServerStaticPub string
-	ServerCertPin   string
-	StealthProfile  string
-	DonorAuto       bool
-	VideoFPSPkt     int
+	PublicHost       string
+	TCPPort          int
+	QUICPort         int
+	RTCPort          int
+	PrimarySNI       string
+	DonorPool        []string // Full donor pool; when > MinUserSNISubsetSize, strictly emits the user's k-subset
+	Epoch            uint64   // R7 rotation epoch (0 for initial offline URI, or live SignedManifestEpoch)
+	SubsetSize       int      // Optional override (0 = reality.DefaultUserSNISubsetSize = 8)
+	ServerStaticSeed []byte   // RL-02: 32-byte server identity seed for keyed R7 SNI subset derivation
+	ServerStaticPub  string
+	ServerCertPin    string
+	StealthProfile   string
+	DonorAuto        bool
+	VideoFPSPkt      int
 }
 
 // BuildUserClientConfig builds a personal v8.0+ O(1) multi-user client Config with strict R7
@@ -485,7 +734,12 @@ func BuildUserClientConfig(rec users.Record, opts UserURIOptions) Config {
 		subsetSize = reality.DefaultUserSNISubsetSize
 	}
 	if uid, err := ParseShortID(rec.ID); err == nil && uid != ([8]byte{}) && len(pool) > reality.MinUserSNISubsetSize {
-		sub := reality.DeriveUserSNISubset(pool, uid, opts.Epoch, subsetSize)
+		var sub []string
+		if len(opts.ServerStaticSeed) > 0 {
+			sub = reality.DeriveUserSNISubsetKeyed(opts.ServerStaticSeed, uid, opts.Epoch, pool, subsetSize)
+		} else {
+			sub = reality.DeriveUserSNISubset(pool, uid, opts.Epoch, subsetSize)
+		}
 		if len(sub) > 0 {
 			cliCfg.SNI = sub[0]
 			cliCfg.QUICSNI = sub[0]
@@ -527,30 +781,28 @@ func BuildUserURI(rec users.Record, opts UserURIOptions) string {
 // BuildUserURI generates a personal ready-to-paste v8.0 O(1) multi-user `aether://` URI for rec.
 // Shares BuildUserClientConfig with the CLI so compromising 1 user reveals only their R7 k-subset.
 func (s *Server) BuildUserURI(rec users.Record) string {
-	alt := s.AllowedAltSNIs()
-	pool := make([]string, 0, 1+len(alt))
-	if eff := strings.TrimSpace(s.EffectiveSNI()); eff != "" {
-		pool = append(pool, eff)
-	}
-	pool = append(pool, alt...)
+	pool := s.fullSNIPool()
 	return BuildUserURI(rec, UserURIOptions{
-		PublicHost:      s.cfg.PublicIP,
-		TCPPort:         s.cfg.TCPPort,
-		QUICPort:        s.cfg.QUICPort,
-		RTCPort:         s.cfg.RTCPort,
-		PrimarySNI:      s.EffectiveSNI(),
-		DonorPool:       pool,
-		Epoch:           s.SignedManifestEpoch(),
-		ServerStaticPub: s.ServerStaticPubB64(),
-		ServerCertPin:   s.CertPinB64(),
-		StealthProfile:  s.cfg.StealthProfile,
-		DonorAuto:       s.cfg.DonorAuto,
-		VideoFPSPkt:     s.cfg.VideoFPSPkt,
+		PublicHost:       s.cfg.PublicIP,
+		TCPPort:          s.cfg.TCPPort,
+		QUICPort:         s.cfg.QUICPort,
+		RTCPort:          s.cfg.RTCPort,
+		PrimarySNI:       s.EffectiveSNI(),
+		DonorPool:        pool,
+		Epoch:            s.SignedManifestEpoch(),
+		ServerStaticSeed: s.serverStaticSeed,
+		ServerStaticPub:  s.ServerStaticPubB64(),
+		ServerCertPin:    s.CertPinDualB64(),
+		StealthProfile:   s.cfg.StealthProfile,
+		DonorAuto:        s.cfg.DonorAuto,
+		VideoFPSPkt:      s.cfg.VideoFPSPkt,
 	})
 }
 
-// LoadServerIdentityPins reads (or creates) the server's persistent static X25519 public key and TLS SPKI certpin
+// LoadServerIdentityPins reads (or creates) the server's persistent static X25519 public key and TLS SPKI certpin(s)
 // for offline CLI URI generation (e.g. `aether-server user add`) without requiring the server to be stopped.
+// CO-07 / XV-CO-02: Emits SPKI SHA-256 (matching reality.CertSPKIPinSHA256) for BOTH persistent ECDSA (.tls)
+// and RSA (.rsa) signing keys ("ecdsaPin,rsaPin") so RSA donor rotation never invalidates offline client URIs!
 func LoadServerIdentityPins(identityKeyPath string, explicitSeed []byte, sni string) (spubB64, certPinB64 string, err error) {
 	seed := explicitSeed
 	if len(seed) == 0 {
@@ -564,8 +816,10 @@ func LoadServerIdentityPins(identityKeyPath string, explicitSeed []byte, sni str
 		return "", "", fmt.Errorf("derive server static pub: %w", err)
 	}
 	tlsKeyPath := ""
+	rsaKeyPath := ""
 	if p := strings.TrimSpace(identityKeyPath); p != "" {
 		tlsKeyPath = p + ".tls"
+		rsaKeyPath = p + ".rsa"
 	}
 	if strings.TrimSpace(sni) == "" {
 		sni = defaultSNIFromDonor()
@@ -574,8 +828,25 @@ func LoadServerIdentityPins(identityKeyPath string, explicitSeed []byte, sni str
 	if err != nil {
 		return "", "", fmt.Errorf("server tls cert: %w", err)
 	}
-	pin := certSHA256Pin(cert)
-	return EncodeKey32(srvPub), EncodeKey32(pin[:]), nil
+	ecdsaPin, err := certSPKIPinSHA256(cert)
+	if err != nil {
+		return "", "", fmt.Errorf("server tls spki pin: %w", err)
+	}
+	pinStr := EncodeKey32(ecdsaPin[:])
+	if rsaKeyPath != "" {
+		rsaKey, rerr := loadOrCreateRSASigningKey(rsaKeyPath)
+		if rerr != nil {
+			return "", "", fmt.Errorf("server rsa key: %w", rerr)
+		}
+		if rsaKey != nil {
+			rsaPin, perr := pubKeySPKIPinSHA256(&rsaKey.PublicKey)
+			if perr != nil {
+				return "", "", fmt.Errorf("server rsa spki pin: %w", perr)
+			}
+			pinStr = pinStr + "," + EncodeKey32(rsaPin[:])
+		}
+	}
+	return EncodeKey32(srvPub), pinStr, nil
 }
 
 // RotateRealityDonor rotates to the next healthy ParityCompatible donor in the pool while

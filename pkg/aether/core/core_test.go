@@ -1332,10 +1332,16 @@ func TestCronetEligibilityAndHappyEyeballsGating(t *testing.T) {
 	if !IsCronetEligible(domainClean) {
 		t.Fatal("CODE-P0-06: clean WebPKI domain without cert_pin MUST be Cronet-eligible")
 	}
-	explicitCronet := domainWithRealityPin
-	explicitCronet.Carrier = CarrierCronet
-	if !IsCronetEligible(explicitCronet) {
-		t.Fatal("CODE-P0-06: explicit CarrierCronet with WebPKI domain MUST be Cronet-eligible")
+	// CL-09: Even explicit CarrierCronet MUST fail closed when ServerCertPin is set!
+	explicitCronetPinned := domainWithRealityPin
+	explicitCronetPinned.Carrier = CarrierCronet
+	if IsCronetEligible(explicitCronetPinned) {
+		t.Fatal("CL-09: explicit CarrierCronet with ServerCertPin MUST NOT be Cronet-eligible (fail closed)")
+	}
+	explicitCronetClean := domainClean
+	explicitCronetClean.Carrier = CarrierCronet
+	if !IsCronetEligible(explicitCronetClean) {
+		t.Fatal("CODE-P0-06: explicit CarrierCronet with unpinned WebPKI domain MUST be Cronet-eligible")
 	}
 
 	// Explicit CarrierCronet with raw IP MUST fail closed in Start().

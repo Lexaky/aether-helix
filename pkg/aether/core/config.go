@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -186,10 +187,53 @@ type Config struct {
 	ExitPSK                 string           `json:"exit_psk,omitempty"`                  // Phase B: E2E Exit PSK when dialing via a Zero-Trust RU-Bridge
 	SplitTunnel             bool             `json:"split_tunnel,omitempty"`              // Lightweight Split Tunneling: RU domains & LAN bypass VPN directly
 	StrictMode              bool             `json:"strict_mode,omitempty"`               // §7.2/§E2: Windows Kill Switch & Strict DNS mode (fail closed if WFP StrictRoute fails)
-	DirectDomains   []string    `json:"direct_domains,omitempty"`    // Optional custom direct domains/IPs/CIDRs
-	ProxyDomains    []string    `json:"proxy_domains,omitempty"`     // Optional custom force-proxy domains/IPs/CIDRs (override direct)
-	WATMPath        string      `json:"watm_path,omitempty"`         // Optional WATER .wasm transport plugin path
-	VideoFPSPkt     int         `json:"video_ppf,omitempty"`         // Obscura-RTP packets per 33ms frame (default 5)
+	DirectDomains                  []string `json:"direct_domains,omitempty"`               // Optional custom direct domains/IPs/CIDRs
+	ProxyDomains                   []string `json:"proxy_domains,omitempty"`                // Optional custom force-proxy domains/IPs/CIDRs (override direct)
+	WATMPath                       string   `json:"watm_path,omitempty"`                    // Optional WATER .wasm transport plugin path
+	VideoFPSPkt                    int      `json:"video_ppf,omitempty"`                    // Obscura-RTP packets per 33ms frame (default 5)
+	AllowDirectUDPMigration        bool     `json:"allow_direct_udp_migration,omitempty"`   // CO-05: Opt-in Stork direct-UDP migration from Stage 2/3 (default false)
+	AllowNonLoopbackProxyForTest   bool     `json:"-"`                                      // CO-01: Test-only bypass for loopback proxy listen check (never deserializable)
+	AllowDirectUDPMigrationForTest bool     `json:"-"`                                      // CO-05: Test-only loopback opt-in for Stork UDP migration (never deserializable)
+	endpointTier                   string   // Internal normalized tier set by ConfigForEndpoint (CO-03)
+}
+
+func (c Config) effectiveTier() string {
+	if c.endpointTier != "" {
+		return NormalizeTier(c.endpointTier)
+	}
+	if c.Carrier == CarrierXHTTP {
+		return TierCDN
+	}
+	if strings.TrimSpace(c.ExitStaticPub) != "" || strings.TrimSpace(c.ExitPSK) != "" {
+		return TierBridge
+	}
+	return TierDirect
+}
+
+// IsLoopbackListenAddr reports whether addr is a strict literal loopback TCP listen address
+// (127.0.0.0/8 or ::1 with port 0..65535), rejecting wildcard (0.0.0.0, ::), LAN IPs, and hostnames (CO-01).
+func IsLoopbackListenAddr(addr string) bool {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return false
+	}
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 0 || port > 65535 {
+		return false
+	}
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if host == "" {
+		return false
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil || ip.Zone() != "" {
+		return false
+	}
+	return ip.Unmap().IsLoopback()
 }
 
 func DefaultConfig(host, psk string) Config {
@@ -486,7 +530,16 @@ func (c Config) MailCarrierConfig() mail_carrier.Config {
 }
 
 // EffectiveExitStaticPub returns the E2E Exit server static public key (ExitStaticPub for bridges, else ServerStaticPub).
+// CO-03: For TierBridge, NEVER fall back to Bridge's Hop-1 ServerStaticPub!
 func (ep EndpointConfig) EffectiveExitStaticPub(base Config) string {
+	isBridge := NormalizeTier(ep.Tier) == TierBridge ||
+		(ep.Tier == "" && (strings.TrimSpace(ep.ExitStaticPub) != "" || strings.TrimSpace(ep.ExitPSK) != ""))
+	if isBridge {
+		if s := strings.TrimSpace(ep.ExitStaticPub); s != "" {
+			return s
+		}
+		return strings.TrimSpace(base.ExitStaticPub)
+	}
 	if s := strings.TrimSpace(ep.ExitStaticPub); s != "" {
 		return s
 	}
@@ -500,7 +553,16 @@ func (ep EndpointConfig) EffectiveExitStaticPub(base Config) string {
 }
 
 // EffectiveExitPSK returns the E2E Exit user secret / PSK (ExitPSK for bridges, else PSK).
+// CO-03: For TierBridge, NEVER fall back to Bridge's Hop-1 PSK!
 func (ep EndpointConfig) EffectiveExitPSK(base Config) string {
+	isBridge := NormalizeTier(ep.Tier) == TierBridge ||
+		(ep.Tier == "" && (strings.TrimSpace(ep.ExitStaticPub) != "" || strings.TrimSpace(ep.ExitPSK) != ""))
+	if isBridge {
+		if s := strings.TrimSpace(ep.ExitPSK); s != "" {
+			return s
+		}
+		return strings.TrimSpace(base.ExitPSK)
+	}
 	if s := strings.TrimSpace(ep.ExitPSK); s != "" {
 		return s
 	}
@@ -642,8 +704,24 @@ func (c Config) NormalizedEndpoints() []EndpointConfig {
 }
 
 // ConfigForEndpoint returns a copy of Config materialized for dialing one specific EndpointConfig.
+// CO-03: Preserves ServerStaticPub / ServerCertPin / ShortID / MultiUserAuth across failover
+// instead of silently wiping pins when ep omits optional fields.
 func (c Config) ConfigForEndpoint(ep EndpointConfig) Config {
 	out := c
+	tier := ep.Tier
+	if tier == "" {
+		if ep.Carrier == CarrierXHTTP {
+			tier = TierCDN
+		} else if strings.TrimSpace(ep.ExitStaticPub) != "" || strings.TrimSpace(ep.ExitPSK) != "" {
+			tier = TierBridge
+		} else {
+			tier = TierDirect
+		}
+	} else {
+		tier = NormalizeTier(tier)
+	}
+	out.endpointTier = tier
+
 	out.ServerHost = ep.ServerHost
 	if ep.TCPPort > 0 {
 		out.TCPPort = ep.TCPPort
@@ -654,12 +732,39 @@ func (c Config) ConfigForEndpoint(ep EndpointConfig) Config {
 	if ep.PSK != "" {
 		out.PSK = ep.PSK
 	}
-	out.ShortID = ep.ShortID
-	out.MultiUserAuth = ep.MultiUserAuth
-	out.ServerStaticPub = ep.ServerStaticPub
-	out.ServerCertPin = ep.ServerCertPin
-	out.ExitStaticPub = ep.ExitStaticPub
-	out.ExitPSK = ep.ExitPSK
+	if ep.ShortID != "" {
+		out.ShortID = ep.ShortID
+	} else if ep.PSK != "" && ep.PSK != c.PSK {
+		out.ShortID = ""
+	}
+	if ep.MultiUserAuth {
+		out.MultiUserAuth = true
+	} else if ep.PSK != "" && ep.PSK != c.PSK {
+		out.MultiUserAuth = false
+	}
+
+	if tier == TierBridge {
+		// Hop-1 to a Bridge uses the Bridge's own static pub/certpin (distinct from Exit).
+		out.ServerStaticPub = ep.ServerStaticPub
+		out.ServerCertPin = ep.ServerCertPin
+		out.ExitStaticPub = ep.EffectiveExitStaticPub(c)
+		out.ExitPSK = ep.EffectiveExitPSK(c)
+	} else {
+		// Direct / CDN failover MUST NOT silently wipe configured Exit ServerStaticPub or Direct ServerCertPin.
+		if ep.ServerStaticPub != "" {
+			out.ServerStaticPub = ep.ServerStaticPub
+		}
+		if tier == TierDirect {
+			if ep.ServerCertPin != "" {
+				out.ServerCertPin = ep.ServerCertPin
+			}
+		} else {
+			// Stage 2 CDN terminates WebPKI TLS unless explicitly pinned on ep.
+			out.ServerCertPin = ep.ServerCertPin
+		}
+		out.ExitStaticPub = ep.ExitStaticPub
+		out.ExitPSK = ep.ExitPSK
+	}
 	if ep.SNI != "" {
 		out.SNI = ep.SNI
 		out.QUICSNI = ep.SNI
@@ -727,10 +832,18 @@ func ParseURI(raw string) (Config, error) {
 		// inner HLX9/HLXA + SPQR v2 retain full ML-KEM-768 PQ security); explicit outer_pq=1/true enables it.
 		cfg   = Config{UDPRelay: true}
 		query url.Values
+		isURI bool
 	)
 
-	if strings.HasPrefix(raw, "aether://") || strings.HasPrefix(raw, "aether-pool://") {
-		rest := strings.TrimPrefix(strings.TrimPrefix(raw, "aether-pool://"), "aether://")
+	lowerRaw := strings.ToLower(raw)
+	if strings.HasPrefix(lowerRaw, "aether://") || strings.HasPrefix(lowerRaw, "aether-pool://") {
+		isURI = true
+		var rest string
+		if strings.HasPrefix(lowerRaw, "aether-pool://") {
+			rest = raw[len("aether-pool://"):]
+		} else {
+			rest = raw[len("aether://"):]
+		}
 		// Strip optional #fragment
 		if fragIdx := strings.IndexByte(rest, '#'); fragIdx >= 0 {
 			rest = rest[:fragIdx]
@@ -778,6 +891,30 @@ func ParseURI(raw string) (Config, error) {
 		if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
 			return Config{}, fmt.Errorf("invalid config json: %w", err)
 		}
+	}
+
+	// CO-01 / CL-03 / XV-CO-01: Never import attacker-supplied proxy bind addresses from shareable URIs.
+	// For plain local JSON, enforce strict loopback addresses when non-empty.
+	if isURI {
+		cfg.SocksAddr = "127.0.0.1:10808"
+		cfg.HTTPAddr = "127.0.0.1:10809"
+	} else {
+		if s := strings.TrimSpace(cfg.SocksAddr); s != "" && !IsLoopbackListenAddr(s) {
+			return Config{}, fmt.Errorf("invalid socks_addr %q: must be a loopback address (127.0.0.1 or ::1)", cfg.SocksAddr)
+		}
+		if h := strings.TrimSpace(cfg.HTTPAddr); h != "" && !IsLoopbackListenAddr(h) {
+			return Config{}, fmt.Errorf("invalid http_addr %q: must be a loopback address (127.0.0.1 or ::1)", cfg.HTTPAddr)
+		}
+	}
+
+	// CO-01: Reject catch-all or overbroad direct_domains rules in URI/JSON imports.
+	for _, rule := range cfg.DirectDomains {
+		if err := ValidateDirectDomainRule(rule); err != nil {
+			return Config{}, err
+		}
+	}
+	if cfg.StrictMode {
+		cfg.SplitTunnel = false
 	}
 
 	// §4.3 Fail-closed rejection of test-only transport-weakening switches in URI/JSON imports.
@@ -953,6 +1090,98 @@ func ParseURI(raw string) (Config, error) {
 	return cfg, nil
 }
 
+// LoadLocalConfigJSON parses a local JSON config file, enforcing strict loopback bind checks
+// on non-empty SocksAddr/HTTPAddr (while preserving explicit empty "" to disable listening, CL-06),
+// rejecting test-only transport-weakening switches and catch-all DirectDomains rules (CO-01).
+func LoadLocalConfigJSON(raw []byte) (Config, error) {
+	cfg := Config{
+		UDPRelay:  true,
+		SocksAddr: "127.0.0.1:10808",
+		HTTPAddr:  "127.0.0.1:10809",
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return Config{}, fmt.Errorf("invalid local config json: %w", err)
+	}
+	if cfg.XHTTPInsecureSkipVerify {
+		return Config{}, fmt.Errorf("%w: xhttp_insecure_test is forbidden in local config json", ErrTestOnlyConfigRejected)
+	}
+	if cfg.MailInsecurePlainTCP {
+		return Config{}, fmt.Errorf("%w: mail_plain_test is forbidden in local config json", ErrTestOnlyConfigRejected)
+	}
+	for i, ep := range cfg.Endpoints {
+		if ep.XHTTPInsecureSkipVerify {
+			return Config{}, fmt.Errorf("%w: endpoints[%d].xhttp_insecure_test is forbidden in local config json", ErrTestOnlyConfigRejected, i)
+		}
+	}
+	if s := strings.TrimSpace(cfg.SocksAddr); s != "" && !IsLoopbackListenAddr(s) {
+		return Config{}, fmt.Errorf("invalid socks_addr %q: must be a loopback address (127.0.0.1 or ::1)", cfg.SocksAddr)
+	}
+	if h := strings.TrimSpace(cfg.HTTPAddr); h != "" && !IsLoopbackListenAddr(h) {
+		return Config{}, fmt.Errorf("invalid http_addr %q: must be a loopback address (127.0.0.1 or ::1)", cfg.HTTPAddr)
+	}
+	for _, rule := range cfg.DirectDomains {
+		if err := ValidateDirectDomainRule(rule); err != nil {
+			return Config{}, err
+		}
+	}
+	if cfg.StrictMode {
+		cfg.SplitTunnel = false
+	}
+	if cfg.ServerHost == "" && len(cfg.Endpoints) > 0 {
+		first := cfg.NormalizedEndpoints()[0]
+		cfg.ServerHost = first.ServerHost
+		if cfg.TCPPort == 0 {
+			cfg.TCPPort = first.TCPPort
+		}
+		if cfg.PSK == "" {
+			cfg.PSK = first.PSK
+		}
+		if cfg.SNI == "" {
+			cfg.SNI = first.SNI
+		}
+		if cfg.ServerStaticPub == "" {
+			cfg.ServerStaticPub = first.ServerStaticPub
+		}
+		if cfg.ServerCertPin == "" {
+			cfg.ServerCertPin = first.ServerCertPin
+		}
+	}
+	if cfg.ServerHost == "" && cfg.Carrier == CarrierMail {
+		cfg.ServerHost = cfg.EffectiveMailIMAPHost()
+	}
+	if cfg.ServerHost == "" {
+		return Config{}, fmt.Errorf("missing server host")
+	}
+	if cfg.TCPPort == 0 {
+		cfg.TCPPort = DefaultTCPPort
+	}
+	if cfg.QUICPort == 0 {
+		cfg.QUICPort = cfg.TCPPort
+	}
+	if cfg.RTCPort == 0 {
+		if cfg.TCPPort == DefaultTCPPort {
+			cfg.RTCPort = 8444
+		} else {
+			cfg.RTCPort = cfg.TCPPort + 1
+		}
+	}
+	if cfg.SNI == "" {
+		cfg.SNI = defaultSNIFromDonor()
+	}
+	if cfg.QUICSNI == "" {
+		cfg.QUICSNI = cfg.SNI
+	}
+	cfg.StealthProfile = NormalizeStealthProfile(cfg.StealthProfile)
+	cfg.DesyncMode = NormalizeDesyncMode(cfg.DesyncMode)
+	if cfg.Carrier == "" {
+		cfg.Carrier = CarrierAuto
+	}
+	if cfg.VideoFPSPkt <= 0 {
+		cfg.VideoFPSPkt = 5
+	}
+	return cfg, nil
+}
+
 // DecodeKey32 decodes a 32-byte key/seed/pin from base64url (raw or standard) or 64-char hex
 // (tolerating an optional "sha256:" prefix and colon separators).
 func DecodeKey32(raw string) ([]byte, error) {
@@ -1002,11 +1231,13 @@ func IsCronetEligible(cfg Config) bool {
 	if !strings.Contains(cleanHost, ".") {
 		return false
 	}
-	if strings.EqualFold(string(cfg.Carrier), string(CarrierCronet)) {
-		return true
-	}
+	// CL-09: Fail closed whenever ServerCertPin is configured (even in explicit CarrierCronet),
+	// because Android Cronet uses system WebPKI CAs and does not enforce Reality SPKI pins.
 	if strings.TrimSpace(cfg.ServerCertPin) != "" {
 		return false
+	}
+	if strings.EqualFold(string(cfg.Carrier), string(CarrierCronet)) {
+		return true
 	}
 	return true
 }
@@ -1161,9 +1392,112 @@ func isLoopbackTestHost(host string) bool {
 	return false
 }
 
+func isLoopbackTargetAddr(addr string) bool {
+	a := strings.TrimSpace(addr)
+	if a == "" {
+		return false
+	}
+	if h, _, err := net.SplitHostPort(a); err == nil {
+		a = h
+	}
+	return isLoopbackTestHost(a)
+}
+
+// validateTestOnlyInsecureFlags enforces TR-11: XHTTPInsecureSkipVerify and MailInsecurePlainTCP
+// are rejected unless the target host is loopback.
+func validateTestOnlyInsecureFlags(cfg Config) error {
+	if cfg.XHTTPInsecureSkipVerify {
+		if strings.TrimSpace(cfg.ServerHost) != "" && !isLoopbackTestHost(cfg.ServerHost) {
+			return fmt.Errorf("%w: xhttp_insecure_test is only permitted for loopback targets (got %q)", ErrTestOnlyConfigRejected, cfg.ServerHost)
+		}
+		if strings.TrimSpace(cfg.XHTTPDialIP) != "" && !isLoopbackTestHost(cfg.XHTTPDialIP) {
+			return fmt.Errorf("%w: xhttp_insecure_test is only permitted for loopback dial IP (got %q)", ErrTestOnlyConfigRejected, cfg.XHTTPDialIP)
+		}
+		if strings.TrimSpace(cfg.XHTTPDownHost) != "" && !isLoopbackTargetAddr(cfg.XHTTPDownHost) {
+			return fmt.Errorf("%w: xhttp_insecure_test is only permitted for loopback down host (got %q)", ErrTestOnlyConfigRejected, cfg.XHTTPDownHost)
+		}
+	}
+	if cfg.MailInsecurePlainTCP {
+		if !isLoopbackTestHost(cfg.EffectiveMailIMAPHost()) {
+			return fmt.Errorf("%w: mail_plain_test is only permitted for loopback IMAP targets (got %q)", ErrTestOnlyConfigRejected, cfg.EffectiveMailIMAPHost())
+		}
+	}
+	for i, ep := range cfg.Endpoints {
+		if ep.XHTTPInsecureSkipVerify {
+			if !isLoopbackTestHost(ep.ServerHost) {
+				return fmt.Errorf("%w: endpoints[%d].xhttp_insecure_test is only permitted for loopback targets (got %q)", ErrTestOnlyConfigRejected, i, ep.ServerHost)
+			}
+			if strings.TrimSpace(ep.XHTTPDialIP) != "" && !isLoopbackTestHost(ep.XHTTPDialIP) {
+				return fmt.Errorf("%w: endpoints[%d].xhttp_insecure_test is only permitted for loopback dial IP (got %q)", ErrTestOnlyConfigRejected, i, ep.XHTTPDialIP)
+			}
+			if strings.TrimSpace(ep.XHTTPDownHost) != "" && !isLoopbackTargetAddr(ep.XHTTPDownHost) {
+				return fmt.Errorf("%w: endpoints[%d].xhttp_insecure_test is only permitted for loopback down host (got %q)", ErrTestOnlyConfigRejected, i, ep.XHTTPDownHost)
+			}
+		}
+	}
+	return nil
+}
+
+// validateAllEndpoints validates pins, ShortID, Bridge exit credentials, and PSK entropy
+// across all Endpoints[0..N] (CO-03). When requireProdPSK is false, loopback endpoints skip PSK entropy checks.
+func validateAllEndpoints(cfg Config, requireProdPSK bool) error {
+	primaryPinned := strings.TrimSpace(cfg.ServerStaticPub) != ""
+	for i, ep := range cfg.NormalizedEndpoints() {
+		epCfg := cfg.ConfigForEndpoint(ep)
+		if _, _, err := validateServerPins(epCfg); err != nil {
+			return fmt.Errorf("endpoint[%d] (%s): %w", i, ep.Name, err)
+		}
+		if _, err := ParseShortID(epCfg.ShortID); err != nil {
+			return fmt.Errorf("endpoint[%d] (%s): %w", i, ep.Name, err)
+		}
+		if rawExitPub := strings.TrimSpace(ep.ExitStaticPub); rawExitPub != "" {
+			if b, err := DecodeKey32(rawExitPub); err != nil || len(b) != 32 {
+				return fmt.Errorf("endpoint[%d] (%s): invalid exit_static_pub", i, ep.Name)
+			}
+		}
+		tier := NormalizeTier(ep.Tier)
+		isLoop := isLoopbackTestHost(epCfg.ServerHost) || (epCfg.Carrier == CarrierMail && isLoopbackTestHost(epCfg.EffectiveMailIMAPHost()))
+		if requireProdPSK || !isLoop {
+			if err := ValidatePSK(epCfg.PSK); err != nil {
+				return fmt.Errorf("endpoint[%d] (%s): %w", i, ep.Name, err)
+			}
+		}
+		if tier == TierBridge {
+			exitPub := ep.EffectiveExitStaticPub(cfg)
+			exitPSK := ep.EffectiveExitPSK(cfg)
+			if exitPub == "" {
+				return fmt.Errorf("endpoint[%d] (%s): bridge tier requires explicit exit_static_pub (no fallback to bridge key)", i, ep.Name)
+			}
+			if b, err := DecodeKey32(exitPub); err != nil || len(b) != 32 {
+				return fmt.Errorf("endpoint[%d] (%s): invalid effective exit_static_pub", i, ep.Name)
+			}
+			if exitPSK == "" {
+				return fmt.Errorf("endpoint[%d] (%s): bridge tier requires explicit exit_psk (no fallback to bridge psk)", i, ep.Name)
+			}
+			if requireProdPSK || !isLoop {
+				if err := ValidatePSK(exitPSK); err != nil {
+					return fmt.Errorf("endpoint[%d] (%s) exit_psk: %w", i, ep.Name, err)
+				}
+			}
+		} else if primaryPinned && strings.TrimSpace(epCfg.ServerStaticPub) == "" {
+			return fmt.Errorf("endpoint[%d] (%s): cannot downgrade pinned profile to unpinned endpoint", i, ep.Name)
+		}
+	}
+	return nil
+}
+
 // ValidateConfig strictly validates connection parameters, PSK entropy (M-01),
-// ServerStaticPub/ServerCertPin formatting (M-18), and ShortID syntax.
+// ServerStaticPub/ServerCertPin formatting (M-18), ShortID syntax, TR-11 test flags,
+// CO-01 split-tunnel rules, and CO-03 multi-endpoint invariants.
 func ValidateConfig(cfg Config) error {
+	if err := validateTestOnlyInsecureFlags(cfg); err != nil {
+		return err
+	}
+	for _, rule := range cfg.DirectDomains {
+		if err := ValidateDirectDomainRule(rule); err != nil {
+			return err
+		}
+	}
 	if cfg.Carrier == CarrierMail {
 		if err := cfg.MailCarrierConfig().Validate(); err != nil {
 			return err
@@ -1181,6 +1515,9 @@ func ValidateConfig(cfg Config) error {
 		return err
 	}
 	if _, _, err := validateServerPins(cfg); err != nil {
+		return err
+	}
+	if err := validateAllEndpoints(cfg, true); err != nil {
 		return err
 	}
 	return nil

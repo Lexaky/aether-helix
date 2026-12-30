@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"proto-lab/pkg/aether/conflux"
 	"proto-lab/pkg/aether/diag"
 	"proto-lab/pkg/aether/helix_crypto"
 	"proto-lab/pkg/aether/mail_carrier"
@@ -34,36 +35,49 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 	}
 
 	srv := &Server{
-		cfg:             boot.cfg,
-		ctx:             boot.ctx,
-		cancel:          boot.cancel,
-		httpSrv:         ls.httpSrv,
-		realityLn:       ls.realityLn,
-		opt:             ls.optSrv,
-		helixReg:        ls.helixReg,
-		udpSidecar:      ls.udpSidecarSrv,
-		xhttpSrv:        ls.xhttpSrv,
-		xhttpOriginHTTP: ls.xhttpOriginHTTP,
-		mailSrvs:        ls.mailSrvs,
-		userStore:       boot.userStore,
-		ownsUserStore:   boot.ownsUserStore,
-		Diag:            boot.rec,
-		Telemetry:       boot.telCol,
-		serverStaticPub: boot.srvPub,
-		anonPQRing:      boot.anonPQRing,
-		manifestPub:     boot.manifestPub,
-		manifestPriv:    boot.manifestPriv,
-		manifestWitness: append([]ed25519.PrivateKey(nil), boot.cfg.ManifestWitnessKeys...),
-		certPinHex:      ls.certPinHex,
-		certPin:         ls.certPin,
-		effectiveSNI:    boot.cfg.SNI,
-		realityDonor:    ls.activeDonor,
+		cfg:                   boot.cfg,
+		ctx:                   boot.ctx,
+		cancel:                boot.cancel,
+		httpSrv:               ls.httpSrv,
+		realityLn:             ls.realityLn,
+		opt:                   ls.optSrv,
+		helixReg:              ls.helixReg,
+		udpSidecar:            ls.udpSidecarSrv,
+		xhttpSrv:              ls.xhttpSrv,
+		xhttpOriginHTTP:       ls.xhttpOriginHTTP,
+		mailSrvs:              ls.mailSrvs,
+		userStore:             boot.userStore,
+		ownsUserStore:         boot.ownsUserStore,
+		Diag:                  boot.rec,
+		Telemetry:             boot.telCol,
+		serverStaticSeed:      append([]byte(nil), boot.seed...),
+		serverStaticPub:       boot.srvPub,
+		anonPQRing:            boot.anonPQRing,
+		manifestPub:           boot.manifestPub,
+		manifestPriv:          boot.manifestPriv,
+		manifestWitness:       append([]ed25519.PrivateKey(nil), boot.cfg.ManifestWitnessKeys...),
+		userManifestCache:     make(map[userManifestCacheKey][]byte),
+		userManifestPrevHash:  make(map[[8]byte][32]byte),
+		userManifestLastEpoch: make(map[[8]byte]uint64),
+		activeSessions:        make(map[[16]byte]*conflux.Session),
+		activeSessionMail:     make(map[[16]byte]bool),
+		certPinHex:            ls.certPinHex,
+		certPin:               ls.certPin,
+		certPinDualB64:        boot.certPinDualB64,
+		effectiveSNI:          boot.cfg.SNI,
+		realityDonor:          ls.activeDonor,
 	}
 
 	// Sign initial Epoch=1 Signed Server Statement (Swell ePrint 2026/2924).
+	// RL-02 / XV-NC-02: When multi-user R7 subset containment is active (pool > 8), NEVER broadcast
+	// the full donor pool in the global manifest; per-user subsets are signed on demand per session!
+	globalAltSNIs := srv.AllowedAltSNIs()
+	if srv.isR7PerUserSNIActive() {
+		globalAltSNIs = nil
+	}
 	_, _ = srv.UpdateSignedManifest(helix_crypto.ServerManifest{
 		Epoch:         1,
-		AltSNIs:       srv.AllowedAltSNIs(),
+		AltSNIs:       globalAltSNIs,
 		DirectUDPHost: strings.TrimSpace(boot.cfg.PublicIP),
 		DirectUDPPort: ls.udpSidecarActualPort,
 		XHTTPPath:     ls.xhttpSrv.BasePath(),
@@ -259,5 +273,6 @@ func (s *Server) Close() error {
 	if s.Diag != nil {
 		s.Diag.Close()
 	}
+	clear(s.serverStaticSeed)
 	return firstErr
 }

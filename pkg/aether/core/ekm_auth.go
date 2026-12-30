@@ -57,7 +57,7 @@ func GenerateDiagNonce() (string, error) {
 // VerifyDiagEKMRequest verifies an EKM+nonce-bound /api/v1/diag request strictly in constant time
 // and records the nonce in rc ONLY after HMAC verification succeeds (AUD-01, AUD-04, AUD-20).
 func VerifyDiagEKMRequest(r *http.Request, psk string, rc *fep.ReplayCache) bool {
-	if r == nil || r.TLS == nil {
+	if r == nil || r.TLS == nil || strings.TrimSpace(psk) == "" {
 		return false
 	}
 	nonceHex := strings.TrimSpace(r.Header.Get("X-Aether-Diag-Nonce"))

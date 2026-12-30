@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"time"
 
@@ -96,15 +97,23 @@ func (l *DialDecisionLogger) openLocked() error {
 	}
 	dir := filepath.Dir(l.path)
 	if dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0700); err != nil {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return err
 		}
 	}
-	f, err := os.OpenFile(l.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	// CO-13: Reject symlinks/non-regular targets and apply permissions on the open handle.
+	if fi, lerr := os.Lstat(l.path); lerr == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			return fmt.Errorf("dial log: refusing non-regular/symlink path %s", l.path)
+		}
+	}
+	f, err := os.OpenFile(l.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
 	}
-	_ = os.Chmod(l.path, 0600)
+	if runtime.GOOS != "windows" {
+		_ = f.Chmod(0o600)
+	}
 	if fi, err := f.Stat(); err == nil {
 		l.written = fi.Size()
 	}
@@ -159,7 +168,10 @@ func (l *DialDecisionLogger) Log(rec DialDecisionRecord) {
 		if l.written+int64(len(raw)) > maxDialLogBytes {
 			_ = l.file.Close()
 			l.file = nil
-			_ = os.Rename(l.path, l.path+".1")
+			rotPath := l.path + ".1"
+			if fi, lerr := os.Lstat(rotPath); lerr != nil || (fi.Mode()&os.ModeSymlink == 0 && fi.Mode().IsRegular()) {
+				_ = os.Rename(l.path, rotPath)
+			}
 			if err := l.openLocked(); err == nil && l.file != nil {
 				l.written = 0
 			}

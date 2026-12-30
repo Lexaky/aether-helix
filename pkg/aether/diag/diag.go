@@ -2,10 +2,12 @@ package diag
 
 import (
 	"bufio"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -114,8 +116,9 @@ const (
 )
 
 type Recorder struct {
-	side      string
-	startedAt time.Time
+	side        string
+	startedAt   time.Time
+	privacySalt [32]byte // CO-08: per-recorder random salt for hashing Target/Peer before storage
 
 	mu          sync.Mutex
 	logPath     string
@@ -137,6 +140,7 @@ func NewRecorder(side, logPath string) *Recorder {
 		errors:    make([]Event, 0, maxRingErrors),
 		carriers:  make(map[string]*carrierState),
 	}
+	_, _ = rand.Read(r.privacySalt[:])
 	for _, c := range []string{"helix", "anytls", "obscura", "huma", "masque", "proxy"} {
 		r.ensureCarrierLocked(c)
 	}
@@ -150,10 +154,21 @@ func (r *Recorder) openLogLocked() {
 	if r.logPath == "" {
 		return
 	}
-	_ = os.MkdirAll(filepath.Dir(r.logPath), 0755)
-	f, err := os.OpenFile(r.logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	// CO-13: Use 0700 dir perms, reject symlinks/non-regular targets, and enforce 0600 file perms.
+	if err := os.MkdirAll(filepath.Dir(r.logPath), 0o700); err != nil {
+		return
+	}
+	if fi, err := os.Lstat(r.logPath); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			return
+		}
+	}
+	f, err := os.OpenFile(r.logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return
+	}
+	if runtime.GOOS != "windows" {
+		_ = f.Chmod(0o600)
 	}
 	if fi, err := f.Stat(); err == nil {
 		r.logBytes = fi.Size()
@@ -261,30 +276,113 @@ func percentile(vals []float64, p float64) float64 {
 }
 
 var (
-	reSecretKV     = regexp.MustCompile(`(?i)\b(psk|exit_psk|sec|secret|token|password|pass|mail_pass|seed|identity_seed|key)=([^\s&;,"']+)`)
-	reSecretJSON   = regexp.MustCompile(`(?i)"(psk|exit_psk|secret|token|password|pass|mail_pass|seed|identity_seed|server_seed|authorization)"\s*:\s*"([^"]*)"`)
-	reBearerToken  = regexp.MustCompile(`(?i)\bBearer\s+([^\s"';,]+)`)
-	reAetherURI    = regexp.MustCompile(`aether(?:-pool)?://[^\s"']+`)
-	reHex64        = regexp.MustCompile(`\b[0-9a-fA-F]{64}\b`)
+	reSecretKV          = regexp.MustCompile(`(?i)\b(psk|exit_psk|upstream_psk|admin_psk|bridge_relay_psk|sec|secret|token|password|pass|mail_pass|seed|identity_seed|server_seed|prev_server_seed|key)\s*[:=]\s*([^\s&;,"'\\]+)`)
+	reSecretJSON        = regexp.MustCompile(`(?i)"(psk|exit_psk|upstream_psk|admin_psk|bridge_relay_psk|secret|token|password|pass|mail_pass|seed|identity_seed|server_seed|prev_server_seed|authorization)"\s*:\s*"((?:[^"\\]|\\.)*)"`)
+	reSecretEscapedJSON = regexp.MustCompile(`(?i)\\"(psk|exit_psk|upstream_psk|admin_psk|bridge_relay_psk|secret|token|password|pass|mail_pass|seed|identity_seed|server_seed|prev_server_seed|authorization)\\"\s*:\s*\\"([^"\\]*)\\"`)
+	reBearerToken       = regexp.MustCompile(`(?i)\bBearer\s+([^\s"';,\\]+)`)
+	reAetherURI         = regexp.MustCompile(`(?i)aether(?:-pool)?://[^\s"'\\]+`)
+	reProxyUserinfo     = regexp.MustCompile(`(?i)((?:https?|socks5h?|socks4a?|imaps?|smtps?)://)([^\s/@"'\\]+)@`)
+	reIMAPLogin         = regexp.MustCompile(`(?i)\bLOGIN\s+"?([^\s"']+)"?\s+"?([^\s"'\r\n]+)"?`)
+	reHex48             = regexp.MustCompile(`\b[0-9a-fA-F]{48,}\b`)
+	reB64Token          = regexp.MustCompile(`[A-Za-z0-9_-]{43}={0,2}`)
 )
 
-// RedactSecrets masks PSKs, per-user secrets, mailbox passwords, Bearer tokens, identity seeds,
-// aether:// / aether-pool:// URIs, and 256-bit hex secrets before persisting events or exporting bundles (§4.7).
+func isB64Char(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+func looksLike32BBase64Key(tok string) bool {
+	core := strings.TrimRight(tok, "=")
+	if len(core) != 43 {
+		return false
+	}
+	var hasUpper, hasLower, hasDigit, hasSym bool
+	for i := 0; i < len(core); i++ {
+		c := core[i]
+		switch {
+		case c >= 'A' && c <= 'Z':
+			hasUpper = true
+		case c >= 'a' && c <= 'z':
+			hasLower = true
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		case c == '_' || c == '-':
+			hasSym = true
+		}
+	}
+	classes := 0
+	if hasUpper {
+		classes++
+	}
+	if hasLower {
+		classes++
+	}
+	if hasDigit {
+		classes++
+	}
+	if hasSym {
+		classes++
+	}
+	return classes >= 3 || (hasDigit && (hasUpper || hasLower))
+}
+
+func redactBase64Key43(s string) string {
+	idxs := reB64Token.FindAllStringIndex(s, -1)
+	if len(idxs) == 0 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	last := 0
+	for _, span := range idxs {
+		start, end := span[0], span[1]
+		if start > 0 && (isB64Char(s[start-1]) || s[start-1] == '/' || s[start-1] == '.') {
+			continue
+		}
+		if end < len(s) && (isB64Char(s[end]) || s[end] == '=' || s[end] == '/' || s[end] == '.') {
+			continue
+		}
+		tok := s[start:end]
+		if !looksLike32BBase64Key(tok) {
+			continue
+		}
+		b.WriteString(s[last:start])
+		b.WriteString("<redacted-b64key>")
+		last = end
+	}
+	if last == 0 {
+		return s
+	}
+	b.WriteString(s[last:])
+	return b.String()
+}
+
+// RedactSecrets masks PSKs, per-user secrets, mailbox passwords, proxy userinfo, IMAP LOGIN credentials,
+// Bearer tokens, identity seeds, aether:// / aether-pool:// URIs (case-insensitive), 48+ hex keys/PSKs,
+// and 43-char base64url 32-byte keys before persisting events or exporting bundles (CO-08).
 func RedactSecrets(s string) string {
 	if s == "" {
 		return s
 	}
 	s = reAetherURI.ReplaceAllString(s, "aether://<redacted>")
+	s = reProxyUserinfo.ReplaceAllString(s, "${1}<redacted>@")
+	s = reIMAPLogin.ReplaceAllString(s, "LOGIN <redacted> <redacted>")
 	s = reBearerToken.ReplaceAllString(s, "Bearer <redacted>")
+	s = reSecretEscapedJSON.ReplaceAllString(s, `\"${1}\":\"<redacted>\"`)
 	s = reSecretJSON.ReplaceAllString(s, `"${1}":"<redacted>"`)
 	s = reSecretKV.ReplaceAllString(s, "${1}=<redacted>")
-	s = reHex64.ReplaceAllString(s, "<redacted-hex64>")
+	s = reHex48.ReplaceAllString(s, "<redacted-hex>")
+	s = redactBase64Key43(s)
 	return s
 }
 
 func isSensitiveKey(k string) bool {
 	kl := strings.ToLower(strings.TrimSpace(k))
-	for _, needle := range []string{"psk", "secret", "token", "password", "mail_pass", "seed", "bearer", "authorization", "auth_header", "privkey", "private_key"} {
+	for _, needle := range []string{
+		"psk", "secret", "token", "password", "mail_pass", "seed",
+		"bearer", "authorization", "auth_header", "privkey", "private_key",
+		"cookie", "credential", "proxy_url", "mail_proxy",
+	} {
 		if strings.Contains(kl, needle) {
 			return true
 		}
@@ -297,7 +395,7 @@ func redactAnyValue(v any) any {
 	case string:
 		return RedactSecrets(tv)
 	case map[string]any:
-		return redactDetailMap(tv)
+		return RedactDetailMap(tv)
 	case []string:
 		out := make([]string, len(tv))
 		for i, item := range tv {
@@ -315,7 +413,8 @@ func redactAnyValue(v any) any {
 	}
 }
 
-func redactDetailMap(in map[string]any) map[string]any {
+// RedactDetailMap recursively redacts sensitive keys and secret patterns in diagnostic/telemetry detail maps (CO-08).
+func RedactDetailMap(in map[string]any) map[string]any {
 	if len(in) == 0 {
 		return in
 	}
@@ -330,10 +429,51 @@ func redactDetailMap(in map[string]any) map[string]any {
 	return out
 }
 
-// Record stores an Event, updates carrier aggregates, and appends it to the JSONL file.
+func (r *Recorder) hashPrivacy(domain, value string) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte(domain))
+	_, _ = h.Write([]byte("|"))
+	_, _ = h.Write(r.privacySalt[:])
+	_, _ = h.Write([]byte("|"))
+	_, _ = h.Write([]byte(strings.ToLower(strings.TrimSpace(value))))
+	sum := h.Sum(nil)
+	return "h:" + hex.EncodeToString(sum[:6])
+}
+
+func (r *Recorder) redactTarget(target string) string {
+	t := strings.TrimSpace(target)
+	if t == "" || strings.HasPrefix(t, "h:") {
+		return t
+	}
+	switch t {
+	case "PING", "UDP_RELAY", "UDP_DATAGRAM", "UDP_ASSOCIATE":
+		return t
+	}
+	if host, port, err := net.SplitHostPort(t); err == nil && host != "" {
+		return r.hashPrivacy("target", host) + ":" + port
+	}
+	return r.hashPrivacy("target", t)
+}
+
+func (r *Recorder) redactPeer(peer string) string {
+	p := strings.TrimSpace(peer)
+	if p == "" || strings.HasPrefix(p, "h:") {
+		return p
+	}
+	if host, _, err := net.SplitHostPort(p); err == nil && host != "" {
+		p = host
+	}
+	return r.hashPrivacy("peer", p)
+}
+
+// Record stores an Event, redacting/hashing sensitive fields (CO-08), updates carrier aggregates,
+// and appends it to the JSONL file.
 func (r *Recorder) Record(ev Event) {
+	ev.Target = r.redactTarget(ev.Target)
+	ev.Peer = r.redactPeer(ev.Peer)
+	ev.SessionID = RedactSecrets(ev.SessionID)
 	ev.Error = RedactSecrets(ev.Error)
-	ev.Detail = redactDetailMap(ev.Detail)
+	ev.Detail = RedactDetailMap(ev.Detail)
 	now := time.Now()
 	if ev.TS == "" {
 		ev.TS = now.Format("2006-01-02T15:04:05.000Z07:00")
@@ -431,7 +571,10 @@ func (r *Recorder) Record(ev Event) {
 			r.logBytes += int64(n)
 			if r.logBytes >= maxLogBytes {
 				_ = r.logFile.Close()
-				_ = os.Rename(r.logPath, r.logPath+".1")
+				rotPath := r.logPath + ".1"
+				if fi, lerr := os.Lstat(rotPath); lerr != nil || (fi.Mode()&os.ModeSymlink == 0 && fi.Mode().IsRegular()) {
+					_ = os.Rename(r.logPath, rotPath)
+				}
 				r.logFile = nil
 				r.logBytes = 0
 				r.openLogLocked()
@@ -440,8 +583,13 @@ func (r *Recorder) Record(ev Event) {
 	}
 }
 
-// SetExtra attaches a carrier-specific live diagnostic gauge (e.g. migration counts, SACK retransmits).
+// SetExtra attaches a carrier-specific live diagnostic gauge (redacting sensitive keys/values, CO-08).
 func (r *Recorder) SetExtra(carrier, key string, val any) {
+	if isSensitiveKey(key) {
+		val = "<redacted>"
+	} else {
+		val = redactAnyValue(val)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	cs := r.ensureCarrierLocked(carrier)

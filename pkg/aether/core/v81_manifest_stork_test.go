@@ -83,6 +83,8 @@ func TestV81SignedManifestAndStorkMigrationEndToEnd(t *testing.T) {
 	cfg.TCPPort = edgeAddr.Port
 	cfg.UDPSidecarPort = udpPort
 	cfg.UDPFastPath = true
+	cfg.AllowDirectUDPMigration = true
+	cfg.AllowDirectUDPMigrationForTest = true
 	cfg.Carrier = CarrierXHTTP
 	cfg.XHTTPInsecureSkipVerify = true
 	cfg.SNI = "cdn.example.com"

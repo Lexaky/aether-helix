@@ -39,6 +39,34 @@ func initialDesyncLevel(mode string) int32 {
 	}
 }
 
+// parseServerCertPins parses 0, 1, or 2 (ECDSA,RSA) comma-separated 32-byte SHA-256 SPKI pins (CO-07 / XV-CO-02).
+func parseServerCertPins(raw string) ([]string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	parts := strings.Split(raw, ",")
+	if len(parts) > 2 {
+		return nil, fmt.Errorf("invalid cert_pin: at most 2 comma-separated pins (ECDSA,RSA) allowed, got %d", len(parts))
+	}
+	pins := make([]string, 0, len(parts))
+	for _, part := range parts {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			return nil, fmt.Errorf("invalid cert_pin: empty pin entry")
+		}
+		pinBytes, perr := DecodeKey32(p)
+		if perr != nil || len(pinBytes) != 32 {
+			if perr == nil {
+				perr = fmt.Errorf("expected 32-byte SHA-256 pin, got %d bytes", len(pinBytes))
+			}
+			return nil, fmt.Errorf("invalid cert_pin: %w", perr)
+		}
+		pins = append(pins, p)
+	}
+	return pins, nil
+}
+
 // validateServerPins strictly validates configured ServerStaticPub (spub) and ServerCertPin (certpin)
 // so malformed or corrupted pinning parameters ALWAYS fail closed instead of silently downgrading to PSK-only (CODE-P1-07).
 func validateServerPins(cfg Config) (spub []byte, certPin string, err error) {
@@ -51,23 +79,32 @@ func validateServerPins(cfg Config) (spub []byte, certPin string, err error) {
 			return nil, "", fmt.Errorf("invalid server_static_pub (spub): %w", err)
 		}
 	}
-	if raw := strings.TrimSpace(cfg.ServerCertPin); raw != "" {
-		pinBytes, perr := DecodeKey32(raw)
-		if perr != nil || len(pinBytes) != 32 {
-			if perr == nil {
-				perr = fmt.Errorf("expected 32-byte SHA-256 pin, got %d bytes", len(pinBytes))
-			}
-			return nil, "", fmt.Errorf("invalid cert_pin: %w", perr)
-		}
-		certPin = raw
+	pins, perr := parseServerCertPins(cfg.ServerCertPin)
+	if perr != nil {
+		return nil, "", perr
+	}
+	if len(pins) > 0 {
+		certPin = pins[0]
 	}
 	return spub, certPin, nil
 }
 
 func (e *ClientEngine) buildRealityDialOptions(cfg Config) (reality.DialOptions, error) {
-	spub, certPin, err := validateServerPins(cfg)
+	spub, _, err := validateServerPins(cfg)
 	if err != nil {
 		return reality.DialOptions{}, err
+	}
+	pins, err := parseServerCertPins(cfg.ServerCertPin)
+	if err != nil {
+		return reality.DialOptions{}, err
+	}
+	certPin := ""
+	if len(pins) > 0 {
+		idx := int(e.certPinIdx.Load())
+		if idx < 0 || idx >= len(pins) {
+			idx = 0
+		}
+		certPin = pins[idx]
 	}
 	shortID, err := ParseShortID(cfg.ShortID)
 	if err != nil {
@@ -166,14 +203,32 @@ func (e *ClientEngine) dialSNICandidates(cfg Config) []string {
 			if fm := e.getFailoverManager(); fm != nil {
 				epoch = fm.ManifestEpoch()
 			}
-			// Stage 5 (R7 Block-A-Mole, IMPROVEMENT_PLAN §4.1):
-			// Enforce strict k-anonymous subset containment for multi-user URIs!
-			// Never append the full remaining pool behind the user's k-subset; instead,
-			// restrict active candidates to DeriveUserSNISubset(pool, uid, epoch, k=8)
-			// and rotate fresh subsets solely via SignedServerStatement epoch updates.
+			// Stage 5 (R7 Block-A-Mole, RL-02 / XV-NC-02):
+			// When the server pushed a per-user signed manifest subset (<= DefaultUserSNISubsetSize),
+			// use the server-assigned keyed subset directly instead of merging stale local SNIs and
+			// re-deriving an unkeyed subset.
 			if cfg.MultiUserAuth {
 				if len(manifestSNIs) > 0 {
-					candidates = reality.DeriveUserSNISubset(candidates, uid, epoch, reality.DefaultUserSNISubsetSize)
+					ms := make([]string, 0, len(manifestSNIs))
+					mseen := make(map[string]struct{}, len(manifestSNIs))
+					for _, raw := range manifestSNIs {
+						s := strings.TrimSpace(raw)
+						if s == "" {
+							continue
+						}
+						low := strings.ToLower(s)
+						if _, dup := mseen[low]; dup {
+							continue
+						}
+						mseen[low] = struct{}{}
+						ms = append(ms, s)
+					}
+					if len(ms) > reality.DefaultUserSNISubsetSize {
+						ms = reality.DeriveUserSNISubset(ms, uid, epoch, reality.DefaultUserSNISubsetSize)
+					}
+					if len(ms) > 0 {
+						candidates = ms
+					}
 				} else if len(candidates) > reality.DefaultUserSNISubsetSize {
 					candidates = reality.DeriveUserSNISubset(candidates, uid, epoch, reality.DefaultUserSNISubsetSize)
 				}
@@ -676,6 +731,23 @@ func (e *ClientEngine) dialRealityConn(ctx context.Context, cfg Config, addr, sn
 
 	t0 := time.Now()
 	conn, err := reality.DialRealityWithOptions(ctx, addr, sni, cfg.PSK, direct, rOpts)
+	// CO-07 / XV-CO-02: Support dual ECDSA+RSA SPKI pins across donor key-type rotation.
+	if err != nil && errors.Is(err, reality.ErrPeerVerificationFailed) && strings.Contains(err.Error(), "cert pin mismatch") {
+		if pins, perr := parseServerCertPins(cfg.ServerCertPin); perr == nil && len(pins) == 2 {
+			altIdx := 1
+			if rOpts.ServerCertPin == pins[1] {
+				altIdx = 0
+			}
+			rOptsAlt := rOpts
+			rOptsAlt.ServerCertPin = pins[altIdx]
+			if conn2, err2 := reality.DialRealityWithOptions(ctx, addr, sni, cfg.PSK, direct, rOptsAlt); err2 == nil {
+				e.certPinIdx.Store(int32(altIdx))
+				conn, err = conn2, nil
+			} else {
+				err = err2
+			}
+		}
+	}
 	ttfbMs := time.Since(t0).Milliseconds()
 	e.recordDialDecision(attID, dctx, allowed, chosen, choiceProb, selectorMode, shadowArm, shadowProb, ttfbMs, err)
 
@@ -730,9 +802,9 @@ func (e *ClientEngine) dialSingleHelixCarrier(ctx context.Context, cfg Config, c
 		if derr != nil {
 			return nil, derr
 		}
-		// Phase B (ZTB v2 Bridge): Skip Hop-1 outer EKM wrapping when relaying through an untrusted
-		// domestic bridge so E2E HLX9 X-Wing (pinned strictly to ExitStaticPub) completes cleanly!
-		if strings.TrimSpace(cfg.ExitStaticPub) != "" || strings.TrimSpace(cfg.ExitPSK) != "" {
+		// Phase B (ZTB v2 Bridge) / CO-03: Skip Hop-1 outer EKM wrapping ONLY when relaying through
+		// an explicit TierBridge with ExitStaticPub pinned (never on direct tier or ExitPSK-only!).
+		if cfg.effectiveTier() == TierBridge && strings.TrimSpace(cfg.ExitStaticPub) != "" {
 			return conn, nil
 		}
 		// Stage 2: Bind outer Reality TLS 1.3 RFC 5705 EKM directly into inner HLX9 handshake.
@@ -758,6 +830,27 @@ func (e *ClientEngine) dialSingleHelixCarrier(ctx context.Context, cfg Config, c
 			EnableDataPadding: true,
 			HandshakeTimeout:  5 * time.Second,
 		})
+		if derr != nil && errors.Is(derr, reality.ErrPeerVerificationFailed) && strings.Contains(derr.Error(), "cert pin mismatch") {
+			if pins, perr := parseServerCertPins(cfg.ServerCertPin); perr == nil && len(pins) == 2 {
+				altIdx := 1
+				if rOpts.ServerCertPin == pins[1] {
+					altIdx = 0
+				}
+				rOptsAlt := rOpts
+				rOptsAlt.ServerCertPin = pins[altIdx]
+				if conn2, err2 := h2connect.DialRealityWithOptions(ctx, addr, sni, cfg.PSK, h2connect.DialOptions{
+					RealityOpts:       rOptsAlt,
+					DisguiseHeaders:   true,
+					EnableDataPadding: true,
+					HandshakeTimeout:  5 * time.Second,
+				}); err2 == nil {
+					e.certPinIdx.Store(int32(altIdx))
+					conn, derr = conn2, nil
+				} else {
+					derr = err2
+				}
+			}
+		}
 		e.recordDialDecision(attID, dctx, allowed, chosen, 1.0, string(e.DialBanditMode()), nil, 0, time.Since(t0).Milliseconds(), derr)
 		if derr != nil {
 			phase, hasPhase := reality.ErrorDialPhase(derr)
@@ -786,7 +879,9 @@ func (e *ClientEngine) dialSingleHelixCarrier(ctx context.Context, cfg Config, c
 		}
 		var anonEp uint64
 		var anonEK []byte
+		var anonProvider func() (uint64, []byte, bool)
 		if fm := e.getFailoverManager(); fm != nil {
+			anonProvider = fm.ManifestAnonPQWire
 			if ep, ek, ok := fm.ManifestAnonPQWire(); ok {
 				anonEp = ep
 				anonEK = ek
@@ -804,14 +899,17 @@ func (e *ClientEngine) dialSingleHelixCarrier(ctx context.Context, cfg Config, c
 			ServerStaticPub:    rOpts.ServerStaticPub,
 			AnonPQEpoch:        anonEp,
 			AnonPQEK:           anonEK,
+			AnonPQProvider:     anonProvider,
 			DialContext:        rOpts.DialContext,
 			InsecureSkipVerify: cfg.XHTTPInsecureSkipVerify,
 			HandshakeTimeout:   8 * time.Second,
 		})
-		if xerr != nil && anonEp > 0 {
-			// If a long-offline client tried an evicted PQ anonymity epoch, clear cached epoch so retry re-syncs cleanly.
+		if xerr != nil {
 			if fm := e.getFailoverManager(); fm != nil {
-				fm.ClearManifestAnonPQKey()
+				if epNow, _, ok := fm.ManifestAnonPQWire(); ok && epNow > 0 {
+					// If a long-offline client tried an evicted PQ anonymity epoch, clear cached epoch so retry re-syncs cleanly.
+					fm.ClearManifestAnonPQKey()
+				}
 			}
 		}
 		return st, xerr

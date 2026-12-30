@@ -61,7 +61,7 @@ func defaultIdentityKeyPath() string {
 	if runtime.GOOS == "windows" {
 		return "aether-server-identity.key"
 	}
-	return "/var/lib/aether/server_identity.key"
+	return "/var/lib/aether/identity.key"
 }
 
 func defaultTelemetryDir() string {
@@ -72,11 +72,11 @@ func defaultUsersFilePath() string {
 	if runtime.GOOS == "windows" {
 		return "aether-users.json"
 	}
-	return "/etc/aether/users.json"
+	return "/var/lib/aether/users.json"
 }
 
 // buildCLIUserURI builds a per-user R7 Block-A-Mole `aether://` URI using the shared
-// core.BuildUserURI helper so CLI and server emit identical k-anonymous SNI subsets (§4.1).
+// core.BuildUserURI helper so CLI and server emit identical keyed k-anonymous SNI subsets (§4.1 / RL-02).
 func buildCLIUserURI(rec users.Record, publicIP string, tcpPort int, primarySNI, donorPoolRaw string, epoch uint64, identityKey, serverSeed string) (string, error) {
 	var seed []byte
 	if serverSeed != "" {
@@ -84,6 +84,12 @@ func buildCLIUserURI(rec users.Record, publicIP string, tcpPort int, primarySNI,
 		seed, err = core.DecodeKey32(serverSeed)
 		if err != nil {
 			return "", fmt.Errorf("invalid -server-seed: %w", err)
+		}
+	} else if strings.TrimSpace(identityKey) != "" {
+		var err error
+		seed, err = core.LoadOrCreateServerSeed(identityKey)
+		if err != nil {
+			return "", fmt.Errorf("load server identity seed: %w", err)
 		}
 	}
 	pool := parseDonorPoolFlag(donorPoolRaw)
@@ -99,13 +105,14 @@ func buildCLIUserURI(rec users.Record, publicIP string, tcpPort int, primarySNI,
 		return "", fmt.Errorf("load server pins: %w", err)
 	}
 	return core.BuildUserURI(rec, core.UserURIOptions{
-		PublicHost:      publicIP,
-		TCPPort:         tcpPort,
-		PrimarySNI:      primarySNI,
-		DonorPool:       pool,
-		Epoch:           epoch,
-		ServerStaticPub: spub,
-		ServerCertPin:   pin,
+		PublicHost:       publicIP,
+		TCPPort:          tcpPort,
+		PrimarySNI:       primarySNI,
+		DonorPool:        pool,
+		Epoch:            epoch,
+		ServerStaticSeed: seed,
+		ServerStaticPub:  spub,
+		ServerCertPin:    pin,
 	}), nil
 }
 
@@ -138,7 +145,7 @@ func execUserCLI(args []string, out io.Writer) error {
 	donorPool := fs.String("donor-pool", "", "Optional comma-separated private Reality donor SNI pool (defaults to built-in 28-donor pool; emits only user's k=8 R7 subset)")
 	epoch := fs.Uint64("epoch", 0, "Optional R7 Block-A-Mole SNI subset rotation epoch")
 	identityKey := fs.String("identity-key", defaultIdentityKeyPath(), "Server identity key path for spub/certpin derivation")
-	serverSeed := fs.String("server-seed", "", "Optional explicit 32-byte server seed")
+	serverSeed := fs.String("server-seed", os.Getenv("AETHER_SERVER_SEED"), "Optional explicit 32-byte server seed (or AETHER_SERVER_SEED env)")
 	expiresHours := fs.Int("expires-hours", 0, "Optional expiry in hours from now (0 = never)")
 	maxConns := fs.Int("max-conns", 0, "Optional concurrent Conflux session limit per user (0 = unlimited)")
 	if err := fs.Parse(args[1:]); err != nil {
@@ -274,7 +281,7 @@ func formatStartupLegacyURI(srv *core.Server, publicIP, psk string, tcpPort int,
 	cliCfg.QUICSNI = srv.EffectiveSNI()
 	cliCfg.AltSNIs = srv.AllowedAltSNIs()
 	cliCfg.ServerStaticPub = srv.ServerStaticPubB64()
-	cliCfg.ServerCertPin = srv.CertPinB64()
+	cliCfg.ServerCertPin = srv.CertPinDualB64()
 	cliCfg.StealthProfile = core.NormalizeStealthProfile(stealthProfile)
 	cliCfg.DonorAuto = donorAuto
 	cliCfg.VideoFPSPkt = videoPPF
@@ -427,13 +434,15 @@ func runServerMain(args []string, stdout io.Writer, sigCh, hupCh <-chan os.Signa
 	}
 	mailWorkers := fs.Int("mail-workers", mailWorkersDef, "Parallel IMAP TX APPEND lanes for Mail Drafts (0 = auto 4 lanes, range 1..6; or AETHER_MAIL_WORKERS)")
 	mailAccountsFile := fs.String("mail-accounts-file", os.Getenv("AETHER_MAIL_ACCOUNTS_FILE"), "Optional JSON file listing multiple simultaneous Mail Drafts mailboxes (e.g. /etc/aether/mail_accounts.json)")
-	psk := fs.String("psk", "", "Pre-shared key (auto-generated if empty)")
+	psk := fs.String("psk", os.Getenv("AETHER_PSK"), "Pre-shared key (prefer AETHER_PSK env; auto-generated if empty)")
+	adminPSK := fs.String("admin-psk", os.Getenv("AETHER_ADMIN_PSK"), "Dedicated admin PSK for /api/v1/diag, /api/v1/telemetry/stats, and /api/v1/probe (or AETHER_ADMIN_PSK env)")
+	bridgeRelayPSK := fs.String("bridge-relay-psk", os.Getenv("AETHER_BRIDGE_RELAY_PSK"), "Dedicated bridge relay PSK authorizing ZTB v2 FlagBridgeRelay (or AETHER_BRIDGE_RELAY_PSK env)")
 	printURI := fs.Bool("print-uri", false, "Explicitly print legacy single-PSK client aether:// URI to stdout at startup (disabled by default; ignored when -disable-legacy-psk is set)")
 	usersFile := fs.String("users-file", "", "Optional path to users.json for v8.0 O(1) per-user accounts + hot-reload")
-	disableLegacyPSK := fs.Bool("disable-legacy-psk", false, "Reject legacy single-PSK connections when -users-file has users")
+	disableLegacyPSK := fs.Bool("disable-legacy-psk", false, "Reject legacy single-PSK connections unconditionally (requires -users-file)")
 	identityKey := fs.String("identity-key", defaultIdentityKeyPath(), "Path to persistent 32-byte server static X25519 seed (mode 0600)")
-	serverSeed := fs.String("server-seed", "", "Optional explicit 32-byte hex/base64url server static X25519 seed (overrides -identity-key)")
-	prevServerSeed := fs.String("prev-server-seed", "", "Optional previous 32-byte server static seed accepted during §7.6 zero-reissue key rotation")
+	serverSeed := fs.String("server-seed", os.Getenv("AETHER_SERVER_SEED"), "Optional explicit 32-byte hex/base64url server static X25519 seed (overrides -identity-key; or AETHER_SERVER_SEED env)")
+	prevServerSeed := fs.String("prev-server-seed", os.Getenv("AETHER_PREV_SERVER_SEED"), "Optional previous 32-byte server static seed accepted during §7.6 zero-reissue key rotation (or AETHER_PREV_SERVER_SEED env)")
 	latestVersion := fs.String("latest-version", "", "Optional signed latest client semver advertised via §6.4 notice-only manifest")
 	releaseURL := fs.String("release-url", "", "Optional signed https:// release URL paired with -latest-version")
 	allowedShortIDsFlag := fs.String("allowed-short-ids", "", "Optional comma-separated 16-hex-char allowed Reality ShortIDs (empty allows default all-zero)")
@@ -445,7 +454,7 @@ func runServerMain(args []string, stdout io.Writer, sigCh, hupCh <-chan os.Signa
 	anytlsPadding := fs.String("anytls-padding", "", "Optional AnyTLS v2 server-pushed PaddingScheme override")
 	upstream := fs.String("upstream", "", "Bridge mode only: foreign Exit server host:port (e.g. 2.26.137.58:443)")
 	upstreamSNI := fs.String("upstream-sni", "github.com", "Bridge mode only: Hop-2 outer SNI to foreign Exit server")
-	upstreamPSK := fs.String("upstream-psk", "", "Bridge mode only: Hop-2 outer transport PSK (defaults to -psk)")
+	upstreamPSK := fs.String("upstream-psk", os.Getenv("AETHER_UPSTREAM_PSK"), "Bridge mode only: Hop-2 outer transport PSK (or AETHER_UPSTREAM_PSK env; defaults to -psk when legacy PSK enabled)")
 	upstreamSpub := fs.String("upstream-spub", "", "Bridge mode only (ZTB v2): foreign Exit server 32B static pubkey (base64url/hex)")
 	upstreamCertPin := fs.String("upstream-certpin", "", "Bridge mode only (ZTB v2): foreign Exit server SHA-256 certpin")
 	bridgeJitterMs := fs.Int("bridge-jitter-ms", 8, "Bridge mode only: max MUFFLER cross-hop decorrelation jitter in ms (-1 to disable)")
@@ -462,7 +471,15 @@ func runServerMain(args []string, stdout io.Writer, sigCh, hupCh <-chan os.Signa
 		return runAnalyzeCLI(*analyzeFile, stdout)
 	}
 	if *mode == "bridge" {
-		if *upstream == "" || *psk == "" {
+		// CO-11 / XV-CO-04: Bridge mode honors -identity-key, -disable-legacy-psk, and live user revocation/reload!
+		if *disableLegacyPSK {
+			if strings.TrimSpace(*usersFile) == "" {
+				return fmt.Errorf("Bridge mode with -disable-legacy-psk requires -users-file")
+			}
+			if *upstream == "" || strings.TrimSpace(*upstreamPSK) == "" {
+				return fmt.Errorf("Bridge mode with -disable-legacy-psk requires -upstream <EXIT_HOST:PORT> and -upstream-psk (or AETHER_UPSTREAM_PSK)")
+			}
+		} else if *upstream == "" || *psk == "" {
 			return fmt.Errorf("Bridge mode requires -upstream <EXIT_HOST:PORT> and -psk <BRIDGE_TRANSPORT_PSK>")
 		}
 		var bSeed []byte
@@ -471,6 +488,12 @@ func runServerMain(args []string, stdout io.Writer, sigCh, hupCh <-chan os.Signa
 			bSeed, err = core.DecodeKey32(*serverSeed)
 			if err != nil {
 				return fmt.Errorf("invalid -server-seed: %w", err)
+			}
+		} else if strings.TrimSpace(*identityKey) != "" {
+			var err error
+			bSeed, err = core.LoadOrCreateServerSeed(*identityKey)
+			if err != nil {
+				return fmt.Errorf("load bridge -identity-key %s: %w", *identityKey, err)
 			}
 		} else {
 			bSeed = make([]byte, 32)
@@ -493,33 +516,63 @@ func runServerMain(args []string, stdout io.Writer, sigCh, hupCh <-chan os.Signa
 				return fmt.Errorf("bridge users store %s: %w", *usersFile, uerr)
 			}
 			defer bridgeUsers.Close()
-			_ = bridgeUsers.StartWatch(nil)
 			bridgeUserLookup = bridgeUsers.LookupSecret
 		}
+		effBridgePSK := strings.TrimSpace(*psk)
+		effUpstreamPSK := strings.TrimSpace(*upstreamPSK)
+		if *disableLegacyPSK {
+			effBridgePSK = ""
+		} else if effUpstreamPSK == "" {
+			effUpstreamPSK = effBridgePSK
+		}
 		br, err := ztb.Start(ztb.Config{
-			ListenAddr:        fmt.Sprintf(":%d", *tcpPort),
-			BridgeSNI:         *sni,
-			BridgeDonor:       *realityDonor,
-			BridgePSK:         *psk,
-			BridgeStaticSeed:  bSeed,
-			BridgeUserLookup:  bridgeUserLookup,
-			UpstreamAddr:      *upstream,
-			UpstreamSNI:       *upstreamSNI,
-			UpstreamPSK:       *upstreamPSK,
-			UpstreamStaticPub: upSpub,
-			UpstreamCertPin:   *upstreamCertPin,
-			MaxJitterMs:       *bridgeJitterMs,
+			ListenAddr:          fmt.Sprintf(":%d", *tcpPort),
+			BridgeSNI:           *sni,
+			BridgeDonor:         *realityDonor,
+			BridgePSK:           effBridgePSK,
+			BridgeStaticSeed:    bSeed,
+			BridgeUserLookup:    bridgeUserLookup,
+			UpstreamAddr:        *upstream,
+			UpstreamSNI:         *upstreamSNI,
+			UpstreamPSK:         effUpstreamPSK,
+			UpstreamStaticPub:   upSpub,
+			UpstreamCertPin:     *upstreamCertPin,
+			MaxJitterMs:         *bridgeJitterMs,
+			DisableLegacyAnyTLS: *disableLegacyPSK,
 		})
 		if err != nil {
 			return fmt.Errorf("start helix-ztb v2 bridge: %w", err)
 		}
 		defer br.Close()
+		if bridgeUsers != nil {
+			bridgeUsers.OnRevoke(func(uid [8]byte) {
+				kicked := br.KickUser(uid)
+				log.Printf("[Helix-ZTB v2] Revoked user %x -> kicked %d active bridge connection(s)", uid[:], kicked)
+			})
+			if werr := bridgeUsers.StartWatch(func(err error) {
+				log.Printf("[Helix-ZTB v2 Users] hot-reload warning: %v", err)
+			}); werr != nil {
+				log.Printf("[Helix-ZTB v2 Users] fsnotify watch unavailable (%v); SIGHUP reload still active", werr)
+			}
+		}
 		if pub := br.BridgeStaticPub(); len(pub) == 32 {
 			log.Printf("[Helix-ZTB v2] Bridge spub=%s certpin=%s", core.EncodeKey32(pub), br.CertPinHex())
 		}
-		<-sigCh
-		log.Println("Helix-ZTB v2 bridge stopping cleanly.")
-		return nil
+		for {
+			select {
+			case <-hupCh:
+				if bridgeUsers != nil {
+					if rerr := bridgeUsers.Reload(); rerr != nil {
+						log.Printf("[Helix-ZTB v2] SIGHUP users reload failed: %v", rerr)
+					} else {
+						log.Printf("[Helix-ZTB v2] SIGHUP reloaded users store (%d users)", bridgeUsers.Count())
+					}
+				}
+			case <-sigCh:
+				log.Println("Helix-ZTB v2 bridge stopping cleanly.")
+				return nil
+			}
+		}
 	}
 	if *publicIP == "" {
 		return fmt.Errorf("Please pass -public-ip <YOUR_SERVER_PUBLIC_IP>")
@@ -575,6 +628,8 @@ func runServerMain(args []string, stdout io.Writer, sigCh, hupCh <-chan os.Signa
 		},
 		MailCarriers:             extraMailCarriers,
 		PSK:                      *psk,
+		AdminPSK:                 *adminPSK,
+		BridgeRelayPSK:           *bridgeRelayPSK,
 		UsersFile:                *usersFile,
 		DisableLegacyPSK:         *disableLegacyPSK,
 		ServerStaticSeed:         explicitSeed,
