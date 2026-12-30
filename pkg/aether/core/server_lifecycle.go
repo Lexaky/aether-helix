@@ -35,37 +35,38 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 	}
 
 	srv := &Server{
-		cfg:                   boot.cfg,
-		ctx:                   boot.ctx,
-		cancel:                boot.cancel,
-		httpSrv:               ls.httpSrv,
-		realityLn:             ls.realityLn,
-		opt:                   ls.optSrv,
-		helixReg:              ls.helixReg,
-		udpSidecar:            ls.udpSidecarSrv,
-		xhttpSrv:              ls.xhttpSrv,
-		xhttpOriginHTTP:       ls.xhttpOriginHTTP,
-		mailSrvs:              ls.mailSrvs,
-		userStore:             boot.userStore,
-		ownsUserStore:         boot.ownsUserStore,
-		Diag:                  boot.rec,
-		Telemetry:             boot.telCol,
-		serverStaticSeed:      append([]byte(nil), boot.seed...),
-		serverStaticPub:       boot.srvPub,
-		anonPQRing:            boot.anonPQRing,
-		manifestPub:           boot.manifestPub,
-		manifestPriv:          boot.manifestPriv,
-		manifestWitness:       append([]ed25519.PrivateKey(nil), boot.cfg.ManifestWitnessKeys...),
-		userManifestCache:     make(map[userManifestCacheKey][]byte),
-		userManifestPrevHash:  make(map[[8]byte][32]byte),
-		userManifestLastEpoch: make(map[[8]byte]uint64),
-		activeSessions:        make(map[[16]byte]*conflux.Session),
-		activeSessionMail:     make(map[[16]byte]bool),
-		certPinHex:            ls.certPinHex,
-		certPin:               ls.certPin,
-		certPinDualB64:        boot.certPinDualB64,
-		effectiveSNI:          boot.cfg.SNI,
-		realityDonor:          ls.activeDonor,
+		cfg:                boot.cfg,
+		ctx:                boot.ctx,
+		cancel:             boot.cancel,
+		startedAt:          time.Now(),
+		httpSrv:            ls.httpSrv,
+		realityLn:          ls.realityLn,
+		opt:                ls.optSrv,
+		helixReg:           ls.helixReg,
+		udpSidecar:         ls.udpSidecarSrv,
+		xhttpSrv:           ls.xhttpSrv,
+		xhttpOriginHTTP:    ls.xhttpOriginHTTP,
+		mailSrvs:           ls.mailSrvs,
+		userStore:          boot.userStore,
+		ownsUserStore:      boot.ownsUserStore,
+		Diag:               boot.rec,
+		Telemetry:          boot.telCol,
+		serverStaticSeed:   append([]byte(nil), boot.seed...),
+		serverStaticPub:    boot.srvPub,
+		anonPQRing:         boot.anonPQRing,
+		manifestPub:        boot.manifestPub,
+		manifestPriv:       boot.manifestPriv,
+		manifestWitness:    append([]ed25519.PrivateKey(nil), boot.cfg.ManifestWitnessKeys...),
+		userManifestCache:  make(map[userManifestCacheKey][]byte),
+		userManifestChains: make(map[userManifestChainKey]*userManifestChainState),
+		userSyncedEpoch:    make(map[[8]byte]uint64),
+		activeSessions:     make(map[[16]byte]*conflux.Session),
+		activeSessionMail:  make(map[[16]byte]bool),
+		certPinHex:         ls.certPinHex,
+		certPin:            ls.certPin,
+		certPinDualB64:     boot.certPinDualB64,
+		effectiveSNI:       boot.cfg.SNI,
+		realityDonor:       ls.activeDonor,
 	}
 
 	// Sign initial Epoch=1 Signed Server Statement (Swell ePrint 2026/2924).
@@ -117,7 +118,9 @@ func startServerBackgroundLoops(srv *Server, boot *serverBootstrap, ls *serverLi
 	helixReg := ls.helixReg
 
 	for _, retryCfg := range ls.mailRetryCfgs {
+		srv.bgWG.Add(1)
 		go func(ctx context.Context, s *Server, mcfg mail_carrier.Config) {
+			defer s.bgWG.Done()
 			provTag := mcfg.Provider
 			onMailStream := func(st io.ReadWriteCloser) {
 				rec.Record(diag.Event{Carrier: "mail", Kind: "session_ok", Detail: map[string]any{"via": "mail", "provider": provTag}})
@@ -159,7 +162,9 @@ func startServerBackgroundLoops(srv *Server, boot *serverBootstrap, ls *serverLi
 		rotInterval = 6 * time.Hour
 	}
 	if rotInterval > 0 {
+		srv.bgWG.Add(1)
 		go func(ctx context.Context, s *Server, interval time.Duration) {
+			defer s.bgWG.Done()
 			t := time.NewTicker(interval)
 			defer t.Stop()
 			for {
@@ -176,7 +181,9 @@ func startServerBackgroundLoops(srv *Server, boot *serverBootstrap, ls *serverLi
 	}
 
 	if boot.telCol != nil {
+		srv.bgWG.Add(1)
 		go func(ctx context.Context, s *Server, col *telemetry.Collector) {
+			defer s.bgWG.Done()
 			emit := func(kind string) {
 				var ms runtime.MemStats
 				runtime.ReadMemStats(&ms)
@@ -261,6 +268,9 @@ func (s *Server) Close() error {
 			_ = ms.Close()
 		}
 	}
+	// R2-NC-32: Wait for all tracked background lifecycle goroutines (RotateAnonPQEpoch,
+	// mail reconnect retries, telemetry heartbeats) to exit BEFORE closing key rings or wiping serverStaticSeed.
+	s.bgWG.Wait()
 	if s.ownsUserStore && s.userStore != nil {
 		_ = s.userStore.Close()
 	}
@@ -273,6 +283,8 @@ func (s *Server) Close() error {
 	if s.Diag != nil {
 		s.Diag.Close()
 	}
+	s.seedMu.Lock()
 	clear(s.serverStaticSeed)
+	s.seedMu.Unlock()
 	return firstErr
 }

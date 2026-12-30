@@ -1102,6 +1102,7 @@ func handleServerUDPRelay(parentCtx context.Context, stream io.ReadWriteCloser, 
 		allowedPeers = newAllowedUDPPeerLRU(udpRelayAllowedPeersCap)
 		bypassSSRF   = opts.AllowPrivateForTest || AllowPrivateForTest.Load()
 	)
+	uid, hasUID := proxyUserID(stream, opts)
 	lastAct.Store(time.Now().UnixNano())
 
 	startRxReader := func(conn *net.UDPConn) {
@@ -1156,6 +1157,9 @@ func handleServerUDPRelay(parentCtx context.Context, stream io.ReadWriteCloser, 
 					return
 				}
 				rxBytes.Add(int64(n))
+				if hasUID && opts.RecordTraffic != nil && n > 0 {
+					opts.RecordTraffic(uid, 0, int64(n))
+				}
 			}
 		}(conn)
 	}
@@ -1235,7 +1239,7 @@ func handleServerUDPRelay(parentCtx context.Context, stream io.ReadWriteCloser, 
 						Kind:     "stream_err",
 						Target:   dst.String(),
 						ErrClass: "ssrf_blocked",
-						Error:    derr.Error(),
+						Error:    ErrSSRFBlocked.Error(),
 					})
 				}
 				if relayCtx.Err() != nil {
@@ -1253,6 +1257,9 @@ func handleServerUDPRelay(parentCtx context.Context, stream io.ReadWriteCloser, 
 				continue
 			}
 			txBytes.Add(int64(nw))
+			if hasUID && opts.RecordTraffic != nil && nw > 0 {
+				opts.RecordTraffic(uid, int64(nw), 0)
+			}
 		}
 	}()
 
@@ -1266,11 +1273,11 @@ func handleServerUDPRelay(parentCtx context.Context, stream io.ReadWriteCloser, 
 		eu, ed := errUp, errDown
 		errMu.Unlock()
 		if eu != nil {
-			parts = append(parts, "up:"+eu.Error())
+			parts = append(parts, "up:"+diag.SanitizeError(eu))
 			lvl = "warn"
 		}
 		if ed != nil {
-			parts = append(parts, "down:"+ed.Error())
+			parts = append(parts, "down:"+diag.SanitizeError(ed))
 			lvl = "warn"
 		}
 		rec.Record(diag.Event{
@@ -1435,6 +1442,10 @@ func (f *serverUDPDatagramFlow) run() {
 		allowedPeers = newAllowedUDPPeerLRU(udpRelayAllowedPeersCap)
 		bypassSSRF   = f.opts.AllowPrivateForTest || AllowPrivateForTest.Load()
 	)
+	uid, hasUID := f.sess.UserID()
+	if (!hasUID || uid == ([8]byte{})) && f.opts.UserID != ([8]byte{}) {
+		uid, hasUID = f.opts.UserID, true
+	}
 	lastAct.Store(time.Now().UnixNano())
 
 	startRxReader := func(conn *net.UDPConn) {
@@ -1485,6 +1496,9 @@ func (f *serverUDPDatagramFlow) run() {
 					continue
 				}
 				rxBytes.Add(int64(n))
+				if hasUID && f.opts.RecordTraffic != nil && n > 0 {
+					f.opts.RecordTraffic(uid, 0, int64(n))
+				}
 			}
 		}(conn)
 	}
@@ -1548,7 +1562,7 @@ txLoop:
 						Kind:     "stream_err",
 						Target:   dst.String(),
 						ErrClass: "ssrf_blocked",
-						Error:    rerr.Error(),
+						Error:    ErrSSRFBlocked.Error(),
 					})
 				}
 				if relayCtx.Err() != nil {
@@ -1566,6 +1580,9 @@ txLoop:
 				continue
 			}
 			txBytes.Add(int64(nw))
+			if hasUID && f.opts.RecordTraffic != nil && nw > 0 {
+				f.opts.RecordTraffic(uid, int64(nw), 0)
+			}
 		}
 	}
 
@@ -1791,11 +1808,14 @@ func (e *ClientEngine) BridgeUDPWithRoute(ctx context.Context, local PacketRelay
 		e.udpActiveSessions.Add(-1)
 	}()
 
+	const directOuterUDPMaxConns = 64
 	var (
 		stateMu            sync.Mutex
 		localWriteMu       sync.Mutex
 		relaySess          *UDPRelaySession
 		directSocks        *relayUDPSocketPair
+		directOuterConns   map[string]net.Conn
+		directOuterOrder   []string
 		directCache        map[string]cachedUDPIP
 		directAllowedPeers = newAllowedUDPPeerLRU(udpRelayAllowedPeersCap) // CO-12: filter unsolicited direct UDP RX
 		closed             bool
@@ -1809,6 +1829,12 @@ func (e *ClientEngine) BridgeUDPWithRoute(ctx context.Context, local PacketRelay
 		closed = true
 		rs := relaySess
 		ds := directSocks
+		var outerToClose []net.Conn
+		for k, oc := range directOuterConns {
+			outerToClose = append(outerToClose, oc)
+			delete(directOuterConns, k)
+		}
+		directOuterOrder = nil
 		relaySess = nil
 		directSocks = nil
 		stateMu.Unlock()
@@ -1818,6 +1844,9 @@ func (e *ClientEngine) BridgeUDPWithRoute(ctx context.Context, local PacketRelay
 		}
 		if ds != nil {
 			ds.Close()
+		}
+		for _, oc := range outerToClose {
+			_ = oc.Close()
 		}
 	}
 	stopCtxWatch := context.AfterFunc(bridgeCtx, closeAll)
@@ -1869,6 +1898,117 @@ func (e *ClientEngine) BridgeUDPWithRoute(ctx context.Context, local PacketRelay
 				e.rxBytes.Add(int64(n))
 			}
 		}(conn)
+	}
+
+	// R2-NC-34: When outerDialer is installed (e.g. Windows WinTun / Android VpnService.protect),
+	// route split-tunnel direct UDP through outerDialer("udp", dst) to prevent TUN routing loops.
+	sendDirectViaOuter := func(outer func(context.Context, string, string) (net.Conn, error), dst UDPAddr, payload []byte) error {
+		dstKey := dst.String()
+		stateMu.Lock()
+		if closed || bridgeCtx.Err() != nil {
+			stateMu.Unlock()
+			return ErrUDPSessionClosed
+		}
+		conn := directOuterConns[dstKey]
+		stateMu.Unlock()
+
+		if conn == nil {
+			dctx, dcancel := context.WithTimeout(bridgeCtx, 5*time.Second)
+			nc, derr := outer(dctx, "udp", dstKey)
+			dcancel()
+			if derr != nil {
+				return derr
+			}
+			srcAddr := dst
+			if ua, ok := nc.RemoteAddr().(*net.UDPAddr); ok && ua != nil {
+				if ap := ua.AddrPort(); ap.IsValid() {
+					srcAddr = UDPAddrFromAddrPort(ap)
+				}
+			}
+			var evicted net.Conn
+			stateMu.Lock()
+			if closed || bridgeCtx.Err() != nil {
+				stateMu.Unlock()
+				_ = nc.Close()
+				return ErrUDPSessionClosed
+			}
+			if directOuterConns == nil {
+				directOuterConns = make(map[string]net.Conn, 8)
+			}
+			if existing := directOuterConns[dstKey]; existing != nil {
+				stateMu.Unlock()
+				_ = nc.Close()
+				conn = existing
+			} else {
+				for len(directOuterConns) >= directOuterUDPMaxConns && len(directOuterOrder) > 0 {
+					oldKey := directOuterOrder[0]
+					directOuterOrder = directOuterOrder[1:]
+					if oc, ok := directOuterConns[oldKey]; ok {
+						delete(directOuterConns, oldKey)
+						evicted = oc
+						break
+					}
+				}
+				directOuterConns[dstKey] = nc
+				directOuterOrder = append(directOuterOrder, dstKey)
+				e.directConns.Add(1)
+				wg.Add(1)
+				conn = nc
+				stateMu.Unlock()
+
+				if evicted != nil {
+					_ = evicted.Close()
+				}
+				go func(key string, c net.Conn, src UDPAddr) {
+					defer wg.Done()
+					defer func() {
+						stateMu.Lock()
+						if directOuterConns[key] == c {
+							delete(directOuterConns, key)
+						}
+						stateMu.Unlock()
+						_ = c.Close()
+					}()
+					bp := udpPayloadBufPool.Get().(*[]byte)
+					defer udpPayloadBufPool.Put(bp)
+					buf := *bp
+					for {
+						n, rerr := c.Read(buf)
+						if rerr != nil {
+							if bridgeCtx.Err() != nil || errors.Is(rerr, net.ErrClosed) {
+								return
+							}
+							if isTransientUDPError(rerr) {
+								continue
+							}
+							return
+						}
+						lastAct.Store(time.Now().UnixNano())
+						if werr := writeLocal(buf[:n], src); werr != nil {
+							if isOversizedUDPError(werr) {
+								continue
+							}
+							bridgeCancel()
+							return
+						}
+						e.rxBytes.Add(int64(n))
+					}
+				}(dstKey, nc, srcAddr)
+			}
+		}
+
+		nw, werr := conn.Write(payload)
+		if werr != nil {
+			stateMu.Lock()
+			if directOuterConns[dstKey] == conn {
+				delete(directOuterConns, dstKey)
+			}
+			stateMu.Unlock()
+			_ = conn.Close()
+			return werr
+		}
+		e.txBytes.Add(int64(nw))
+		return nil
 	}
 
 	ensureDirectSocks := func() (*relayUDPSocketPair, error) {
@@ -2011,6 +2151,14 @@ func (e *ClientEngine) BridgeUDPWithRoute(ctx context.Context, local PacketRelay
 		lastAct.Store(time.Now().UnixNano())
 
 		if isDirect(dst) {
+			if outer := e.getOuterDialer(); outer != nil {
+				if werr := sendDirectViaOuter(outer, dst, readBuf[:n]); werr != nil {
+					if bridgeCtx.Err() != nil {
+						break
+					}
+				}
+				continue
+			}
 			ds, derr := ensureDirectSocks()
 			if derr != nil {
 				if bridgeCtx.Err() != nil {

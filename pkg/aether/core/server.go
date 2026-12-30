@@ -3,7 +3,9 @@ package core
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/binary"
 	"fmt"
 	"net"
 	"net/http"
@@ -94,6 +96,8 @@ type ServerConfig struct {
 	DonorPool                 *reality.DonorPool    // Optional explicit DonorPool (supersedes DonorCandidates when set)
 	DonorRotationInterval     time.Duration         // Optional donor rotation/parity refresh interval (0 = randomized 6-12h)
 	AnonPQRotateInterval      time.Duration         // Optional R4 ML-KEM-768 anonymity key rotation interval (0 = 6h, <0 disables auto-rotate)
+	RequireXHTTPR4            bool                  // R2-NC-19: Reject non-R4 XHTTP Bearer tokens when AnonPQRing is active
+	AllowEpoch0SNIFallback    bool                  // R2-NC-28: Opt-in indefinite Epoch-0 SNI grace (default false bounds Epoch-0 strictly)
 	ManifestWitnessKeys       []ed25519.PrivateKey  // Optional R5 independent witness Ed25519 co-signing keys for SignedServerStatement
 	StealthProfile            string                // "balanced" (default) | "daita-max"
 	AnyTLSPaddingScheme       string                // Optional Stage 2 AnyTLS v2 server-pushed PaddingScheme
@@ -103,53 +107,77 @@ type ServerConfig struct {
 	TelemetryDir              string                // Optional R0 multi-day wire-trace & DPI telemetry directory (empty disables)
 }
 
+const (
+	// maxServerManifestChainLinks retains a rolling 32-epoch (~8 days at 6h rotation) signed
+	// chain-link window so offline clients bridge multi-epoch jumps cleanly (R2-NC-28 / CR-05).
+	maxServerManifestChainLinks = 32
+	// defaultEpoch0SNIGraceWindow bounds offline-provisioned Epoch-0 SNI fallback for unsynced users (R2-NC-28).
+	defaultEpoch0SNIGraceWindow = 24 * time.Hour
+)
+
 type userManifestCacheKey struct {
 	uid    [8]byte
 	epoch  uint64
 	isMail bool
 }
 
+type userManifestChainKey struct {
+	uid    [8]byte
+	isMail bool
+}
+
+type userManifestChainState struct {
+	lastEpoch uint64
+	lastHash  [32]byte
+	links     []helix_crypto.ManifestChainLink
+}
+
 type Server struct {
-	cfg                   ServerConfig
-	ctx                   context.Context
-	cancel                context.CancelFunc
-	httpSrv               *http.Server
-	realityLn             *reality.Listener
-	opt                   *optServerCarriers
-	helixReg              *conflux.ServerRegistry
-	udpSidecar            *udpsidecar.Server
-	xhttpSrv              *xhttp_carrier.Server
-	xhttpOriginHTTP       *http.Server
-	mailMu                sync.Mutex
-	mailSrvs              []*mail_carrier.Server
-	userStore             *users.Store
-	ownsUserStore         bool
-	Diag                  *diag.Recorder
-	Telemetry             *telemetry.Collector
-	serverStaticSeed      []byte
-	serverStaticPub       []byte
-	anonPQRing            *helix_crypto.AnonPQKeyRing
-	manifestPub           ed25519.PublicKey
-	manifestPriv          ed25519.PrivateKey
-	manifestMu            sync.RWMutex
-	manifestLast          helix_crypto.ServerManifest
-	manifestLastHash      [32]byte
-	manifestHasHash       bool
-	manifestWitness       []ed25519.PrivateKey
-	manifestWire          []byte
-	manifestEpoch         uint64
-	userManifestMu        sync.Mutex
-	userManifestCache     map[userManifestCacheKey][]byte
-	userManifestPrevHash  map[[8]byte][32]byte
-	userManifestLastEpoch map[[8]byte]uint64
-	sessionsMu            sync.RWMutex
-	activeSessions        map[[16]byte]*conflux.Session
-	activeSessionMail     map[[16]byte]bool
-	certPinHex            string
-	certPin               [32]byte
-	certPinDualB64        string
-	effectiveSNI          string
-	realityDonor          string
+	cfg                ServerConfig
+	ctx                context.Context
+	cancel             context.CancelFunc
+	startedAt          time.Time
+	bgWG               sync.WaitGroup // R2-NC-32: tracks background lifecycle goroutines prior to seed wipe
+	httpSrv            *http.Server
+	realityLn          *reality.Listener
+	opt                *optServerCarriers
+	helixReg           *conflux.ServerRegistry
+	udpSidecar         *udpsidecar.Server
+	xhttpSrv           *xhttp_carrier.Server
+	xhttpOriginHTTP    *http.Server
+	mailMu             sync.Mutex
+	mailSrvs           []*mail_carrier.Server
+	userStore          *users.Store
+	ownsUserStore      bool
+	Diag               *diag.Recorder
+	Telemetry          *telemetry.Collector
+	seedMu             sync.RWMutex // R2-NC-32: guards serverStaticSeed reads vs Server.Close() wipe
+	serverStaticSeed   []byte
+	serverStaticPub    []byte
+	anonPQRing         *helix_crypto.AnonPQKeyRing
+	manifestPub        ed25519.PublicKey
+	manifestPriv       ed25519.PrivateKey
+	manifestMu         sync.RWMutex
+	manifestLast       helix_crypto.ServerManifest
+	manifestLastHash   [32]byte
+	manifestHasHash    bool
+	manifestChainLinks []helix_crypto.ManifestChainLink
+	manifestWitness    []ed25519.PrivateKey
+	manifestWire       []byte
+	manifestEpoch      uint64
+	userManifestMu     sync.Mutex
+	userManifestCache  map[userManifestCacheKey][]byte
+	userManifestChains map[userManifestChainKey]*userManifestChainState
+	userSyncedMu       sync.RWMutex
+	userSyncedEpoch    map[[8]byte]uint64
+	sessionsMu         sync.RWMutex
+	activeSessions     map[[16]byte]*conflux.Session
+	activeSessionMail  map[[16]byte]bool
+	certPinHex         string
+	certPin            [32]byte
+	certPinDualB64     string
+	effectiveSNI       string
+	realityDonor       string
 }
 
 // ServerStaticPub returns a copy of the server's 32-byte X25519 static public key.
@@ -250,11 +278,122 @@ func (s *Server) isR7PerUserSNIActive() bool {
 	return len(s.fullSNIPool()) > reality.MinUserSNISubsetSize
 }
 
-// SignedManifestBytesForSession builds/caches a session-appropriate signed ServerManifest (RL-02 / XV-NC-02 / XV-NC-04):
+func appendChainLinkRolling(links []helix_crypto.ManifestChainLink, lk helix_crypto.ManifestChainLink) []helix_crypto.ManifestChainLink {
+	links = append(links, lk)
+	if len(links) > maxServerManifestChainLinks {
+		trimmed := make([]helix_crypto.ManifestChainLink, maxServerManifestChainLinks)
+		copy(trimmed, links[len(links)-maxServerManifestChainLinks:])
+		return trimmed
+	}
+	return links
+}
+
+func synthesizeManifestStepHash(domain string, uid [8]byte, isMail bool, epoch uint64, prevHash [32]byte) [32]byte {
+	h := sha256.New()
+	_, _ = h.Write([]byte(domain))
+	_, _ = h.Write(uid[:])
+	if isMail {
+		_, _ = h.Write([]byte{1})
+	} else {
+		_, _ = h.Write([]byte{0})
+	}
+	var epBuf [8]byte
+	binary.BigEndian.PutUint64(epBuf[:], epoch)
+	_, _ = h.Write(epBuf[:])
+	_, _ = h.Write(prevHash[:])
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+func marshalStatementWithChainLinks(stmt *helix_crypto.SignedServerStatement, links []helix_crypto.ManifestChainLink) ([]byte, error) {
+	if len(links) > maxServerManifestChainLinks {
+		links = links[len(links)-maxServerManifestChainLinks:]
+	}
+	if len(links) > 0 {
+		stmt.ChainLinks = append([]helix_crypto.ManifestChainLink(nil), links...)
+	} else {
+		stmt.ChainLinks = nil
+	}
+	for {
+		raw, err := stmt.Marshal()
+		if err == nil || len(stmt.ChainLinks) == 0 {
+			return raw, err
+		}
+		// Trim oldest links if the serialized statement exceeds wire budget.
+		stmt.ChainLinks = stmt.ChainLinks[1:]
+	}
+}
+
+func (s *Server) markUserManifestSynced(uid [8]byte, epoch uint64) {
+	if s == nil || uid == ([8]byte{}) || epoch == 0 {
+		return
+	}
+	s.userSyncedMu.Lock()
+	if s.userSyncedEpoch == nil {
+		s.userSyncedEpoch = make(map[[8]byte]uint64)
+	}
+	if epoch > s.userSyncedEpoch[uid] {
+		s.userSyncedEpoch[uid] = epoch
+	}
+	s.userSyncedMu.Unlock()
+}
+
+func (s *Server) userSyncedManifestEpoch(uid [8]byte) uint64 {
+	if s == nil || uid == ([8]byte{}) {
+		return 0
+	}
+	s.userSyncedMu.RLock()
+	ep := s.userSyncedEpoch[uid]
+	s.userSyncedMu.RUnlock()
+	return ep
+}
+
+func (s *Server) allowEpoch0SNIGrace(uid [8]byte, curEpoch uint64) bool {
+	if s == nil {
+		return curEpoch <= 1
+	}
+	if s.cfg.AllowEpoch0SNIFallback {
+		return true
+	}
+	if curEpoch <= 1 {
+		return true
+	}
+	// R2-NC-28: Once a user has synced any Epoch >= 1 manifest, retire Epoch-0 SNIs immediately
+	// so compromised Epoch-0 URIs rotate out cleanly instead of keeping 3 subsets (~63.6% of pool) valid forever.
+	if s.userSyncedManifestEpoch(uid) >= 1 {
+		return false
+	}
+	// For users who have not yet synced a live manifest in this server lifetime, bound Epoch-0 grace
+	// strictly to the initial grace window after server start (and never for previously seen users).
+	if s.userStore != nil {
+		if u, ok := s.userStore.Lookup(uid); ok && u.LastSeenUnix.Load() > 0 {
+			return false
+		}
+	}
+	if !s.startedAt.IsZero() && time.Since(s.startedAt) > defaultEpoch0SNIGraceWindow {
+		return false
+	}
+	return true
+}
+
+// SignedManifestBytesForSession builds/caches a session-appropriate signed ServerManifest (RL-02 / XV-NC-02 / XV-NC-04 / R2-NC-28):
 //   - For multi-user sessions with donor pool > 8, signs a per-user R7 keyed AltSNIs subset (never the full pool!)
-//     while preserving per-user R5 PrevManifestHash chain continuity across epoch rotations.
+//     while preserving independent Direct vs Mail R5 PrevManifestHash chain continuity and signed ChainLinks across epoch gaps.
 //   - For "mail" carrier sessions, strips DirectUDPHost and DirectUDPPort so no direct VPS IP leaks over IMAP.
 func (s *Server) SignedManifestBytesForSession(sess *conflux.Session, isMail bool) []byte {
+	var uid [8]byte
+	var hasUser bool
+	if sess != nil {
+		uid, hasUser = sess.UserID()
+		if sess.HasCarrier("mail") || sess.ActiveCarrier() == "mail" {
+			isMail = true
+		}
+	}
+	return s.signedManifestBytesForUser(uid, hasUser, isMail)
+}
+
+func (s *Server) signedManifestBytesForUser(uid [8]byte, hasUser bool, isMail bool) []byte {
 	if s == nil || len(s.manifestPriv) != ed25519.PrivateKeySize {
 		return nil
 	}
@@ -267,13 +406,8 @@ func (s *Server) SignedManifestBytesForSession(sess *conflux.Session, isMail boo
 	if epoch == 0 {
 		return nil
 	}
-	var uid [8]byte
-	var hasUser bool
-	if sess != nil {
-		uid, hasUser = sess.UserID()
-		if sess.HasCarrier("mail") || sess.ActiveCarrier() == "mail" {
-			isMail = true
-		}
+	if hasUser && uid != ([8]byte{}) {
+		s.markUserManifestSynced(uid, epoch)
 	}
 	needPerUserR7 := hasUser && uid != ([8]byte{}) && s.isR7PerUserSNIActive()
 	needMailStrip := isMail && (strings.TrimSpace(base.DirectUDPHost) != "" || base.DirectUDPPort != 0)
@@ -282,12 +416,14 @@ func (s *Server) SignedManifestBytesForSession(sess *conflux.Session, isMail boo
 	}
 
 	key := userManifestCacheKey{uid: uid, epoch: epoch, isMail: needMailStrip}
+	chainKey := userManifestChainKey{uid: uid, isMail: needMailStrip}
 	s.userManifestMu.Lock()
 	defer s.userManifestMu.Unlock()
 	if s.userManifestCache == nil {
 		s.userManifestCache = make(map[userManifestCacheKey][]byte)
-		s.userManifestPrevHash = make(map[[8]byte][32]byte)
-		s.userManifestLastEpoch = make(map[[8]byte]uint64)
+	}
+	if s.userManifestChains == nil {
+		s.userManifestChains = make(map[userManifestChainKey]*userManifestChainState)
 	}
 	if cached, ok := s.userManifestCache[key]; ok && len(cached) > 0 {
 		return append([]byte(nil), cached...)
@@ -304,9 +440,32 @@ func (s *Server) SignedManifestBytesForSession(sess *conflux.Session, isMail boo
 	if needPerUserR7 {
 		m.AltSNIs = s.AllowedAltSNIsForUser(uid, epoch)
 	}
-	if prevH, ok := s.userManifestPrevHash[uid]; ok && s.userManifestLastEpoch[uid] < epoch {
-		m.PrevManifestHash = append([]byte(nil), prevH[:]...)
+
+	st := s.userManifestChains[chainKey]
+	var prevHashArr [32]byte
+	var hasPrev bool
+	if st != nil && st.lastEpoch > 0 && st.lastEpoch < epoch {
+		curPrev := st.lastHash
+		// R2-NC-28 / CR-05: If the user skipped intermediate epochs while offline, synthesize
+		// and sign deterministic intermediate ManifestChainLinks bridging lastEpoch -> epoch-1!
+		if epoch > st.lastEpoch+1 {
+			startEp := st.lastEpoch + 1
+			if epoch-startEp > maxServerManifestChainLinks {
+				startEp = epoch - maxServerManifestChainLinks
+			}
+			for ep := startEp; ep < epoch; ep++ {
+				stepHash := synthesizeManifestStepHash("aether-user-manifest-gap-v1:", uid, needMailStrip, ep, curPrev)
+				if lk, lerr := helix_crypto.SignManifestChainLink(s.manifestPriv, ep, curPrev, stepHash); lerr == nil {
+					st.links = appendChainLinkRolling(st.links, lk)
+				}
+				curPrev = stepHash
+			}
+		}
+		prevHashArr = curPrev
+		hasPrev = true
+		m.PrevManifestHash = append([]byte(nil), prevHashArr[:]...)
 	}
+
 	stmt, err := helix_crypto.SignServerManifest(s.manifestPriv, m)
 	if err != nil {
 		return nil
@@ -319,12 +478,33 @@ func (s *Server) SignedManifestBytesForSession(sess *conflux.Session, isMail boo
 			stmt.WitnessSigs = append(stmt.WitnessSigs, ws)
 		}
 	}
-	raw, err := stmt.Marshal()
+	var attachLinks []helix_crypto.ManifestChainLink
+	if st != nil && len(st.links) > 0 {
+		attachLinks = st.links
+	}
+	raw, err := marshalStatementWithChainLinks(stmt, attachLinks)
 	if err != nil {
 		return nil
 	}
-	s.userManifestPrevHash[uid] = helix_crypto.ManifestPayloadHash(stmt.Payload)
-	s.userManifestLastEpoch[uid] = epoch
+	payHash := helix_crypto.ManifestPayloadHash(stmt.Payload)
+	if st == nil {
+		if len(s.userManifestChains) >= 16384 {
+			for ck, cv := range s.userManifestChains {
+				if cv == nil || cv.lastEpoch+maxServerManifestChainLinks < epoch {
+					delete(s.userManifestChains, ck)
+				}
+			}
+		}
+		st = &userManifestChainState{}
+		s.userManifestChains[chainKey] = st
+	}
+	if hasPrev {
+		if lk, lerr := helix_crypto.SignManifestChainLink(s.manifestPriv, epoch, prevHashArr, payHash); lerr == nil {
+			st.links = appendChainLinkRolling(st.links, lk)
+		}
+	}
+	st.lastEpoch = epoch
+	st.lastHash = payHash
 	if len(s.userManifestCache) >= 8192 {
 		for k := range s.userManifestCache {
 			if k.epoch < epoch {
@@ -414,9 +594,31 @@ func (s *Server) UpdateSignedManifest(m helix_crypto.ServerManifest) ([]byte, er
 			m.AnonPQEK = ek
 		}
 	}
-	// R5 Hash-Chain Continuity: automatically commit to previous epoch's canonical payload hash!
+	// R5 Hash-Chain Continuity (CR-05 / R2-NC-28): automatically commit to previous epoch's
+	// canonical payload hash and maintain a rolling 32-epoch signed ManifestChainLink history!
+	var prevHashArr [32]byte
+	var hasPrevHash bool
 	if s.manifestHasHash && len(m.PrevManifestHash) == 0 {
-		m.PrevManifestHash = append([]byte(nil), s.manifestLastHash[:]...)
+		curPrev := s.manifestLastHash
+		if m.Epoch > s.manifestEpoch+1 {
+			startEp := s.manifestEpoch + 1
+			if m.Epoch-startEp > maxServerManifestChainLinks {
+				startEp = m.Epoch - maxServerManifestChainLinks
+			}
+			for ep := startEp; ep < m.Epoch; ep++ {
+				stepHash := synthesizeManifestStepHash("aether-global-manifest-gap-v1:", [8]byte{}, false, ep, curPrev)
+				if lk, lerr := helix_crypto.SignManifestChainLink(s.manifestPriv, ep, curPrev, stepHash); lerr == nil {
+					s.manifestChainLinks = appendChainLinkRolling(s.manifestChainLinks, lk)
+				}
+				curPrev = stepHash
+			}
+		}
+		prevHashArr = curPrev
+		hasPrevHash = true
+		m.PrevManifestHash = append([]byte(nil), prevHashArr[:]...)
+	} else if len(m.PrevManifestHash) == 32 {
+		copy(prevHashArr[:], m.PrevManifestHash)
+		hasPrevHash = true
 	}
 	stmt, err := helix_crypto.SignServerManifest(s.manifestPriv, m)
 	if err != nil {
@@ -430,13 +632,19 @@ func (s *Server) UpdateSignedManifest(m helix_crypto.ServerManifest) ([]byte, er
 			stmt.WitnessSigs = append(stmt.WitnessSigs, ws)
 		}
 	}
-	raw, err := stmt.Marshal()
+	raw, err := marshalStatementWithChainLinks(stmt, s.manifestChainLinks)
 	if err != nil {
 		return nil, err
 	}
+	payHash := helix_crypto.ManifestPayloadHash(stmt.Payload)
+	if hasPrevHash {
+		if lk, lerr := helix_crypto.SignManifestChainLink(s.manifestPriv, m.Epoch, prevHashArr, payHash); lerr == nil {
+			s.manifestChainLinks = appendChainLinkRolling(s.manifestChainLinks, lk)
+		}
+	}
 	s.manifestEpoch = m.Epoch
 	s.manifestLast = m
-	s.manifestLastHash = helix_crypto.ManifestPayloadHash(stmt.Payload)
+	s.manifestLastHash = payHash
 	s.manifestHasHash = true
 	s.manifestWire = raw
 	return append([]byte(nil), raw...), nil
@@ -639,24 +847,38 @@ func (s *Server) ReloadUsers() error {
 	return s.userStore.Reload()
 }
 
-// KickUser immediately disconnects all active Conflux sessions, Reality conns, XHTTP sessions,
-// and UDP-Sidecar bindings belonging to userID (CO-02 / XV-CP-02).
+// KickUser immediately disconnects all active Reality conns, Conflux sessions, XHTTP sessions,
+// and UDP-Sidecar bindings belonging to userID (CO-02 / XV-CP-02 / R2-NC-11).
 func (s *Server) KickUser(userID [8]byte) int {
 	if s == nil || userID == ([8]byte{}) {
 		return 0
 	}
 	kicked := 0
-	if s.helixReg != nil {
-		kicked += s.helixReg.KickUser(userID)
-	}
+	// Kick underlying Reality TLS connections FIRST so any H2 zero-window blocked writers unblock immediately.
 	if s.realityLn != nil {
 		kicked += s.realityLn.KickUserConns(userID)
+	}
+	if s.helixReg != nil {
+		kicked += s.helixReg.KickUser(userID)
 	}
 	if s.xhttpSrv != nil {
 		kicked += s.xhttpSrv.KickUser(userID)
 	}
 	_ = s.unbindUserUDPSessions(userID)
 	return kicked
+}
+
+func (s *Server) copyServerStaticSeed() []byte {
+	if s == nil {
+		return nil
+	}
+	s.seedMu.RLock()
+	var cp []byte
+	if len(s.serverStaticSeed) > 0 {
+		cp = append([]byte(nil), s.serverStaticSeed...)
+	}
+	s.seedMu.RUnlock()
+	return cp
 }
 
 // AllowedAltSNIsForUser returns a deterministic Block-A-Mole (Stage 5 R7, RL-02 / XV-NC-02)
@@ -671,8 +893,9 @@ func (s *Server) AllowedAltSNIsForUser(userID [8]byte, epoch uint64) []string {
 	if userID == ([8]byte{}) || len(pool) <= reality.MinUserSNISubsetSize {
 		return alt
 	}
-	if len(s.serverStaticSeed) > 0 {
-		return reality.DeriveUserSNISubsetKeyed(s.serverStaticSeed, userID, epoch, pool, reality.DefaultUserSNISubsetSize)
+	if seed := s.copyServerStaticSeed(); len(seed) > 0 {
+		defer clear(seed)
+		return reality.DeriveUserSNISubsetKeyed(seed, userID, epoch, pool, reality.DefaultUserSNISubsetSize)
 	}
 	return reality.DeriveUserSNISubset(pool, userID, epoch, reality.DefaultUserSNISubsetSize)
 }
@@ -782,6 +1005,8 @@ func BuildUserURI(rec users.Record, opts UserURIOptions) string {
 // Shares BuildUserClientConfig with the CLI so compromising 1 user reveals only their R7 k-subset.
 func (s *Server) BuildUserURI(rec users.Record) string {
 	pool := s.fullSNIPool()
+	seed := s.copyServerStaticSeed()
+	defer clear(seed)
 	return BuildUserURI(rec, UserURIOptions{
 		PublicHost:       s.cfg.PublicIP,
 		TCPPort:          s.cfg.TCPPort,
@@ -790,7 +1015,7 @@ func (s *Server) BuildUserURI(rec users.Record) string {
 		PrimarySNI:       s.EffectiveSNI(),
 		DonorPool:        pool,
 		Epoch:            s.SignedManifestEpoch(),
-		ServerStaticSeed: s.serverStaticSeed,
+		ServerStaticSeed: seed,
 		ServerStaticPub:  s.ServerStaticPubB64(),
 		ServerCertPin:    s.CertPinDualB64(),
 		StealthProfile:   s.cfg.StealthProfile,

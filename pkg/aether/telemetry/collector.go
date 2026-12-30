@@ -233,6 +233,12 @@ type Collector struct {
 	fileCount int
 	lastScan  time.Time
 	files     map[string]*streamFile
+
+	// CO-10: Token-bucket rate limiter bounding unauthenticated vps_probe FlowRecord writes
+	// so active probers cannot fill MaxTotalBytes and evict authentic VPN traces.
+	probeFlowMu     sync.Mutex
+	probeFlowTokens float64
+	probeFlowLast   time.Time
 }
 
 // NormalizeNetType canonicalizes network type tags for clean cross-network splits.
@@ -300,10 +306,12 @@ func NewCollector(cfg Config) (*Collector, error) {
 	cfg.Dir = dir
 
 	c := &Collector{
-		cfg:      cfg,
-		fileMode: mode,
-		ch:       make(chan writeItem, qCap),
-		files:    make(map[string]*streamFile, 2),
+		cfg:             cfg,
+		fileMode:        mode,
+		ch:              make(chan writeItem, qCap),
+		files:           make(map[string]*streamFile, 2),
+		probeFlowTokens: 10.0,
+		probeFlowLast:   time.Now(),
 	}
 	_, _ = rand.Read(c.bootSalt[:])
 
@@ -401,9 +409,42 @@ func sanitizeDayUTC(dayUTC string, fallback time.Time) string {
 	return fallback.UTC().Format("2006-01-02")
 }
 
+func (c *Collector) allowProbeFlow() bool {
+	const (
+		probeFlowBurst  = 10.0
+		probeFlowPerSec = 5.0
+	)
+	c.probeFlowMu.Lock()
+	defer c.probeFlowMu.Unlock()
+	now := time.Now()
+	if c.probeFlowLast.IsZero() {
+		c.probeFlowLast = now
+		c.probeFlowTokens = probeFlowBurst
+	}
+	elapsed := now.Sub(c.probeFlowLast).Seconds()
+	if elapsed > 0 {
+		c.probeFlowTokens += elapsed * probeFlowPerSec
+		if c.probeFlowTokens > probeFlowBurst {
+			c.probeFlowTokens = probeFlowBurst
+		}
+		c.probeFlowLast = now
+	}
+	if c.probeFlowTokens < 1.0 {
+		return false
+	}
+	c.probeFlowTokens -= 1.0
+	return true
+}
+
 // RecordFlow enqueues one sanitized FlowRecord asynchronously (non-blocking; drops if queue is full).
 func (c *Collector) RecordFlow(rec FlowRecord) {
 	if c == nil || c.closed.Load() {
+		return
+	}
+	// CO-10: Rate-limit unauthenticated fallback probe FlowRecord writes (max 5/s, burst 10)
+	// so probers cannot evict authentic VPN traces from the 128 MiB telemetry quota.
+	if strings.HasPrefix(rec.Meta.Label, "vps_probe") && !c.allowProbeFlow() {
+		c.dropped.Add(1)
 		return
 	}
 	now := time.Now().UTC()
@@ -418,8 +459,28 @@ func (c *Collector) RecordFlow(rec FlowRecord) {
 	if rec.Meta.Version == "" {
 		rec.Meta.Version = Version
 	}
-	rec.CloseInfo.C2SErr = diag.RedactSecrets(rec.CloseInfo.C2SErr)
-	rec.CloseInfo.S2CErr = diag.RedactSecrets(rec.CloseInfo.S2CErr)
+	if rec.ClientHello != nil {
+		chCopy := *rec.ClientHello
+		chCopy.SNI = sanitizeSNI(chCopy.SNI)
+		if len(chCopy.ALPN) > 0 {
+			clean := make([]string, 0, min(len(chCopy.ALPN), maxALPNEntries))
+			for _, a := range chCopy.ALPN {
+				if len(clean) >= maxALPNEntries {
+					break
+				}
+				if ca := sanitizeALPN([]byte(a)); ca != "" {
+					clean = append(clean, ca)
+				}
+			}
+			chCopy.ALPN = clean
+		}
+		if len(chCopy.KeyShareGroups) > maxKeyShareGroups {
+			chCopy.KeyShareGroups = append([]string(nil), chCopy.KeyShareGroups[:maxKeyShareGroups]...)
+		}
+		rec.ClientHello = &chCopy
+	}
+	rec.CloseInfo.C2SErr = diag.SanitizeErrorString(rec.CloseInfo.C2SErr)
+	rec.CloseInfo.S2CErr = diag.SanitizeErrorString(rec.CloseInfo.S2CErr)
 
 	c.tracesWritten.Add(1)
 	switch {
@@ -468,7 +529,7 @@ func (c *Collector) RecordEvent(ev DPIEvent) {
 	if ev.Version == "" {
 		ev.Version = Version
 	}
-	ev.Error = diag.RedactSecrets(ev.Error)
+	ev.Error = diag.SanitizeErrorString(ev.Error)
 	// CO-08: Use deep recursive redaction shared with diag.Recorder.
 	ev.Detail = diag.RedactDetailMap(ev.Detail)
 

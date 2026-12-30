@@ -893,11 +893,14 @@ func ParseURI(raw string) (Config, error) {
 		}
 	}
 
-	// CO-01 / CL-03 / XV-CO-01: Never import attacker-supplied proxy bind addresses from shareable URIs.
+	// CO-01 / CL-03 / XV-CO-01 / R2-NC-31: Never import attacker-supplied proxy bind addresses,
+	// Stork direct-UDP migration opt-in, or local plugin paths from shareable URIs.
 	// For plain local JSON, enforce strict loopback addresses when non-empty.
 	if isURI {
 		cfg.SocksAddr = "127.0.0.1:10808"
 		cfg.HTTPAddr = "127.0.0.1:10809"
+		cfg.AllowDirectUDPMigration = false
+		cfg.WATMPath = ""
 	} else {
 		if s := strings.TrimSpace(cfg.SocksAddr); s != "" && !IsLoopbackListenAddr(s) {
 			return Config{}, fmt.Errorf("invalid socks_addr %q: must be a loopback address (127.0.0.1 or ::1)", cfg.SocksAddr)
@@ -913,8 +916,8 @@ func ParseURI(raw string) (Config, error) {
 			return Config{}, err
 		}
 	}
-	if cfg.StrictMode {
-		cfg.SplitTunnel = false
+	if err := validateConfigPorts(cfg); err != nil {
+		return Config{}, err
 	}
 
 	// §4.3 Fail-closed rejection of test-only transport-weakening switches in URI/JSON imports.
@@ -1029,6 +1032,12 @@ func ParseURI(raw string) (Config, error) {
 		}
 	}
 
+	// R2-NC-31: Enforce StrictMode -> SplitTunnel=false AFTER query parameter parsing
+	// so ?split=1 / ?split_tunnel=true can never override StrictMode.
+	if cfg.StrictMode {
+		cfg.SplitTunnel = false
+	}
+
 	if cfg.ServerHost == "" && len(cfg.Endpoints) > 0 {
 		first := cfg.NormalizedEndpoints()[0]
 		cfg.ServerHost = first.ServerHost
@@ -1061,7 +1070,7 @@ func ParseURI(raw string) (Config, error) {
 		cfg.QUICPort = cfg.TCPPort
 	}
 	if cfg.RTCPort == 0 {
-		if cfg.TCPPort == DefaultTCPPort {
+		if cfg.TCPPort == DefaultTCPPort || cfg.TCPPort >= 65535 {
 			cfg.RTCPort = 8444
 		} else {
 			cfg.RTCPort = cfg.TCPPort + 1
@@ -1124,6 +1133,9 @@ func LoadLocalConfigJSON(raw []byte) (Config, error) {
 			return Config{}, err
 		}
 	}
+	if err := validateConfigPorts(cfg); err != nil {
+		return Config{}, err
+	}
 	if cfg.StrictMode {
 		cfg.SplitTunnel = false
 	}
@@ -1159,7 +1171,7 @@ func LoadLocalConfigJSON(raw []byte) (Config, error) {
 		cfg.QUICPort = cfg.TCPPort
 	}
 	if cfg.RTCPort == 0 {
-		if cfg.TCPPort == DefaultTCPPort {
+		if cfg.TCPPort == DefaultTCPPort || cfg.TCPPort >= 65535 {
 			cfg.RTCPort = 8444
 		} else {
 			cfg.RTCPort = cfg.TCPPort + 1
@@ -1438,11 +1450,43 @@ func validateTestOnlyInsecureFlags(cfg Config) error {
 	return nil
 }
 
+// validateConfigPorts enforces valid 1..65535 port bounds (0 = default/unset) across top-level
+// Config fields and every EndpointConfig entry (R2-NC-31).
+func validateConfigPorts(cfg Config) error {
+	if cfg.TCPPort != 0 && (cfg.TCPPort < 1 || cfg.TCPPort > 65535) {
+		return fmt.Errorf("invalid tcp_port %d: must be in 1..65535", cfg.TCPPort)
+	}
+	if cfg.QUICPort != 0 && (cfg.QUICPort < 1 || cfg.QUICPort > 65535) {
+		return fmt.Errorf("invalid quic_port %d: must be in 1..65535", cfg.QUICPort)
+	}
+	if cfg.RTCPort != 0 && (cfg.RTCPort < 1 || cfg.RTCPort > 65535) {
+		return fmt.Errorf("invalid rtc_port %d: must be in 1..65535", cfg.RTCPort)
+	}
+	if cfg.UDPSidecarPort != 0 && (cfg.UDPSidecarPort < 1 || cfg.UDPSidecarPort > 65535) {
+		return fmt.Errorf("invalid udp_sidecar_port %d: must be in 1..65535", cfg.UDPSidecarPort)
+	}
+	for i, ep := range cfg.Endpoints {
+		if ep.TCPPort != 0 && (ep.TCPPort < 1 || ep.TCPPort > 65535) {
+			return fmt.Errorf("endpoints[%d]: invalid tcp_port %d: must be in 1..65535", i, ep.TCPPort)
+		}
+		if ep.UDPPort != 0 && (ep.UDPPort < 1 || ep.UDPPort > 65535) {
+			return fmt.Errorf("endpoints[%d]: invalid udp_port %d: must be in 1..65535", i, ep.UDPPort)
+		}
+	}
+	return nil
+}
+
 // validateAllEndpoints validates pins, ShortID, Bridge exit credentials, and PSK entropy
 // across all Endpoints[0..N] (CO-03). When requireProdPSK is false, loopback endpoints skip PSK entropy checks.
 func validateAllEndpoints(cfg Config, requireProdPSK bool) error {
-	primaryPinned := strings.TrimSpace(cfg.ServerStaticPub) != ""
-	for i, ep := range cfg.NormalizedEndpoints() {
+	eps := cfg.NormalizedEndpoints()
+	// CO-03: Detect primary pinning from top-level fields OR Endpoints[0], covering BOTH
+	// ServerStaticPub and ServerCertPin-only profiles so secondary endpoints cannot downgrade.
+	primaryPubPinned := strings.TrimSpace(cfg.ServerStaticPub) != "" ||
+		(len(eps) > 0 && strings.TrimSpace(eps[0].ServerStaticPub) != "")
+	primaryCertPinned := strings.TrimSpace(cfg.ServerCertPin) != "" ||
+		(len(eps) > 0 && strings.TrimSpace(eps[0].ServerCertPin) != "")
+	for i, ep := range eps {
 		epCfg := cfg.ConfigForEndpoint(ep)
 		if _, _, err := validateServerPins(epCfg); err != nil {
 			return fmt.Errorf("endpoint[%d] (%s): %w", i, ep.Name, err)
@@ -1479,8 +1523,18 @@ func validateAllEndpoints(cfg Config, requireProdPSK bool) error {
 					return fmt.Errorf("endpoint[%d] (%s) exit_psk: %w", i, ep.Name, err)
 				}
 			}
-		} else if primaryPinned && strings.TrimSpace(epCfg.ServerStaticPub) == "" {
-			return fmt.Errorf("endpoint[%d] (%s): cannot downgrade pinned profile to unpinned endpoint", i, ep.Name)
+		} else {
+			if primaryPubPinned && strings.TrimSpace(epCfg.ServerStaticPub) == "" {
+				return fmt.Errorf("endpoint[%d] (%s): cannot downgrade pinned profile to unpinned endpoint", i, ep.Name)
+			}
+			if primaryCertPinned {
+				if tier == TierDirect && strings.TrimSpace(epCfg.ServerCertPin) == "" {
+					return fmt.Errorf("endpoint[%d] (%s): cannot downgrade cert-pinned profile to unpinned direct endpoint", i, ep.Name)
+				}
+				if tier != TierDirect && strings.TrimSpace(epCfg.ServerCertPin) == "" && strings.TrimSpace(epCfg.ServerStaticPub) == "" {
+					return fmt.Errorf("endpoint[%d] (%s): cannot downgrade cert-pinned profile to unpinned endpoint", i, ep.Name)
+				}
+			}
 		}
 	}
 	return nil
@@ -1488,7 +1542,7 @@ func validateAllEndpoints(cfg Config, requireProdPSK bool) error {
 
 // ValidateConfig strictly validates connection parameters, PSK entropy (M-01),
 // ServerStaticPub/ServerCertPin formatting (M-18), ShortID syntax, TR-11 test flags,
-// CO-01 split-tunnel rules, and CO-03 multi-endpoint invariants.
+// CO-01 split-tunnel rules, R2-NC-31 port bounds, and CO-03 multi-endpoint invariants.
 func ValidateConfig(cfg Config) error {
 	if err := validateTestOnlyInsecureFlags(cfg); err != nil {
 		return err
@@ -1498,15 +1552,15 @@ func ValidateConfig(cfg Config) error {
 			return err
 		}
 	}
+	if err := validateConfigPorts(cfg); err != nil {
+		return err
+	}
 	if cfg.Carrier == CarrierMail {
 		if err := cfg.MailCarrierConfig().Validate(); err != nil {
 			return err
 		}
 	} else if strings.TrimSpace(cfg.ServerHost) == "" {
 		return errors.New("missing server host")
-	}
-	if cfg.TCPPort != 0 && (cfg.TCPPort < 1 || cfg.TCPPort > 65535) {
-		return fmt.Errorf("invalid tcp_port %d", cfg.TCPPort)
 	}
 	if err := ValidatePSK(cfg.PSK); err != nil {
 		return err

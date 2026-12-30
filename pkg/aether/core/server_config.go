@@ -11,6 +11,7 @@ import (
 	"log"
 	"net"
 	"strings"
+	"sync/atomic"
 
 	"proto-lab/pkg/aether/diag"
 	"proto-lab/pkg/aether/helix_crypto"
@@ -189,6 +190,20 @@ func prepareServerBootstrap(cfg ServerConfig) (*serverBootstrap, error) {
 		rec.Close()
 		return nil, fmt.Errorf("disable_legacy_psk requires UserStore or UsersFile")
 	}
+	// R2-CR-05 / R2N-CO-01: Wire per-user data-plane traffic accounting into ProxyOptions so
+	// TCP, UDP relay, cmdDATAGRAM, and UDP-Sidecar BulkStream traffic enforces TrafficLimit quotas!
+	if userStore != nil {
+		var reapInFlight atomic.Bool
+		proxyOpts.RecordTraffic = func(uid [8]byte, txBytes, rxBytes int64) {
+			userStore.RecordTraffic(uid, txBytes, rxBytes)
+			if srvCtx.Err() == nil && !userStore.IsUserActive(uid) && reapInFlight.CompareAndSwap(false, true) {
+				go func() {
+					defer reapInFlight.Store(false)
+					userStore.ReapExpired()
+				}()
+			}
+		}
+	}
 	legacyPSK := strings.TrimSpace(cfg.PSK)
 	if cfg.DisableLegacyPSK {
 		legacyPSK = ""
@@ -198,6 +213,32 @@ func prepareServerBootstrap(cfg ServerConfig) (*serverBootstrap, error) {
 	adminPSK := strings.TrimSpace(cfg.AdminPSK)
 	if adminPSK == "" && !cfg.DisableLegacyPSK {
 		adminPSK = legacyPSK
+	}
+	// R2-NC-30: Enforce minimum 128-bit PSK entropy server-side for all configured non-empty PSKs in production.
+	if !cfg.AllowPrivateForTest {
+		failPSK := func(label string, err error) (*serverBootstrap, error) {
+			srvCancel()
+			if ownsUserStore && userStore != nil {
+				_ = userStore.Close()
+			}
+			rec.Close()
+			return nil, fmt.Errorf("invalid server %s: %w", label, err)
+		}
+		if legacyPSK != "" {
+			if err := ValidatePSK(legacyPSK); err != nil {
+				return failPSK("psk", err)
+			}
+		}
+		if adminPSK != "" {
+			if err := ValidatePSK(adminPSK); err != nil {
+				return failPSK("admin_psk", err)
+			}
+		}
+		if brPSK := strings.TrimSpace(cfg.BridgeRelayPSK); brPSK != "" {
+			if err := ValidatePSK(brPSK); err != nil {
+				return failPSK("bridge_relay_psk", err)
+			}
+		}
 	}
 
 	// R4 (ePrint 2026/1926 + PQLint ePrint 2026/3182): Epoch-rotated ML-KEM-768 anonymity key ring.

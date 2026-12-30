@@ -33,8 +33,10 @@ var AllowPrivateForTest atomic.Bool
 // ProxyOptions configures server-side proxy handling.
 type ProxyOptions struct {
 	AllowPrivateForTest bool
-	Context             context.Context // Optional cancellation context (e.g. Server shutdown context)
-	SessionKey          string          // Optional per-session key for per-session resource limits
+	Context             context.Context                                // Optional cancellation context (e.g. Server shutdown context)
+	SessionKey          string                                         // Optional per-session key for per-session resource limits
+	UserID              [8]byte                                        // Optional authenticated user ID (e.g. for UDP-Sidecar BulkStream)
+	RecordTraffic       func(uid [8]byte, txBytes, rxBytes int64)      // R2-CR-05: Per-user data-plane traffic accounting hook
 }
 
 // Global and per-user server-side CmdConnectTCP concurrency caps & idle timeout (M-09 / CO-04).
@@ -56,14 +58,24 @@ var serverTCPConnects = &serverTCPConnectTracker{
 	perTenant: make(map[string]int64, 64),
 }
 
+func proxyUserID(stream io.ReadWriteCloser, opts ProxyOptions) ([8]byte, bool) {
+	if opts.UserID != ([8]byte{}) {
+		return opts.UserID, true
+	}
+	if up, ok := stream.(interface{ UserID() ([8]byte, bool) }); ok {
+		if uid, has := up.UserID(); has && uid != ([8]byte{}) {
+			return uid, true
+		}
+	}
+	return [8]byte{}, false
+}
+
 func proxyTenantKey(stream io.ReadWriteCloser, carrier string, opts ProxyOptions) string {
 	if opts.SessionKey != "" {
 		return opts.SessionKey
 	}
-	if up, ok := stream.(interface{ UserID() ([8]byte, bool) }); ok {
-		if uid, has := up.UserID(); has && uid != ([8]byte{}) {
-			return "user:" + hex.EncodeToString(uid[:])
-		}
+	if uid, has := proxyUserID(stream, opts); has {
+		return "user:" + hex.EncodeToString(uid[:])
 	}
 	if sp, ok := stream.(interface{ SessionID() string }); ok {
 		if id := sp.SessionID(); id != "" {
@@ -75,9 +87,17 @@ func proxyTenantKey(stream io.ReadWriteCloser, carrier string, opts ProxyOptions
 			if host, _, err := net.SplitHostPort(addr.String()); err == nil && host != "" {
 				return "peer:" + host
 			}
+			if s := strings.TrimSpace(addr.String()); s != "" && s != "<nil>" {
+				return "peer:" + s
+			}
 		}
 	}
-	return ""
+	// R2-NC-35: Never return an empty tenant key for server proxy streams so legacy carriers
+	// without UserID/SessionID/RemoteAddr still enforce the 256 per-tenant TCP connect cap.
+	if c := strings.TrimSpace(carrier); c != "" {
+		return "legacy:" + c
+	}
+	return "legacy:unknown"
 }
 
 func tryAcquireServerTCPConnectFor(tenantKey string) (func(), bool) {
@@ -345,6 +365,14 @@ func HandleServerStreamFullWithOptions(stream io.ReadWriteCloser, carrier string
 	if rec != nil {
 		rec.Record(diag.Event{Carrier: carrier, Kind: "stream_open"})
 	}
+	var onTraffic func(txDelta, rxDelta int64)
+	if opts.RecordTraffic != nil {
+		if uid, hasUID := proxyUserID(stream, opts); hasUID {
+			onTraffic = func(txDelta, rxDelta int64) {
+				opts.RecordTraffic(uid, txDelta, rxDelta)
+			}
+		}
+	}
 	// Module 6: 0-RTT Helix-Conflux SYN_CONNECT fast path (target embedded directly in cmdSYN!).
 	// Eliminates 1 full RTT (~155ms) AND eliminates the 3-packet 119->140->120 eTLS prelude!
 	if zt, ok := stream.(interface{ ZeroRTTTarget() string }); ok {
@@ -368,10 +396,12 @@ func HandleServerStreamFullWithOptions(stream io.ReadWriteCloser, carrier string
 			if err != nil {
 				if rec != nil {
 					errClass := "upstream_dial_err"
+					errMsg := "0-rtt remote dial failed: " + diag.SanitizeError(err)
 					if errors.Is(err, ErrSSRFBlocked) {
 						errClass = "ssrf_blocked"
+						errMsg = "0-rtt remote dial failed: " + ErrSSRFBlocked.Error()
 					}
-					rec.Record(diag.Event{Level: "warn", Carrier: carrier, Kind: "stream_err", Target: target, ErrClass: errClass, Error: "0-rtt remote dial failed: " + err.Error(), DurationMs: dialMs})
+					rec.Record(diag.Event{Level: "warn", Carrier: carrier, Kind: "stream_err", Target: target, ErrClass: errClass, Error: errMsg, DurationMs: dialMs})
 					rec.Record(diag.Event{Carrier: carrier, Kind: "stream_done"})
 				}
 				return
@@ -380,7 +410,7 @@ func HandleServerStreamFullWithOptions(stream io.ReadWriteCloser, carrier string
 			if rec != nil {
 				rec.Record(diag.Event{Carrier: carrier, Kind: "stream_ok", Target: target, DurationMs: dialMs})
 			}
-			tx, rx, ttfbMs, errUp, errDown := pipeBidirectionalStatsContextWithIdle(parentCtx, stream, remote, nil, nil, serverTCPTunnelIdleTimeout)
+			tx, rx, ttfbMs, errUp, errDown := pipeBidirectionalStatsContextWithIdleAndTraffic(parentCtx, stream, remote, nil, nil, serverTCPTunnelIdleTimeout, onTraffic)
 			if rec != nil {
 				if ttfbMs > 0 {
 					rec.Record(diag.Event{Carrier: carrier, Kind: "ttfb", Target: target, DurationMs: ttfbMs})
@@ -388,13 +418,13 @@ func HandleServerStreamFullWithOptions(stream io.ReadWriteCloser, carrier string
 				lvl := "info"
 				errStr := ""
 				if errUp != nil {
-					errStr = "up:" + errUp.Error()
+					errStr = "up:" + diag.SanitizeError(errUp)
 				}
 				if errDown != nil {
 					if errStr != "" {
 						errStr += "; "
 					}
-					errStr += "down:" + errDown.Error()
+					errStr += "down:" + diag.SanitizeError(errDown)
 				}
 				if rx == 0 && tx > 0 {
 					lvl = "warn"
@@ -514,11 +544,13 @@ func HandleServerStreamFullWithOptions(stream io.ReadWriteCloser, carrier string
 		if err != nil {
 			if rec != nil {
 				errClass := "upstream_dial_err"
+				errMsg := "remote dial failed: " + diag.SanitizeError(err)
 				if errors.Is(err, ErrSSRFBlocked) {
 					errClass = "ssrf_blocked"
+					errMsg = "remote dial failed: " + ErrSSRFBlocked.Error()
 				}
-				rec.Record(diag.Event{Level: "warn", Carrier: carrier, Kind: "stream_err", Target: target, ErrClass: errClass, Error: "remote dial failed: " + err.Error(), DurationMs: dialMs})
-				rec.Record(diag.Event{Level: "warn", Carrier: "proxy", Kind: "stream_err", Target: target, ErrClass: errClass, Error: "remote dial failed: " + err.Error(), DurationMs: dialMs})
+				rec.Record(diag.Event{Level: "warn", Carrier: carrier, Kind: "stream_err", Target: target, ErrClass: errClass, Error: errMsg, DurationMs: dialMs})
+				rec.Record(diag.Event{Level: "warn", Carrier: "proxy", Kind: "stream_err", Target: target, ErrClass: errClass, Error: errMsg, DurationMs: dialMs})
 				rec.Record(diag.Event{Carrier: carrier, Kind: "stream_done"})
 			}
 			_, _ = stream.Write([]byte{0x01})
@@ -527,7 +559,7 @@ func HandleServerStreamFullWithOptions(stream io.ReadWriteCloser, carrier string
 		defer remote.Close()
 		if _, err := stream.Write([]byte{0x00}); err != nil {
 			if rec != nil {
-				rec.Record(diag.Event{Level: "warn", Carrier: carrier, Kind: "stream_err", Target: target, Error: "write connect ok: " + err.Error()})
+				rec.Record(diag.Event{Level: "warn", Carrier: carrier, Kind: "stream_err", Target: target, Error: "write connect ok: " + diag.SanitizeError(err)})
 				rec.Record(diag.Event{Carrier: carrier, Kind: "stream_done"})
 			}
 			return
@@ -535,7 +567,7 @@ func HandleServerStreamFullWithOptions(stream io.ReadWriteCloser, carrier string
 		if rec != nil {
 			rec.Record(diag.Event{Carrier: carrier, Kind: "stream_ok", Target: target, DurationMs: dialMs})
 		}
-		tx, rx, ttfbMs, errUp, errDown := pipeBidirectionalStatsContextWithIdle(parentCtx, stream, remote, nil, nil, serverTCPTunnelIdleTimeout)
+		tx, rx, ttfbMs, errUp, errDown := pipeBidirectionalStatsContextWithIdleAndTraffic(parentCtx, stream, remote, nil, nil, serverTCPTunnelIdleTimeout, onTraffic)
 		if rec != nil {
 			if ttfbMs > 0 {
 				rec.Record(diag.Event{Carrier: carrier, Kind: "ttfb", Target: target, DurationMs: ttfbMs})
@@ -543,13 +575,13 @@ func HandleServerStreamFullWithOptions(stream io.ReadWriteCloser, carrier string
 			lvl := "info"
 			errStr := ""
 			if errUp != nil {
-				errStr = "up:" + errUp.Error()
+				errStr = "up:" + diag.SanitizeError(errUp)
 			}
 			if errDown != nil {
 				if errStr != "" {
 					errStr += "; "
 				}
-				errStr += "down:" + errDown.Error()
+				errStr += "down:" + diag.SanitizeError(errDown)
 			}
 			if rx == 0 && tx > 0 {
 				lvl = "warn"
@@ -613,6 +645,10 @@ func pipeBidirectionalStatsContext(ctx context.Context, a, b io.ReadWriteCloser,
 
 // pipeBidirectionalStatsContextWithIdle splices a <-> b with an optional bidirectional idle timeout (CO-04).
 func pipeBidirectionalStatsContextWithIdle(ctx context.Context, a, b io.ReadWriteCloser, txCounter, rxCounter *atomic.Int64, idleTimeout time.Duration) (tx, rx int64, ttfbMs float64, errAB, errBA error) {
+	return pipeBidirectionalStatsContextWithIdleAndTraffic(ctx, a, b, txCounter, rxCounter, idleTimeout, nil)
+}
+
+func pipeBidirectionalStatsContextWithIdleAndTraffic(ctx context.Context, a, b io.ReadWriteCloser, txCounter, rxCounter *atomic.Int64, idleTimeout time.Duration, onTraffic func(txDelta, rxDelta int64)) (tx, rx int64, ttfbMs float64, errAB, errBA error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -740,6 +776,9 @@ func pipeBidirectionalStatsContextWithIdle(ctx context.Context, a, b io.ReadWrit
 				if txCounter != nil && nw > 0 {
 					txCounter.Add(int64(nw))
 				}
+				if onTraffic != nil && nw > 0 {
+					onTraffic(int64(nw), 0)
+				}
 				if werr != nil {
 					errAB = werr
 					break
@@ -805,6 +844,9 @@ func pipeBidirectionalStatsContextWithIdle(ctx context.Context, a, b io.ReadWrit
 				total += int64(nw)
 				if rxCounter != nil && nw > 0 {
 					rxCounter.Add(int64(nw))
+				}
+				if onTraffic != nil && nw > 0 {
+					onTraffic(0, int64(nw))
 				}
 				if werr != nil {
 					errBA = werr
@@ -876,12 +918,15 @@ func isLocalProxyTargetBlocked(target string, listenerAddr net.Addr) (bool, stri
 	if perr != nil || port < 1 || port > 65535 {
 		return true, "invalid port"
 	}
-	cleanHost := strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
+	cleanHost := strings.TrimRight(strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]")), ".")
+	if cleanHost == "" {
+		return true, "invalid target"
+	}
 	ip, ipErr := netip.ParseAddr(cleanHost)
 	isLoopOrUnspec := cleanHost == "localhost" || strings.HasSuffix(cleanHost, ".localhost")
 	if ipErr == nil {
 		u := ip.WithZone("").Unmap()
-		if u.IsLoopback() || u.IsUnspecified() {
+		if u.IsLoopback() || u.IsUnspecified() || (u.Is4() && u.As4()[0] == 0) {
 			isLoopOrUnspec = true
 		}
 	}

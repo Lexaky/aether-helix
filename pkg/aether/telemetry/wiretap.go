@@ -20,6 +20,10 @@ const (
 	maxAlertEntries    = 8
 	maxServerFlightRec = 16
 	maxPostCFRects     = 16
+	maxALPNEntries     = 8  // R2-NC-33: cap ClientHello ALPN list length
+	maxALPNLen         = 32 // R2-NC-33: cap individual ALPN entry length
+	maxKeyShareGroups  = 8  // R2-NC-33: cap ClientHello key_share groups
+	maxHSRecordLens    = 32 // R2-NC-33: cap recorded ClientHello fragment lengths
 )
 
 // TapOptions configures one raw-TCP TLS wire-tap wrapper.
@@ -153,6 +157,23 @@ func (t *TapConn) FlowID() string {
 	return t.flowID
 }
 
+// Suppress marks this tapped flow as suppressed (e.g. rate-limited unauthenticated fallback probe)
+// so no FlowRecord or flow_close_summary is emitted and capture buffers are freed immediately (CO-10).
+func (t *TapConn) Suppress() {
+	if t == nil {
+		return
+	}
+	t.suppressed.Store(true)
+	t.captureDone.Store(true)
+	t.mu.Lock()
+	t.releaseScratchLocked()
+	t.records = nil
+	t.alerts = nil
+	t.sfAppLens = nil
+	t.postCFAppLensS2C = nil
+	t.mu.Unlock()
+}
+
 // UpdateMeta updates flow metadata safely (e.g., when VPS classifies a connection after ClientHello).
 func (t *TapConn) UpdateMeta(fn func(*FlowMeta)) {
 	if t == nil || fn == nil {
@@ -251,20 +272,21 @@ func (t *TapConn) recordDirErr(dir string, err error) {
 	isTimeout := errors.As(err, &ne) && ne.Timeout()
 
 	nowUs := time.Since(t.startTime).Microseconds()
+	sanitizedErr := diag.SanitizeError(err)
 	t.mu.Lock()
 	if dir == "c2s" {
 		if t.closeInfo.C2SEOFUs == 0 {
 			t.closeInfo.C2SEOFUs = nowUs
 		}
 		if t.closeInfo.C2SErr == "" && (!isTimeout || !errors.Is(err, io.EOF)) {
-			t.closeInfo.C2SErr = err.Error()
+			t.closeInfo.C2SErr = sanitizedErr
 		}
 	} else {
 		if t.closeInfo.S2CEOFUs == 0 {
 			t.closeInfo.S2CEOFUs = nowUs
 		}
 		if t.closeInfo.S2CErr == "" && (!isTimeout || !errors.Is(err, io.EOF)) {
-			t.closeInfo.S2CErr = err.Error()
+			t.closeInfo.S2CErr = sanitizedErr
 		}
 	}
 	if t.closeInfo.ErrClass == "" && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
@@ -408,11 +430,13 @@ func (t *TapConn) finishRecordLocked(dir string, dp *dirParser, nowUs int64) (hi
 				t.timing.CHFirstUs = dp.curStartUs
 			}
 			if !dp.hsDone {
-				if dp.lastHSRecUs > 0 {
+				if dp.lastHSRecUs > 0 && len(dp.hsInterRecUs) < maxHSRecordLens {
 					dp.hsInterRecUs = append(dp.hsInterRecUs, dp.curStartUs-dp.lastHSRecUs)
 				}
 				dp.lastHSRecUs = dp.curStartUs
-				dp.hsRecLens = append(dp.hsRecLens, dp.curLen)
+				if len(dp.hsRecLens) < maxHSRecordLens {
+					dp.hsRecLens = append(dp.hsRecLens, dp.curLen)
+				}
 				if ch := tryParseClientHelloSummary(dp.hsAccum, dp.hsRecLens, dp.hsInterRecUs, t.opts.KeepSNI); ch != nil {
 					t.chSummary = ch
 					t.timing.CHCompleteUs = nowUs
@@ -641,6 +665,24 @@ func sanitizeSNI(raw string) string {
 	return b.String()
 }
 
+// sanitizeALPN clamps an ALPN protocol identifier to <=maxALPNLen printable ASCII bytes (0x21..0x7e) (R2-NC-33).
+func sanitizeALPN(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	if len(raw) > maxALPNLen {
+		raw = raw[:maxALPNLen]
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, c := range raw {
+		if c >= 0x21 && c <= 0x7e {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
 // tryParseClientHelloSummary extracts safe structural metadata from a reassembled ClientHello.
 // Returns nil until the full handshake length is buffered. Never copies SessionID or Random!
 func tryParseClientHelloSummary(hs []byte, recLens []int, interUs []int64, keepSNI bool) *ClientHelloSummary {
@@ -717,13 +759,15 @@ func tryParseClientHelloSummary(hs []byte, recLens []int, interUs []int64, keepS
 				listLen := int(binary.BigEndian.Uint16(extData[:2]))
 				p := 2
 				lim := min(2+listLen, len(extData))
-				for p < lim {
+				for p < lim && len(sum.ALPN) < maxALPNEntries {
 					l := int(extData[p])
 					p++
 					if l == 0 || p+l > lim {
 						break
 					}
-					sum.ALPN = append(sum.ALPN, string(extData[p:p+l]))
+					if clean := sanitizeALPN(extData[p : p+l]); clean != "" {
+						sum.ALPN = append(sum.ALPN, clean)
+					}
 					p += l
 				}
 			}
@@ -734,7 +778,7 @@ func tryParseClientHelloSummary(hs []byte, recLens []int, interUs []int64, keepS
 				ksLen := int(binary.BigEndian.Uint16(extData[:2]))
 				p := 2
 				lim := min(2+ksLen, len(extData))
-				for p+4 <= lim {
+				for p+4 <= lim && len(sum.KeyShareGroups) < maxKeyShareGroups {
 					g := binary.BigEndian.Uint16(extData[p : p+2])
 					kl := int(binary.BigEndian.Uint16(extData[p+2 : p+4]))
 					p += 4 + kl
