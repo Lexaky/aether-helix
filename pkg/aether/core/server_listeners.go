@@ -776,6 +776,12 @@ func startServerListeners(boot *serverBootstrap, srvRef *atomic.Pointer[Server])
 	}
 
 	for _, mcfg := range mailCfgs {
+		if !cfg.AllowPrivateForTest {
+			// Production startup MUST NEVER block binding :443/tcp Reality on slow IMAP DNS/TLS/CA-store I/O.
+			// Hand all configured Mail-Drafts accounts directly to the background starter loop (0s initial attempt).
+			mailRetryCfgs = append(mailRetryCfgs, mcfg)
+			continue
+		}
 		provTag := mcfg.Provider
 		onMailStream := func(st io.ReadWriteCloser) {
 			rec.Record(diag.Event{Carrier: "mail", Kind: "session_ok", Detail: map[string]any{"via": "mail", "provider": provTag}})
@@ -785,15 +791,10 @@ func startServerListeners(boot *serverBootstrap, srvRef *atomic.Pointer[Server])
 		}
 		ms, merr := mail_carrier.StartServer(srvCtx, mcfg, onMailStream)
 		if merr != nil {
-			if cfg.AllowPrivateForTest {
-				cleanupListeners()
-				return nil, fmt.Errorf("start mail carrier (%s): %w", mcfg.Username, merr)
-			}
-			log.Printf("[Aether-Mail:%s] initial IMAP connect failed (%v); retrying in background while :%d Reality stays active", mcfg.Provider, merr, cfg.TCPPort)
-			mailRetryCfgs = append(mailRetryCfgs, mcfg)
-		} else {
-			mailSrvs = append(mailSrvs, ms)
+			cleanupListeners()
+			return nil, fmt.Errorf("start mail carrier (%s): %w", mcfg.Username, merr)
 		}
+		mailSrvs = append(mailSrvs, ms)
 	}
 
 	mux.Handle("/", rootCoverHandler)

@@ -194,8 +194,8 @@ let RealityClient(spub: G) =
     let sid_enc = aead_enc(auth_key, ch_rand, shortId, ch_aad) in
     event ClientRealityHello(ks_pub, ch_rand);
     out(c, (ks_pub, ch_rand, sid_enc)) |
-    (* CR-13: Under post-handshake CRQC HNDL (phase 1), ephemeral X25519 scalar e_c leaks. *)
-    (phase 1; event QuantumBreak(); out(c, e_c)).
+    (* CR-13: Under post-handshake CRQC HNDL (phase 1), classical Reality ECDH shared secret leaks. *)
+    (phase 1; out(c, ss_auth)).
 
 let RealityServer() =
     in(c, (ks_pub: G, ch_rand: nonce, sid_enc: bitstring));
@@ -211,8 +211,8 @@ let HelixClient(spub: G, cb: bitstring, pq: pq_flag) =
     new sess_id: sid_t;
     let cliPub = exp(g, cliX) in
     let ssES = exp(spub, cliX) in
-    (* CR-13: Under post-handshake CRQC HNDL (phase 1), ephemeral X25519 scalar cliX leaks alongside psk+skS. *)
-    (phase 1; event QuantumBreak(); out(c, cliX)) | (
+    (* CR-13: Under post-handshake CRQC HNDL (phase 1), classical X25519 shared secret ssES leaks alongside psk+skS. *)
+    (phase 1; out(c, ssES)) | (
     if pq = pq_true then (
         (* ---- HLC9-Compact Canonical path (strictly gated on pq = pq_true, M-06) ---- *)
         event ClientStartHS(mode_hlc9, pq_true, cb, n2b(cliNonce));
@@ -300,7 +300,7 @@ let HelixServer(spub: G, cb: bitstring, pq: pq_flag) =
                 let resSec = b3_2(k2b(master), dom_resume, th) in
                 let confirm = b3_4(k2b(master), dom_cmt4, k2b(kc2s), k2b(ks2c), th) in
                 event ServerAcceptHS(mode_hlc9, pq_true, th, kc2s, ks2c, cb);
-                (phase 1; event QuantumBreak(); out(c, srvX)) | (
+                (phase 1; out(c, ssEE); out(c, ssES)) | (
                 out(c, (srvNonce, srvPub, confirm));
                 in(c, (sess_id: sid_t, attachNonce: nonce, gotAttachTag: key));
                 let wantAttachTag = b3_4(k2b(master), dom_attach, s2b(sess_id), n2b(attachNonce), cb) in
@@ -342,7 +342,7 @@ let HelixServer(spub: G, cb: bitstring, pq: pq_flag) =
             let ks2c = b3_2(k2b(master), dom_s2c, th) in
             let confirm = b3_4(k2b(master), dom_cmt4, k2b(kc2s), k2b(ks2c), th) in
             event ServerAcceptHS(mode_hlx9, pq, th, kc2s, ks2c, cb);
-            (phase 1; event QuantumBreak(); out(c, srvX)) |
+            (phase 1; out(c, ssEE); out(c, ssES)) |
             out(c, (srvNonce, srvPub, ctPQ, confirm))
         )
     ).

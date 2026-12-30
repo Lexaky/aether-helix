@@ -127,21 +127,25 @@ func startServerBackgroundLoops(srv *Server, boot *serverBootstrap, ls *serverLi
 			onMailStream := func(st io.ReadWriteCloser) {
 				rec.Record(diag.Event{Carrier: "mail", Kind: "session_ok", Detail: map[string]any{"via": "mail", "provider": provTag}})
 				if err := helixReg.HandleCarrierLeg(st, "mail"); err != nil {
-					rec.Record(diag.Event{Level: "warn", Carrier: "mail", Kind: "session_err", Error: err.Error(), Detail: map[string]any{"via": "mail", "provider": provTag}})
+					rec.Record(diag.Event{Level: "warn", Carrier: "mail", Kind: "session_err", Error: diag.SanitizeError(err), Detail: map[string]any{"via": "mail", "provider": provTag}})
 				}
 			}
 			backoff := 5 * time.Second
+			firstAttempt := true
 			for ctx.Err() == nil {
-				t := time.NewTimer(backoff)
-				select {
-				case <-ctx.Done():
-					t.Stop()
-					return
-				case <-t.C:
+				if !firstAttempt {
+					t := time.NewTimer(backoff)
+					select {
+					case <-ctx.Done():
+						t.Stop()
+						return
+					case <-t.C:
+					}
 				}
+				firstAttempt = false
 				ms, merr := mail_carrier.StartServer(ctx, mcfg, onMailStream)
 				if merr != nil {
-					log.Printf("[Aether-Mail:%s] reconnect retry failed (%v); next retry in %s", mcfg.Provider, merr, backoff)
+					log.Printf("[Aether-Mail:%s] IMAP connect failed (%v); retrying in %s while :%d Reality stays active", mcfg.Provider, merr, backoff, boot.cfg.TCPPort)
 					backoff = min(backoff*2, 60*time.Second)
 					continue
 				}

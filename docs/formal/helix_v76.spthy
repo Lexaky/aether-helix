@@ -64,11 +64,14 @@ rule Corrupt_SkS:
 
 /* ---- 2. Outer Reality v7.6: ECDH-Bound SessionID & AuthedCert (M-01 / Lemma 7) ---- */
 rule Reality_Client_Hello:
+    let
+        ss_real = spub^~e_c
+    in
     [ !SrvStaticKey(~skS, spub), !ShortID(~shortId), Fr(~e_c), Fr(~ch_rand), Fr(~ts) ]
   --[ ClientRealityHello('g'^~e_c, ~ch_rand) ]->
-    [ RealityEphem(~e_c),
+    [ RealityDHSecret(ss_real),
       Out(<'g'^~e_c, ~ch_rand,
-           aead_enc(kdf(spub^~e_c, ~ch_rand), ~ch_rand,
+           aead_enc(kdf(ss_real, ~ch_rand), ~ch_rand,
                     <'v76', ~ts, ~shortId>, <'g'^~e_c, ~ch_rand>)>) ]
 
 rule Reality_Server_Verify_SID:
@@ -111,20 +114,15 @@ rule QuantumBreak_SrvStatic:
   --[ QuantumBreak(~qconn), RevealSkS(), Once('qbreak_sks') ]->
     [ Out(~skS) ]
 
-rule QuantumBreak_Ephem_Client:
-    [ ClientEphemX25519(conn, ~cliX) ]
+rule QuantumBreak_Session_DH:
+    [ SessionDHSecrets(conn, ssEE, ssES) ]
   --[ QuantumBreak(conn) ]->
-    [ Out(~cliX) ]
+    [ Out(<ssEE, ssES>) ]
 
-rule QuantumBreak_Ephem_Server:
-    [ ServerEphemX25519(conn, ~srvX) ]
-  --[ QuantumBreak(conn) ]->
-    [ Out(~srvX) ]
-
-rule QuantumBreak_Reality_Ephem:
-    [ RealityEphem(~e_c), Fr(~qconn) ]
+rule QuantumBreak_Reality_DH:
+    [ RealityDHSecret(ss_real), Fr(~qconn) ]
   --[ QuantumBreak(~qconn) ]->
-    [ Out(~e_c) ]
+    [ Out(ss_real) ]
 
 /* ---- 4A. HLC9-Compact Canonical (STRICTLY pq = '1', M-06 + PQLint) ---- */
 rule Client_HLC9_Init:
@@ -137,7 +135,6 @@ rule Client_HLC9_Init:
       Fr(~cliX), Fr(~cliNonce), Fr(~sid) ]
   --[ ClientInitHS('HLC9', '1', conn, cb, ~cliNonce) ]->
     [ ClientHLC9Wait(conn, cb, '1', ~cliX, ~cliNonce, ~sid, ssES, cliAuth, spub),
-      ClientEphemX25519(conn, ~cliX),
       Out(<'HLC9', ~cliNonce, cliPub, cliAuth>) ]
 
 rule Server_HLC9_Respond:
@@ -163,7 +160,7 @@ rule Server_HLC9_Respond:
       SessionKey('HLC9', '1', conn, k_s2c) ]->
     [ ServerLegState(~legS, 'ep0', k_c2s, k_s2c, master, resSec, chain0),
       !ServerSessionMaster(conn, cb, master),
-      ServerEphemX25519(conn, ~srvX),
+      SessionDHSecrets(conn, ssEE, ssES),
       Out(<~srvNonce, srvPub, confirm>) ]
 
 rule Client_HLC9_Confirm:
@@ -200,7 +197,6 @@ rule Client_HLX9_Init:
       Fr(~cliX), Fr(~dkPQ), Fr(~cliNonce), Fr(~sid) ]
   --[ ClientInitHS('HLX9', pq, conn, cb, ~cliNonce) ]->
     [ ClientHLX9Wait(conn, cb, pq, ~cliX, ~dkPQ, ~cliNonce, ~sid, ssES, cliAuth, spub),
-      ClientEphemX25519(conn, ~cliX),
       Out(<'HLX9', ~cliNonce, cliPub, ekPQ, cliAuth>) ]
 
 rule Server_HLX9_Respond:
@@ -227,7 +223,7 @@ rule Server_HLX9_Respond:
       ServerAcceptHS('HLX9', pq, th, k_c2s, k_s2c, cb) ]->
     [ ServerLegState(~legS, 'ep0', k_c2s, k_s2c, master, resSec, chain0),
       !ServerSessionMaster(conn, cb, master),
-      ServerEphemX25519(conn, ~srvX),
+      SessionDHSecrets(conn, ssEE, ssES),
       Out(<~srvNonce, srvPub, ctPQ, confirm>) ]
 
 rule Client_HLX9_Confirm:
