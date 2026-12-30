@@ -53,9 +53,10 @@ func TestR8TLSidentParityMatrix(t *testing.T) {
 	_, _ = rand.Read(seed)
 	cert, _ := GenerateParityCert("github.com", nil)
 	rl := NewListenerWithOptions(rlRaw, cert, "r8-leak-check-psk", donorAddr, nil, ListenerOptions{
-		ServerStaticSeed:    seed,
-		SkipInitialProbe:    true,
-		DisableTrafficProbe: true,
+		ServerStaticSeed:         seed,
+		SkipInitialProbe:         true,
+		DisableTrafficProbe:      true,
+		AllowPrivateDonorForTest: true,
 	})
 	go func() {
 		for {

@@ -115,6 +115,9 @@ func dialRealityMode(ctx context.Context, addr, sni, psk string, direct bool, he
 }
 
 func dialRealitySpec(ctx context.Context, addr, sni, psk string, direct bool, spec utls.ClientHelloSpec, opts DialOptions) (net.Conn, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	hsTimeout := opts.HandshakeTimeout
 	if hsTimeout <= 0 {
 		hsTimeout = 10 * time.Second

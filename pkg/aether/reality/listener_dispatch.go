@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"net/netip"
 	"proto-lab/pkg/aether/diag"
 	"strings"
 	"sync/atomic"
@@ -44,8 +45,10 @@ func (l *Listener) isClosing() bool {
 	}
 }
 
-func (l *Listener) recordFallbackRTT(ms float64) {
-	if ms <= 0 || ms > 5000 {
+// recordServerProbeTCPMs records TCP SYN/ACK RTT strictly from server-initiated
+// background donorPoolLoop dials (NEVER from unauthenticated client-paced fallback traffic, RL-01).
+func (l *Listener) recordServerProbeTCPMs(ms float64) {
+	if ms <= 0 || ms > 1000 {
 		return
 	}
 	for {
@@ -63,23 +66,26 @@ func (l *Listener) recordFallbackRTT(ms float64) {
 	}
 }
 
-func (l *Listener) loadFallbackEWMA() float64 {
+func (l *Listener) loadServerProbeTCPMs() float64 {
 	return math.Float64frombits(l.fallbackRTTBits.Load())
 }
 
 // computeEmulatedHandshakeDelay computes the donor-matched handshake latency to eliminate the
-// 62x auth-vs-fallback timing oracle (DPI-P0-2). Removes the old <=60ms skip bug and always
-// emulates the active donor's real RTT (live fallback EWMA or DonorTCPms+DonorTLSms) with
-// natural bell-shaped ±15% jitter minus already-elapsed local processing time.
+// 62x auth-vs-fallback timing oracle (DPI-P0-2). Strictly uses server-initiated donor probe
+// baselines (st.prof.DonorTLSms / DonorTCPms + server-initiated probe TCP EWMA) — never
+// unauthenticated client-paced fallback traffic (RL-01) — with natural bell-shaped ±15% jitter
+// minus already-elapsed local processing time.
 func (l *Listener) computeEmulatedHandshakeDelay(st *listenerState, elapsed time.Duration) time.Duration {
 	var baseMs float64
-	if ewma := l.loadFallbackEWMA(); ewma > 0 {
-		baseMs = ewma
-	} else if st != nil && st.prof != nil {
+	if st != nil && st.prof != nil {
 		if len(l.donorPool) > 0 {
 			baseMs = st.prof.DonorTLSms
 		} else {
-			baseMs = st.prof.DonorTCPms + st.prof.DonorTLSms
+			tcpMs := st.prof.DonorTCPms
+			if probeTCP := l.loadServerProbeTCPMs(); probeTCP > 0 {
+				tcpMs = probeTCP
+			}
+			baseMs = tcpMs + st.prof.DonorTLSms
 		}
 	}
 	if baseMs < 1.5 {
@@ -102,6 +108,93 @@ func (l *Listener) computeEmulatedHandshakeDelay(st *listenerState, elapsed time
 		return 0
 	}
 	return rem
+}
+
+// fallbackSubnetKey groups remote IPs by /24 (IPv4) or /56 (IPv6) so a single source
+// or local subnet cannot exhaust global fallbackSem (RL-07).
+func fallbackSubnetKey(ipStr string) string {
+	ipStr = strings.TrimSpace(ipStr)
+	if ipStr == "" {
+		return ""
+	}
+	addr, err := netip.ParseAddr(ipStr)
+	if err != nil {
+		return ipStr
+	}
+	addr = addr.Unmap()
+	if addr.Is4() {
+		return netip.PrefixFrom(addr, 24).Masked().String()
+	}
+	return netip.PrefixFrom(addr, 56).Masked().String()
+}
+
+func (l *Listener) acquirePerIPFallback(ip string) bool {
+	if l.maxFallbacksPerIP <= 0 {
+		return true
+	}
+	key := fallbackSubnetKey(ip)
+	if key == "" {
+		return true
+	}
+	l.fallbackIPMu.Lock()
+	defer l.fallbackIPMu.Unlock()
+	if l.fallbackIPCounts[key] >= l.maxFallbacksPerIP {
+		return false
+	}
+	l.fallbackIPCounts[key]++
+	return true
+}
+
+func (l *Listener) releasePerIPFallback(ip string) {
+	if l.maxFallbacksPerIP <= 0 {
+		return
+	}
+	key := fallbackSubnetKey(ip)
+	if key == "" {
+		return
+	}
+	l.fallbackIPMu.Lock()
+	if cur := l.fallbackIPCounts[key]; cur <= 1 {
+		delete(l.fallbackIPCounts, key)
+	} else {
+		l.fallbackIPCounts[key] = cur - 1
+	}
+	l.fallbackIPMu.Unlock()
+}
+
+// resolveFallbackDonor maps cliSNI strictly against configured DonorPool / DonorList /
+// ActiveDonor entries so active probes using alternate pool SNIs receive that exact donor's
+// certificate (RL-03), while arbitrary untrusted SNIs always fall back safely to ActiveDonor().
+func (l *Listener) resolveFallbackDonor(st *listenerState, cliSNI string) string {
+	target := strings.ToLower(strings.TrimSpace(cliSNI))
+	if target != "" && net.ParseIP(target) == nil {
+		if l.donors != nil {
+			if addr, ok := l.donors.LookupDonorForSNI(target); ok && addr != "" {
+				return addr
+			}
+		}
+		if st != nil {
+			if addr, ok := st.sniDonorMap[target]; ok && addr != "" {
+				return addr
+			}
+			for _, w := range st.sniDonorWildcards {
+				if matchSNIPattern(target, w.pattern) && w.addr != "" {
+					return w.addr
+				}
+			}
+		}
+	}
+	if st != nil && st.donorAddr != "" {
+		return st.donorAddr
+	}
+	return l.ActiveDonor()
+}
+
+func (l *Listener) firstByteSniffTimeout() time.Duration {
+	if l != nil && l.opts.FirstByteSniffTimeout > 0 {
+		return l.opts.FirstByteSniffTimeout
+	}
+	return defaultFirstByteSniffTimeout
 }
 
 func remoteIPKey(c net.Conn) string {
@@ -179,10 +272,18 @@ func (l *Listener) dispatchLoop() {
 // Non-TLS traffic (byte 0 != 0x16) splices at 0ms; trailing bytes inside or after the ClientHello
 // record fail strictly to Zero-Parse Fallback Splice so Go tls.Server never emits fast local alerts.
 func readClientHelloRecords(c net.Conn) (rawWire []byte, reassembledHS []byte, isClientHello bool) {
+	rawWire, reassembledHS, isClientHello, _ = readClientHelloRecordsWithTimeout(c, defaultFirstByteSniffTimeout)
+	return rawWire, reassembledHS, isClientHello
+}
+
+func readClientHelloRecordsWithTimeout(c net.Conn, firstByteTimeout time.Duration) (rawWire []byte, reassembledHS []byte, isClientHello bool, firstByteTimedOut bool) {
 	const (
 		maxRecords   = 4
 		maxTotalWire = 16384
 	)
+	if firstByteTimeout <= 0 {
+		firstByteTimeout = defaultFirstByteSniffTimeout
+	}
 	defer func() { _ = c.SetReadDeadline(time.Time{}) }()
 
 	bufPtr := sniffBufPool.Get().(*[]byte)
@@ -199,20 +300,20 @@ func readClientHelloRecords(c net.Conn) (rawWire []byte, reassembledHS []byte, i
 		// Parse as many complete TLS 0x16 records as have arrived so far.
 		for len(rawWire)-parsePos >= 1 {
 			if rawWire[parsePos] != 0x16 {
-				return rawWire, nil, false
+				return rawWire, nil, false, false
 			}
 			if len(rawWire)-parsePos >= 2 && rawWire[parsePos+1] != 0x03 {
-				return rawWire, nil, false
+				return rawWire, nil, false, false
 			}
 			if len(rawWire)-parsePos >= 3 && rawWire[parsePos+2] > 0x04 {
-				return rawWire, nil, false
+				return rawWire, nil, false, false
 			}
 			if len(rawWire)-parsePos < 5 {
 				break
 			}
 			recLen := int(binary.BigEndian.Uint16(rawWire[parsePos+3 : parsePos+5]))
 			if recLen <= 0 || parsePos+5+recLen > maxTotalWire {
-				return rawWire, nil, false
+				return rawWire, nil, false, false
 			}
 			if len(rawWire)-parsePos < 5+recLen {
 				break
@@ -224,11 +325,11 @@ func readClientHelloRecords(c net.Conn) (rawWire []byte, reassembledHS []byte, i
 
 			if hsTotalExpected == 0 && len(reassembledHS) >= 4 {
 				if reassembledHS[0] != 0x01 { // Not a ClientHello
-					return rawWire, nil, false
+					return rawWire, nil, false, false
 				}
 				hsLen := (int(reassembledHS[1]) << 16) | (int(reassembledHS[2]) << 8) | int(reassembledHS[3])
 				if hsLen <= 0 || hsLen > maxTotalWire {
-					return rawWire, nil, false
+					return rawWire, nil, false, false
 				}
 				hsTotalExpected = 4 + hsLen
 			}
@@ -236,22 +337,23 @@ func readClientHelloRecords(c net.Conn) (rawWire []byte, reassembledHS []byte, i
 				// M-08 / Code-F-03: Strictly require exact length with ZERO trailing bytes inside
 				// the ClientHello record or unparsed wire bytes after it!
 				if len(reassembledHS) != hsTotalExpected || parsePos != len(rawWire) {
-					return rawWire, nil, false
+					return rawWire, nil, false, false
 				}
-				return rawWire, reassembledHS, true
+				return rawWire, reassembledHS, true, false
 			}
 			if recCount >= maxRecords {
-				return rawWire, nil, false
+				return rawWire, nil, false, false
 			}
 		}
 
 		if len(rawWire) >= maxTotalWire {
-			return rawWire, nil, false
+			return rawWire, nil, false, false
 		}
 		now := time.Now()
 		var dl time.Time
-		if len(rawWire) == 0 {
-			dl = now.Add(defaultFirstByteSniffTimeout)
+		waitingFirstByte := len(rawWire) == 0
+		if waitingFirstByte {
+			dl = now.Add(firstByteTimeout)
 		} else {
 			dl = now.Add(chunkTimeout)
 			if dl.After(hardDeadline) {
@@ -259,7 +361,7 @@ func readClientHelloRecords(c net.Conn) (rawWire []byte, reassembledHS []byte, i
 			}
 		}
 		if !dl.After(now) {
-			return rawWire, nil, false
+			return rawWire, nil, false, waitingFirstByte
 		}
 		_ = c.SetReadDeadline(dl)
 		maxRead := maxTotalWire - len(rawWire)
@@ -275,11 +377,13 @@ func readClientHelloRecords(c net.Conn) (rawWire []byte, reassembledHS []byte, i
 			}
 			// Fast-fail immediately on non-TLS first byte (P08 slowloris HTTP 0ms splice!).
 			if rawWire[0] != 0x16 || (len(rawWire) >= 2 && rawWire[1] != 0x03) || (len(rawWire) >= 3 && rawWire[2] > 0x04) {
-				return rawWire, nil, false
+				return rawWire, nil, false, false
 			}
 		}
 		if err != nil {
-			return rawWire, nil, false
+			var ne net.Error
+			isTimeout := errors.As(err, &ne) && ne.Timeout()
+			return rawWire, nil, false, len(rawWire) == 0 && isTimeout
 		}
 	}
 }
@@ -298,22 +402,87 @@ func (l *Listener) LookupConnUser(c net.Conn) (userID [8]byte, userSecret string
 	return [8]byte{}, "", false
 }
 
-// ForgetConnUser releases the connection-scoped user metadata entry (called on http.StateClosed).
+// ForgetConnUser releases the connection-scoped user metadata entry (idempotent; also invoked
+// automatically from parityConn.Close() via sync.Once so callers without ConnState cannot leak, RL-10).
 func (l *Listener) ForgetConnUser(c net.Conn) {
 	if l == nil || c == nil {
 		return
 	}
-	l.connUsers.Delete(c)
+	if v, loaded := l.connUsers.LoadAndDelete(c); loaded {
+		if m, ok := v.(connUserMeta); ok && m.userID != ([8]byte{}) {
+			l.UntrackUserConn(m.userID, c)
+		}
+	}
 }
 
-func (l *Listener) authenticateClientHello(hs, sid []byte) (mode int, matchedX25519Pub []byte, userID [8]byte, userSecret string, hasUser bool, sidFlags byte, matchedStaticPriv *ecdh.PrivateKey) {
+// TrackUserConn registers an active authenticated Reality connection under uid so
+// KickUserConns(uid) can immediately sever active HTTP/2 and Direct TLS connections on user revocation (XV-CP-02).
+func (l *Listener) TrackUserConn(uid [8]byte, c net.Conn) {
+	if l == nil || c == nil || uid == ([8]byte{}) {
+		return
+	}
+	l.userConnsMu.Lock()
+	if l.userConns == nil {
+		l.userConns = make(map[[8]byte]map[net.Conn]struct{})
+	}
+	m := l.userConns[uid]
+	if m == nil {
+		m = make(map[net.Conn]struct{})
+		l.userConns[uid] = m
+	}
+	m[c] = struct{}{}
+	l.userConnsMu.Unlock()
+}
+
+// UntrackUserConn removes c from uid's active connection set.
+func (l *Listener) UntrackUserConn(uid [8]byte, c net.Conn) {
+	if l == nil || c == nil || uid == ([8]byte{}) {
+		return
+	}
+	l.userConnsMu.Lock()
+	if m := l.userConns[uid]; m != nil {
+		delete(m, c)
+		if len(m) == 0 {
+			delete(l.userConns, uid)
+		}
+	}
+	l.userConnsMu.Unlock()
+}
+
+// KickUserConns immediately closes all active authenticated Reality connections belonging to uid
+// (both HTTP/2 and Direct) and purges their connUsers entries, returning the count kicked.
+func (l *Listener) KickUserConns(uid [8]byte) int {
+	if l == nil || uid == ([8]byte{}) {
+		return 0
+	}
+	l.userConnsMu.Lock()
+	m := l.userConns[uid]
+	if len(m) == 0 {
+		l.userConnsMu.Unlock()
+		return 0
+	}
+	conns := make([]net.Conn, 0, len(m))
+	for c := range m {
+		conns = append(conns, c)
+	}
+	delete(l.userConns, uid)
+	l.userConnsMu.Unlock()
+
+	for _, c := range conns {
+		l.connUsers.Delete(c)
+		_ = c.Close()
+	}
+	return len(conns)
+}
+
+func (l *Listener) authenticateClientHello(hs, sid []byte) (mode int, matchedX25519Pub []byte, userID [8]byte, userSecret string, hasUser bool, sidFlags byte, matchedStaticPriv *ecdh.PrivateKey, isBridgePSK bool) {
 	if l.serverStaticPriv != nil {
 		// M-01 (OC-01 / OC-02 / OC-16) + v8.0 Phase A/B + §7.6 key rotation: STRICT ECDH-bound SessionID verification!
 		// ZERO fallback to static-PSK SID when ServerStaticSeed is configured!
 		clientRandom, okR := extractClientHelloRandomFromHS(hs)
 		aad, okA := zeroClientHelloSID(hs)
 		if !okR || !okA {
-			return AuthNone, nil, [8]byte{}, "", false, 0, nil
+			return AuthNone, nil, [8]byte{}, "", false, 0, nil, false
 		}
 		nowUnix := time.Now().Unix()
 		standalonePub, hybridPub := extractClientHelloX25519KeyShares(hs)
@@ -321,13 +490,13 @@ func (l *Listener) authenticateClientHello(hs, sid []byte) (mode int, matchedX25
 		if l.prevServerStaticPriv != nil {
 			keys = append(keys, l.prevServerStaticPriv)
 		}
-		tryPub := func(rawPub []byte) (int, [8]byte, string, bool, byte, *ecdh.PrivateKey, bool) {
+		tryPub := func(rawPub []byte) (int, [8]byte, string, bool, byte, *ecdh.PrivateKey, bool, bool) {
 			if len(rawPub) != 32 {
-				return AuthNone, [8]byte{}, "", false, 0, nil, false
+				return AuthNone, [8]byte{}, "", false, 0, nil, false, false
 			}
 			cpub, err := ecdh.X25519().NewPublicKey(rawPub)
 			if err != nil {
-				return AuthNone, [8]byte{}, "", false, 0, nil, false
+				return AuthNone, [8]byte{}, "", false, 0, nil, false, false
 			}
 			for _, sk := range keys {
 				ss, err := sk.ECDH(cpub)
@@ -337,39 +506,45 @@ func (l *Listener) authenticateClientHello(hs, sid []byte) (mode int, matchedX25
 				if l.userLookup != nil {
 					if m, uid, sec, fl, ok := verifyO1UserSessionIDWithFlags(sid, ss, clientRandom, aad, l.userLookup, l.rc, nowUnix); ok {
 						clear(ss)
-						return m, uid, sec, true, fl, sk, true
+						return m, uid, sec, true, fl, sk, false, true
+					}
+				}
+				if l.bridgeRelayPSK != "" {
+					if m, _, fl, ok := verifyECDHBoundSessionIDWithFlags(sid, l.bridgeRelayPSK, ss, clientRandom, aad, l.allowedShortIDs, l.rc, nowUnix); ok {
+						clear(ss)
+						return m, [8]byte{}, l.bridgeRelayPSK, false, fl, sk, true, true
 					}
 				}
 				if l.psk != "" {
 					if m, _, fl, ok := verifyECDHBoundSessionIDWithFlags(sid, l.psk, ss, clientRandom, aad, l.allowedShortIDs, l.rc, nowUnix); ok {
 						clear(ss)
-						return m, [8]byte{}, l.psk, false, fl, sk, true
+						return m, [8]byte{}, l.psk, false, fl, sk, false, true
 					}
 				}
 				clear(ss)
 			}
-			return AuthNone, [8]byte{}, "", false, 0, nil, false
+			return AuthNone, [8]byte{}, "", false, 0, nil, false, false
 		}
-		if m, uid, sec, hu, fl, sk, ok := tryPub(standalonePub); ok {
-			return m, standalonePub, uid, sec, hu, fl, sk
+		if m, uid, sec, hu, fl, sk, brPSK, ok := tryPub(standalonePub); ok {
+			return m, standalonePub, uid, sec, hu, fl, sk, brPSK
 		}
 		if len(hybridPub) == 32 && !bytes.Equal(hybridPub, standalonePub) {
-			if m, uid, sec, hu, fl, sk, ok := tryPub(hybridPub); ok {
-				return m, hybridPub, uid, sec, hu, fl, sk
+			if m, uid, sec, hu, fl, sk, brPSK, ok := tryPub(hybridPub); ok {
+				return m, hybridPub, uid, sec, hu, fl, sk, brPSK
 			}
 		}
-		return AuthNone, nil, [8]byte{}, "", false, 0, nil
+		return AuthNone, nil, [8]byte{}, "", false, 0, nil, false
 	}
 	// Legacy isolated-test mode ONLY when ServerStaticSeed is unset.
 	if l.psk == "" {
-		return AuthNone, nil, [8]byte{}, "", false, 0, nil
+		return AuthNone, nil, [8]byte{}, "", false, 0, nil, false
 	}
 	m := VerifySessionIDMode(sid, l.psk, l.rc)
 	if m == AuthNone {
-		return AuthNone, nil, [8]byte{}, "", false, 0, nil
+		return AuthNone, nil, [8]byte{}, "", false, 0, nil, false
 	}
 	cliPub, _ := extractClientHelloX25519KeyShare(hs)
-	return m, cliPub, [8]byte{}, l.psk, false, 0, nil
+	return m, cliPub, [8]byte{}, l.psk, false, 0, nil, false
 }
 
 func unwrapTCPConn(c net.Conn) *net.TCPConn {
@@ -432,7 +607,7 @@ func (l *Listener) classifyAndRoute(c net.Conn, remoteIP string) {
 		}
 	}()
 
-	rawWire, hs, isCH := readClientHelloRecords(c)
+	rawWire, hs, isCH, firstByteTimedOut := readClientHelloRecordsWithTimeout(c, l.firstByteSniffTimeout())
 	// Release sniff semaphore + per-IP sniff slot immediately after ClientHello sniffing completes
 	// so long-lived authenticated connections or fallback splices don't occupy sniff capacity.
 	releaseSniff()
@@ -443,38 +618,48 @@ func (l *Listener) classifyAndRoute(c net.Conn, remoteIP string) {
 		return
 	}
 	if len(rawWire) == 0 {
-		_ = c.Close()
+		if !firstByteTimedOut {
+			// Peer already closed the TCP connection with 0 bytes sent.
+			_ = c.Close()
+			return
+		}
+		// RL-04: Eliminate the deterministic 1.80s local-FIN active-probing oracle!
+		// Seamless splice to donor under per-IP/global bounds lets the real donor govern
+		// idle-before-ClientHello timeout and accept delayed ClientHellos sent after 1.8s.
+		emitVerdict(WireConnVerdict{AuthMode: "fallback_delayed_ch", Donor: l.ActiveDonor()})
+		l.zeroParseFallbackSplice(c, nil, "", remoteIP)
 		return
 	}
 	if !isCH {
 		emitVerdict(WireConnVerdict{AuthMode: "fallback_non_ch", Donor: l.ActiveDonor()})
 		// USENIX'25 Zero-Parse Fallback Splice: non-TLS, truncated, or malformed bytes ->
 		// forward transparently to real donor WITHOUT generating any local TLS alert!
-		l.zeroParseFallbackSplice(c, rawWire)
+		l.zeroParseFallbackSplice(c, rawWire, "", remoteIP)
 		return
 	}
 
 	st := l.state.Load()
 	if st == nil {
 		emitVerdict(WireConnVerdict{AuthMode: "fallback_no_state", Donor: l.ActiveDonor()})
-		l.zeroParseFallbackSplice(c, rawWire)
+		l.zeroParseFallbackSplice(c, rawWire, "", remoteIP)
 		return
 	}
 
 	// P06 fix: Validate ClientHello SNI against configured donor/allowed SNIs BEFORE auth!
 	// Mismatched SNI (e.g. active probe with wrong-probe-host.invalid + valid SID) falls back to donor.
 	cliSNI, hasSNI := extractClientHelloSNI(hs)
+	fbDonor := l.resolveFallbackDonor(st, cliSNI)
 	if !hasSNI || !l.isAllowedSNI(st, cliSNI) {
-		emitVerdict(WireConnVerdict{AuthMode: "fallback_sni", Donor: st.donorAddr})
-		l.zeroParseFallbackSplice(c, rawWire)
+		emitVerdict(WireConnVerdict{AuthMode: "fallback_sni", Donor: fbDonor})
+		l.zeroParseFallbackSplice(c, rawWire, cliSNI, remoteIP)
 		return
 	}
 
 	// P05a/P05b fix: Strictly validate ClientHello structure & X25519/ML-KEM-768 key_share
 	// BEFORE authenticating or entering Go crypto/tls so corrupted probes never trigger fast local alerts!
 	if !validateClientHelloStructureAndKeyShares(hs) {
-		emitVerdict(WireConnVerdict{AuthMode: "fallback_invalid_ch", SNI: cliSNI, Donor: st.donorAddr})
-		l.zeroParseFallbackSplice(c, rawWire)
+		emitVerdict(WireConnVerdict{AuthMode: "fallback_invalid_ch", SNI: cliSNI, Donor: fbDonor})
+		l.zeroParseFallbackSplice(c, rawWire, cliSNI, remoteIP)
 		return
 	}
 
@@ -487,13 +672,20 @@ func (l *Listener) classifyAndRoute(c net.Conn, remoteIP string) {
 		hasAuthUser       bool
 		sidFlags          byte
 		matchedStaticPriv *ecdh.PrivateKey
+		isBridgePSK       bool
 	)
 	if ok {
-		mode, cliX25519Pub, authUID, authSecret, hasAuthUser, sidFlags, matchedStaticPriv = l.authenticateClientHello(hs, sid)
+		mode, cliX25519Pub, authUID, authSecret, hasAuthUser, sidFlags, matchedStaticPriv, isBridgePSK = l.authenticateClientHello(hs, sid)
 	}
 	if mode == AuthNone {
-		emitVerdict(WireConnVerdict{AuthMode: "fallback_unauth", SNI: cliSNI, Donor: st.donorAddr})
-		l.zeroParseFallbackSplice(c, rawWire)
+		emitVerdict(WireConnVerdict{AuthMode: "fallback_unauth", SNI: cliSNI, Donor: fbDonor})
+		l.zeroParseFallbackSplice(c, rawWire, cliSNI, remoteIP)
+		return
+	}
+	// RL-02: Enforce per-user Block-A-Mole (R7) SNI subset membership server-side when configured.
+	if hasAuthUser && l.opts.UserSNIValidator != nil && !l.opts.UserSNIValidator(authUID, cliSNI) {
+		emitVerdict(WireConnVerdict{AuthMode: "fallback_user_sni", SNI: cliSNI, Donor: fbDonor})
+		l.zeroParseFallbackSplice(c, rawWire, cliSNI, remoteIP)
 		return
 	}
 
@@ -564,12 +756,17 @@ func (l *Listener) classifyAndRoute(c net.Conn, remoteIP string) {
 		tlsCfg.KeyLogWriter = keyLog
 		defer keyLog.Wipe()
 	}
+	certRecs := 1
+	if len(tlsCfg.Certificates) > 0 {
+		certRecs = certFlightRecordCount(tlsCfg.Certificates[0])
+	}
 	pconn := &parityConn{
 		Conn:              c,
 		buf:               bytes.NewReader(rawWire),
 		deferTicket:       deferTicket,
 		trackTickets:      deferTicket || wantSecondTicket,
 		holdTicketForPair: deferTicket && wantSecondTicket,
+		ticketRecIndex:    4 + certRecs,
 	}
 	tconn := tls.Server(pconn, tlsCfg)
 
@@ -602,8 +799,24 @@ func (l *Listener) classifyAndRoute(c net.Conn, remoteIP string) {
 		if l.diagRec != nil {
 			l.diagRec.SetExtra("system", "reality_direct_legs", l.DirectCount.Load())
 		}
+		if hasAuthUser {
+			pconn.setOnClose(func() {
+				l.UntrackUserConn(authUID, tconn)
+			})
+			l.TrackUserConn(authUID, tconn)
+		}
 		var outConn net.Conn = tconn
+		// RL-14 / XV-CP-03: Only honor FlagBridgeRelay=0x01 for explicitly authorized bridge credentials
+		// (dedicated BridgeRelayPSK or AllowBridgeRelay predicate). Direct clients cannot strip outer EKM.
+		bridgeAllowed := false
 		if (sidFlags & FlagBridgeRelay) != 0 {
+			if isBridgePSK {
+				bridgeAllowed = true
+			} else if l.opts.AllowBridgeRelay != nil {
+				bridgeAllowed = l.opts.AllowBridgeRelay(authUID, hasAuthUser)
+			}
+		}
+		if bridgeAllowed {
 			outConn = &bridgeRelayWrappedConn{Conn: tconn, userID: authUID, userSecret: authSecret, hasUser: hasAuthUser}
 		} else if hasAuthUser {
 			outConn = WrapEKMConnWithUser(tconn, authUID, authSecret)
@@ -612,7 +825,15 @@ func (l *Listener) classifyAndRoute(c net.Conn, remoteIP string) {
 		return
 	}
 	if hasAuthUser {
+		// RL-10 + XV-CP-02: Bind cleanup directly to parityConn.Close() via sync.Once so callers
+		// without http.Server.ConnState (e.g. ZTB) never leak connUsers entries or plaintext userSecrets,
+		// and track the live *tls.Conn for immediate revocation via KickUserConns(uid).
+		pconn.setOnClose(func() {
+			l.ForgetConnUser(tconn)
+			l.UntrackUserConn(authUID, tconn)
+		})
 		l.connUsers.Store(tconn, connUserMeta{userID: authUID, userSecret: authSecret})
+		l.TrackUserConn(authUID, tconn)
 	}
 	l.untrackConn(c)
 	untracked = true
@@ -620,7 +841,7 @@ func (l *Listener) classifyAndRoute(c net.Conn, remoteIP string) {
 	case l.acceptCh <- tconn:
 	case <-l.closed:
 		if hasAuthUser {
-			l.connUsers.Delete(tconn)
+			l.ForgetConnUser(tconn)
 		}
 		_ = tconn.Close()
 	}
@@ -630,12 +851,13 @@ func (l *Listener) classifyAndRoute(c net.Conn, remoteIP string) {
 // strictly to an absolute maxLifetime (defeating slowloris and open-proxy DoS).
 type idleDeadlineConn struct {
 	net.Conn
-	idleTimeout time.Duration
-	hardEnd     time.Time
+	idleTimeout  time.Duration
+	writeTimeout time.Duration
+	hardEnd      time.Time
 }
 
-func (c *idleDeadlineConn) nextDeadline() time.Time {
-	d := time.Now().Add(c.idleTimeout)
+func (c *idleDeadlineConn) nextDeadline(dur time.Duration) time.Time {
+	d := time.Now().Add(dur)
 	if d.After(c.hardEnd) {
 		return c.hardEnd
 	}
@@ -643,12 +865,16 @@ func (c *idleDeadlineConn) nextDeadline() time.Time {
 }
 
 func (c *idleDeadlineConn) Read(p []byte) (int, error) {
-	_ = c.Conn.SetReadDeadline(c.nextDeadline())
+	_ = c.Conn.SetReadDeadline(c.nextDeadline(c.idleTimeout))
 	return c.Conn.Read(p)
 }
 
 func (c *idleDeadlineConn) Write(p []byte) (int, error) {
-	_ = c.Conn.SetWriteDeadline(c.nextDeadline())
+	wt := c.writeTimeout
+	if wt <= 0 || (c.idleTimeout > 0 && c.idleTimeout < wt) {
+		wt = c.idleTimeout
+	}
+	_ = c.Conn.SetWriteDeadline(c.nextDeadline(wt))
 	return c.Conn.Write(p)
 }
 
@@ -667,14 +893,24 @@ func isTCPResetErr(err error) bool {
 }
 
 // zeroParseFallbackSplice implements USENIX Security'25 Zero-Parse Fallback Splice:
-// transparently L4-splices unmodified raw bytes to the donor without ever emitting a local TLS alert,
-// propagating donor TCP RST via SetLinger(0) (P01/P07), updating live fallback RTT EWMA (DPI-P0-2),
+// transparently L4-splices unmodified raw bytes to the matching configured donor (RL-03)
+// without ever emitting a local TLS alert, propagating donor TCP RST via SetLinger(0) (P01/P07),
+// enforcing per-IP/subnet + global concurrency caps and 5s write deadlines (RL-07), NEVER
+// updating DonorPool health or fallbackRTT EWMA from unauthenticated client-paced probes (RL-01),
 // and terminating immediately on Listener.Close() (MEM-P1-2).
-func (l *Listener) zeroParseFallbackSplice(cli net.Conn, peeked []byte) {
+func (l *Listener) zeroParseFallbackSplice(cli net.Conn, peeked []byte, cliSNI, remoteIP string) {
 	defer cli.Close()
 	if l.isClosing() {
 		return
 	}
+
+	// RL-07: Enforce per-IP / per-/24 (IPv4) / per-/56 (IPv6) concurrent fallback cap alongside
+	// the global fallbackSem so a single prober cannot starve all 64 global slots.
+	if !l.acquirePerIPFallback(remoteIP) {
+		l.FallbackDroppedCount.Add(1)
+		return
+	}
+	defer l.releasePerIPFallback(remoteIP)
 
 	// Concurrency semaphore prevents slowloris / FD / goroutine exhaustion.
 	select {
@@ -687,7 +923,7 @@ func (l *Listener) zeroParseFallbackSplice(cli net.Conn, peeked []byte) {
 		return
 	}
 
-	donorAddr := l.ActiveDonor()
+	donorAddr := l.resolveFallbackDonor(l.state.Load(), cliSNI)
 	l.FallbackCount.Add(1)
 	if l.diagRec != nil {
 		l.diagRec.SetExtra("system", "reality_fallbacks", l.FallbackCount.Load())
@@ -700,13 +936,21 @@ func (l *Listener) zeroParseFallbackSplice(cli net.Conn, peeked []byte) {
 		})
 	}
 
-	tStart := time.Now()
-	donor, fromWarm, err := l.popWarmDonor(donorAddr)
+	var (
+		donor    net.Conn
+		fromWarm bool
+		err      error
+	)
+	if len(peeked) == 0 {
+		// RL-04: Delayed 0-byte probes use a fresh cold socket so the donor's full
+		// idle-before-ClientHello timeout applies without prior warm-pool aging.
+		donor, err = l.coldDialDonor(donorAddr)
+	} else {
+		donor, fromWarm, err = l.popWarmDonor(donorAddr)
+	}
 	if err != nil {
-		// Real cold-dial DialContext failure (popWarmDonor only returns err on cold dial or l.closed).
-		if !l.isClosing() {
-			l.reportDonorFailure(donorAddr, err)
-		}
+		// RL-01: NEVER mutate DonorPool rotation state from unauthenticated fallback splices;
+		// donor health is tracked strictly by server-initiated background probes.
 		return
 	}
 	if !l.trackConn(donor) {
@@ -725,48 +969,26 @@ func (l *Listener) zeroParseFallbackSplice(cli net.Conn, peeked []byte) {
 	_ = cli.SetDeadline(hardEnd)
 	_ = donor.SetDeadline(hardEnd)
 
-	isTLSFallback := len(peeked) > 0 && peeked[0] == 0x16
-	firstReadDone := false
+	writeTimeout := defaultFallbackWriteTimeout
+	if l.opts.FallbackIdleTimeout > 0 && l.opts.FallbackIdleTimeout < writeTimeout {
+		writeTimeout = l.opts.FallbackIdleTimeout
+	}
 
 	if len(peeked) > 0 {
-		_ = donor.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		_ = donor.SetWriteDeadline(time.Now().Add(writeTimeout))
 		werr := writeAll(donor, peeked)
-		if werr == nil && fromWarm {
-			// M-02 (Code-F-01): Catch pre-reaped warm-pool sockets (already FIN/RST'd by donor LB
-			// while idle in pool) BEFORE entering splice, so we transparently retry once with a cold dial.
-			probeBuf := make([]byte, 4096)
-			_ = donor.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
-			rn, rerr := donor.Read(probeBuf)
-			_ = donor.SetReadDeadline(hardEnd)
-			if rn > 0 {
-				firstReadDone = true
-				l.reportDonorSuccess(donorAddr)
-				if isTLSFallback {
-					l.recordFallbackRTT(float64(time.Since(tStart).Microseconds()) / 1000.0)
-				}
-				if cwerr := writeAll(cli, probeBuf[:rn]); cwerr != nil {
-					return
-				}
-			} else if rerr != nil {
-				var ne net.Error
-				if !(errors.As(rerr, &ne) && ne.Timeout()) {
-					werr = rerr
-				}
-			}
-		}
 		if werr != nil {
 			if fromWarm && !l.isClosing() {
-				// 1 transparent cold-dial retry on stale warm-pool socket BEFORE blaming donor!
+				// RL-14 + M-02: Only retry once with a cold dial when writing to the warm
+				// socket itself failed (already closed/reset before reaching donor). Live
+				// warm sockets were pre-checked via isWarmConnStale() before writeAll, so
+				// nearby donor rejections are never double-sent!
 				l.untrackConn(donor)
 				_ = donor.Close()
 				donor = nil
 
-				tStart = time.Now()
 				cold, cerr := l.coldDialDonor(donorAddr)
 				if cerr != nil {
-					if !l.isClosing() {
-						l.reportDonorFailure(donorAddr, cerr)
-					}
 					return
 				}
 				donor = cold
@@ -775,7 +997,7 @@ func (l *Listener) zeroParseFallbackSplice(cli net.Conn, peeked []byte) {
 					return
 				}
 				_ = donor.SetDeadline(hardEnd)
-				_ = donor.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				_ = donor.SetWriteDeadline(time.Now().Add(writeTimeout))
 				werr = writeAll(donor, peeked)
 			}
 			if werr != nil {
@@ -789,8 +1011,8 @@ func (l *Listener) zeroParseFallbackSplice(cli net.Conn, peeked []byte) {
 		}
 	}
 
-	wCli := &idleDeadlineConn{Conn: cli, idleTimeout: l.opts.FallbackIdleTimeout, hardEnd: hardEnd}
-	wDonor := &idleDeadlineConn{Conn: donor, idleTimeout: l.opts.FallbackIdleTimeout, hardEnd: hardEnd}
+	wCli := &idleDeadlineConn{Conn: cli, idleTimeout: l.opts.FallbackIdleTimeout, writeTimeout: writeTimeout, hardEnd: hardEnd}
+	wDonor := &idleDeadlineConn{Conn: donor, idleTimeout: l.opts.FallbackIdleTimeout, writeTimeout: writeTimeout, hardEnd: hardEnd}
 
 	done1 := make(chan struct{})
 	done2 := make(chan struct{})
@@ -813,25 +1035,15 @@ func (l *Listener) zeroParseFallbackSplice(cli net.Conn, peeked []byte) {
 	go func() {
 		defer close(done2)
 		buf := make([]byte, 32*1024)
-		firstRead := !firstReadDone
 		for {
 			n, rerr := wDonor.Read(buf)
 			if n > 0 {
-				if firstRead {
-					firstRead = false
-					l.reportDonorSuccess(donorAddr)
-					if isTLSFallback {
-						l.recordFallbackRTT(float64(time.Since(tStart).Microseconds()) / 1000.0)
-					}
-				}
+				// RL-01: Do NOT record fallback RTT or donor health from client-paced traffic.
 				if werr := writeAll(wCli, buf[:n]); werr != nil {
 					break
 				}
 			}
 			if rerr != nil {
-				// M-02 (Code-F-01): NEVER call reportDonorFailure on donor read EOF/net.ErrClosed
-				// during splice teardown or malformed client 0x16 probes (eliminates 2-packet rotation DoS!).
-				// Real cold-dial DialContext failures are reported strictly at dial time above.
 				if !spliceClosing.Load() && isTCPResetErr(rerr) {
 					// P01/P07 fix: propagate donor TCP RST to client instead of converting RST -> FIN!
 					donorReset.Store(true)

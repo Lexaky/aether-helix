@@ -56,7 +56,7 @@ func TestRealityAuthAndUnauthDonorFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("raw listen: %v", err)
 	}
-	rl := NewListener(rawLn, aetherCert, psk, donorLn.Addr().String(), nil)
+	rl := NewListenerWithOptions(rawLn, aetherCert, psk, donorLn.Addr().String(), nil, ListenerOptions{AllowPrivateDonorForTest: true})
 	defer rl.Close()
 
 	aetherMux := http.NewServeMux()
@@ -147,7 +147,7 @@ func TestRealityV2HandshakeRecordParity(t *testing.T) {
 			_ = sc.Handshake()
 			_ = sc.Close()
 		}()
-		got, err := ProbeDonorProfile(rawLn.Addr().String(), tc.prof.SNI)
+		got, err := ProbeDonorProfileAllowPrivate(rawLn.Addr().String(), tc.prof.SNI, true)
 		_ = rawLn.Close()
 		if err != nil {
 			t.Fatalf("%s ProbeDonorProfile: %v", tc.name, err)
@@ -559,7 +559,7 @@ func TestRealityClassicalDonorJA4SAndServerHelloLengthParity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rl := NewListener(rlRawLn, aetherCert, psk, donorRawLn.Addr().String(), nil)
+	rl := NewListenerWithOptions(rlRawLn, aetherCert, psk, donorRawLn.Addr().String(), nil, ListenerOptions{AllowPrivateDonorForTest: true})
 	defer rl.Close()
 	rl.SetDirectHandler(func(c net.Conn) { _ = c.Close() })
 
@@ -676,10 +676,11 @@ func TestRealityZeroParseFallbackSpliceAndSemaphoreBounds(t *testing.T) {
 		t.Fatal(err)
 	}
 	rl := NewListenerWithOptions(rlRawLn, cert, psk, donorLn.Addr().String(), nil, ListenerOptions{
-		SkipInitialProbe:       true,
-		MaxConcurrentFallbacks: 2,
-		FallbackIdleTimeout:    250 * time.Millisecond,
-		FallbackMaxLifetime:    600 * time.Millisecond,
+		SkipInitialProbe:         true,
+		AllowPrivateDonorForTest: true,
+		MaxConcurrentFallbacks:   2,
+		FallbackIdleTimeout:      250 * time.Millisecond,
+		FallbackMaxLifetime:      600 * time.Millisecond,
 	})
 	defer rl.Close()
 
@@ -822,6 +823,7 @@ func TestRealityDonorScannerTLS13H2(t *testing.T) {
 		Candidates:            []string{good1.Addr().String(), badTLS12.Addr().String(), good2.Addr().String(), "127.0.0.1:1"},
 		Timeout:               1500 * time.Millisecond,
 		SkipCertVerifyForTest: true,
+		AllowPrivateForTest:   true,
 	})
 	if len(results) != 2 {
 		t.Fatalf("expected exactly 2 valid TLS1.3+H2 donors, got %d: %+v", len(results), results)
@@ -910,8 +912,9 @@ func TestRealityParityRefreshPreservesCertPin(t *testing.T) {
 	}
 	fallbackCert, _ := common.GenerateSelfSignedCert(sni)
 	rl := NewListenerWithOptions(rawLn, fallbackCert, psk, donorLn.Addr().String(), nil, ListenerOptions{
-		SigningKeyRSA:         stableRSA,
-		ParityRefreshInterval: 50 * time.Millisecond,
+		SigningKeyRSA:            stableRSA,
+		ParityRefreshInterval:    50 * time.Millisecond,
+		AllowPrivateDonorForTest: true,
 	})
 	defer rl.Close()
 	rl.SetDirectHandler(func(c net.Conn) {
@@ -997,7 +1000,7 @@ func TestRealityProbePostCFNewSessionTicketsAndDeferParity(t *testing.T) {
 		}
 	}()
 
-	prof, err := ProbeDonorProfile(donorLn.Addr().String(), sni)
+	prof, err := ProbeDonorProfileAllowPrivate(donorLn.Addr().String(), sni, true)
 	if err != nil {
 		t.Fatalf("ProbeDonorProfile: %v", err)
 	}
@@ -1019,7 +1022,7 @@ func TestRealityProbePostCFNewSessionTicketsAndDeferParity(t *testing.T) {
 		t.Fatal(err)
 	}
 	aetherCert, _ := common.GenerateSelfSignedCert(sni)
-	rl := NewListenerWithOptions(rlRawLn, aetherCert, psk, donorLn.Addr().String(), nil, ListenerOptions{})
+	rl := NewListenerWithOptions(rlRawLn, aetherCert, psk, donorLn.Addr().String(), nil, ListenerOptions{AllowPrivateDonorForTest: true})
 	defer rl.Close()
 	rl.SetDirectHandler(func(c net.Conn) {
 		defer c.Close()
@@ -1117,7 +1120,7 @@ func TestRealityTimingOracleRemovedOver60ms(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rl := NewListenerWithOptions(rlRawLn, aetherCert, psk, donorLn.Addr().String(), nil, ListenerOptions{})
+	rl := NewListenerWithOptions(rlRawLn, aetherCert, psk, donorLn.Addr().String(), nil, ListenerOptions{AllowPrivateDonorForTest: true})
 	defer rl.Close()
 	rl.SetDirectHandler(func(c net.Conn) { _ = c.Close() })
 
@@ -1208,7 +1211,8 @@ func TestRealityActiveProbes_SNI_RST_TruncatedCH_BadKeyShare(t *testing.T) {
 		t.Fatal(err)
 	}
 	rl := NewListenerWithOptions(rlRawLn, aetherCert, psk, donorLn.Addr().String(), nil, ListenerOptions{
-		SkipInitialProbe: true,
+		SkipInitialProbe:         true,
+		AllowPrivateDonorForTest: true,
 	})
 	defer rl.Close()
 	rl.SetDirectHandler(func(c net.Conn) { _ = c.Close() })
@@ -1408,10 +1412,11 @@ func TestRealitySlowlorisImmediateCleanupOnClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	rl := NewListenerWithOptions(rawLn, cert, "slowloris-psk", donorLn.Addr().String(), nil, ListenerOptions{
-		SkipInitialProbe:       true,
-		MaxConcurrentFallbacks: 64,
-		FallbackIdleTimeout:    15 * time.Second,
-		FallbackMaxLifetime:    30 * time.Second,
+		SkipInitialProbe:         true,
+		AllowPrivateDonorForTest: true,
+		MaxConcurrentFallbacks:   64,
+		FallbackIdleTimeout:      15 * time.Second,
+		FallbackMaxLifetime:      30 * time.Second,
 	})
 
 	var cliMu sync.Mutex
@@ -1795,7 +1800,7 @@ func TestRealityTwoPostCFNewSessionTicketsParity(t *testing.T) {
 			defer stopDonor()
 
 			// 1. Verify ProbeDonorProfile detects TicketCount==2 and exact PostCFTicketLens!
-			prof, err := ProbeDonorProfile(donorAddr, sni)
+			prof, err := ProbeDonorProfileAllowPrivate(donorAddr, sni, true)
 			if err != nil {
 				t.Fatalf("ProbeDonorProfile: %v", err)
 			}
@@ -1816,7 +1821,7 @@ func TestRealityTwoPostCFNewSessionTicketsParity(t *testing.T) {
 				t.Fatal(err)
 			}
 			aetherCert, _ := common.GenerateSelfSignedCert(sni)
-			rl := NewListenerWithOptions(rlRawLn, aetherCert, psk, donorAddr, nil, ListenerOptions{})
+			rl := NewListenerWithOptions(rlRawLn, aetherCert, psk, donorAddr, nil, ListenerOptions{AllowPrivateDonorForTest: true})
 			defer rl.Close()
 			rl.SetDirectHandler(func(c net.Conn) {
 				defer c.Close()
@@ -1935,9 +1940,10 @@ func TestDonorPoolSelectionRotationFailoverAndCertPinInvariance(t *testing.T) {
 	// Dead/unreachable candidate placed first to verify ProbeAndSelectInitial skips dead donors!
 	deadAddr := "127.0.0.1:1"
 	pool := NewDonorPool([]string{deadAddr, d1Addr, d2Addr, d3Addr}, DonorPoolOptions{
-		CooldownBase:     5 * time.Second,
-		CooldownMax:      30 * time.Second,
-		FailureThreshold: 2,
+		CooldownBase:        5 * time.Second,
+		CooldownMax:         30 * time.Second,
+		FailureThreshold:    2,
+		AllowPrivateForTest: true,
 	})
 
 	aetherCert, _ := common.GenerateSelfSignedCert("donor1.example")
@@ -1946,9 +1952,10 @@ func TestDonorPoolSelectionRotationFailoverAndCertPinInvariance(t *testing.T) {
 		t.Fatal(err)
 	}
 	rl := NewListenerWithOptions(rawLn, aetherCert, psk, "", nil, ListenerOptions{
-		DonorPool:             pool,
-		AllowedSNIs:           []string{"donor1.example", "donor2.example", "donor3.example"},
-		ParityRefreshInterval: 10 * time.Second,
+		DonorPool:                pool,
+		AllowedSNIs:              []string{"donor1.example", "donor2.example", "donor3.example"},
+		ParityRefreshInterval:    10 * time.Second,
+		AllowPrivateDonorForTest: true,
 	})
 	defer rl.Close()
 	rl.SetDirectHandler(func(c net.Conn) {
@@ -2088,9 +2095,10 @@ func TestM01ECDHBoundSessionIDStrictAndReplayAttackRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 	rl := NewListenerWithOptions(rlRawLn, aetherCert, psk, donorLn.Addr().String(), nil, ListenerOptions{
-		ServerStaticSeed: seed,
-		AllowedShortIDs:  [][8]byte{allowedSID},
-		SkipInitialProbe: true,
+		ServerStaticSeed:         seed,
+		AllowedShortIDs:          [][8]byte{allowedSID},
+		SkipInitialProbe:         true,
+		AllowPrivateDonorForTest: true,
 	})
 	defer rl.Close()
 	rl.SetDirectHandler(func(c net.Conn) {
@@ -2420,9 +2428,10 @@ func TestM08ZeroTimingOracleAndSniffSemAndTrailingBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 	rl := NewListenerWithOptions(rlRawLn, cert, psk, donorLn.Addr().String(), nil, ListenerOptions{
-		SkipInitialProbe:    true,
-		MaxConcurrentSniffs: 8,
-		MaxSniffsPerIP:      4,
+		SkipInitialProbe:         true,
+		AllowPrivateDonorForTest: true,
+		MaxConcurrentSniffs:      8,
+		MaxSniffsPerIP:           4,
 	})
 	defer rl.Close()
 	rl.SetDirectHandler(func(c net.Conn) { _ = c.Close() })
@@ -2528,18 +2537,19 @@ func TestM02DonorPoolZeroRotationsOn100x0x16FINAndWarmRetry(t *testing.T) {
 	d2Addr, stop2 := startMockParityDonor(t, "m02-d2.example", 3400, false, nil)
 	defer stop2()
 
-	pool := NewDonorPool([]string{d1Addr, d2Addr})
+	pool := NewDonorPool([]string{d1Addr, d2Addr}, DonorPoolOptions{AllowPrivateForTest: true})
 	cert, _ := common.GenerateSelfSignedCert("m02-d1.example")
 	rlRawLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	rl := NewListenerWithOptions(rlRawLn, cert, psk, "", nil, ListenerOptions{
-		DonorPool:              pool,
-		MaxConcurrentFallbacks: 64,
-		FallbackIdleTimeout:    250 * time.Millisecond,
-		FallbackMaxLifetime:    800 * time.Millisecond,
-		ParityRefreshInterval:  10 * time.Minute,
+		DonorPool:                pool,
+		AllowPrivateDonorForTest: true,
+		MaxConcurrentFallbacks:   64,
+		FallbackIdleTimeout:      250 * time.Millisecond,
+		FallbackMaxLifetime:      800 * time.Millisecond,
+		ParityRefreshInterval:    10 * time.Minute,
 	})
 	defer rl.Close()
 

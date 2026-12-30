@@ -66,6 +66,12 @@ func (c *CausalCamouflageController) rollWindowLocked(nowNs int64) {
 		c.winStartNs = nowNs
 		return
 	}
+	if nowNs < c.winStartNs {
+		// Backward wall-clock / NTP jump: realign window start safely without wedging.
+		c.winStartNs = nowNs
+		c.lastFrameNs = nowNs
+		return
+	}
 	if nowNs-c.winStartNs < causalWindowNs {
 		return
 	}
@@ -170,6 +176,9 @@ func (c *CausalCamouflageController) Decide(
 	nowNs int64,
 	rng *randv2.ChaCha8,
 ) CausalAction {
+	if availPayload < 0 {
+		availPayload = 0
+	}
 	c.rollWindowLocked(nowNs)
 	score := c.prevLeakageScore
 	act := CausalAction{LeakageScore: score}

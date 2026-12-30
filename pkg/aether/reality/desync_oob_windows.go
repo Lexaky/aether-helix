@@ -4,6 +4,7 @@ package reality
 
 import (
 	"net"
+	"runtime"
 	"syscall"
 	"unsafe"
 )
@@ -28,6 +29,7 @@ func sendTCPOOB(c net.Conn, b byte) error {
 	var sendErr error
 	if err := rc.Control(func(fd uintptr) {
 		r1, _, e1 := procSend.Call(fd, uintptr(unsafe.Pointer(&buf[0])), 1, winMsgOOB)
+		runtime.KeepAlive(&buf)
 		if int32(r1) < 0 {
 			sendErr = e1
 		}

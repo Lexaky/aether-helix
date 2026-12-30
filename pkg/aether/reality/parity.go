@@ -70,6 +70,7 @@ type DonorProfile struct {
 	SNI                     string
 	TargetCertRecLen        int
 	CertFlightTotalBytes    int    // v7.6 MTC/PQC readiness: total encrypted Certificate flight bytes across 1..N records
+	CertRecordCount         int    // RL-05: exact number of TLS 1.3 0x17 records spanning the donor's Certificate flight
 	CertFormat              string // v7.6 MTC/PQC readiness: "x509" | "mtc_compact" | "pqc_chain"
 	CertVerifyRecLen        int
 	FinishedRecLen          int
@@ -433,7 +434,18 @@ func (c *probeTicketCounterCache) Put(_ string, cs *utls.ClientSessionState) {
 // (including PQ X25519MLKEM768 + ALPS 17613), completes the full TLS 1.3 handshake through
 // ClientFinished, and waits briefly to capture post-CF NewSessionTicket records, ServerHello JA4S,
 // CipherSuite (0x1301 vs 0x1302), Certificate length, key type, and real TCP/TLS RTT.
+// Enforces post-DNS SSRF IP filtering via netutil.SafeDialControl (RL-06).
 func ProbeDonorProfile(donorAddr, sni string) (*DonorProfile, error) {
+	return probeDonorProfile(donorAddr, sni, false)
+}
+
+// ProbeDonorProfileAllowPrivate is identical to ProbeDonorProfile with an explicit allowPrivate
+// toggle for local loopback unit tests (RL-06).
+func ProbeDonorProfileAllowPrivate(donorAddr, sni string, allowPrivate bool) (*DonorProfile, error) {
+	return probeDonorProfile(donorAddr, sni, allowPrivate)
+}
+
+func probeDonorProfile(donorAddr, sni string, allowPrivate bool) (*DonorProfile, error) {
 	if sni == "" {
 		host, _, err := net.SplitHostPort(donorAddr)
 		if err == nil {
@@ -448,14 +460,14 @@ func ProbeDonorProfile(donorAddr, sni string) (*DonorProfile, error) {
 	}
 
 	// Resolve DNS before timing TCP handshake so DonorTCPms reflects real TCP SYN/ACK RTT,
-	// not cold DNS lookup latency.
+	// not cold DNS lookup latency. SafeDialControl still validates the resolved IP prior to connect(2).
 	dialAddr := donorAddr
 	if tcpAddr, rerr := net.ResolveTCPAddr("tcp", donorAddr); rerr == nil && tcpAddr != nil {
 		dialAddr = tcpAddr.String()
 	}
 
 	t0 := time.Now()
-	c, err := netutil.NewNoMPTCPDialer(2500*time.Millisecond).DialContext(context.Background(), "tcp", dialAddr)
+	c, err := netutil.NewSafeNoMPTCPDialer(2500*time.Millisecond, allowPrivate).DialContext(context.Background(), "tcp", dialAddr)
 	if err != nil {
 		return nil, err
 	}
@@ -591,6 +603,7 @@ func ProbeDonorProfile(donorAddr, sni string) (*DonorProfile, error) {
 		certFirst, certTotal, cvLen, finLen, certRecs := parsePreCFServerFlight(preCFAppDataLens)
 		prof.TargetCertRecLen = certFirst
 		prof.CertFlightTotalBytes = certTotal
+		prof.CertRecordCount = certRecs
 		prof.CertFormat = ClassifyDonorCertFormat(certTotal, leafCert)
 		prof.CertVerifyRecLen = cvLen
 		prof.FinishedRecLen = finLen
@@ -631,6 +644,7 @@ func ProbeDonorProfile(donorAddr, sni string) (*DonorProfile, error) {
 			prof.TargetCertRecLen = 1200
 		}
 		prof.CertFlightTotalBytes = prof.TargetCertRecLen
+		prof.CertRecordCount = 1
 		prof.CertFormat = ClassifyDonorCertFormat(prof.CertFlightTotalBytes, leafCert)
 		if prof.CipherSuite == tls.TLS_AES_256_GCM_SHA384 {
 			prof.FinishedRecLen = 69
@@ -851,10 +865,7 @@ func newParityMaterialWithKeys(sni string, prof *DonorProfile, fallbackCert tls.
 	}
 	pinSum := sha256.Sum256(spkiDER)
 
-	targetDERLen := 0
-	if eff := prof.EffectiveCertTargetLen(); eff > 300 {
-		targetDERLen = eff - 30
-	}
+	targetDERLen := targetCertDERLenForFlightBytes(prof.EffectiveCertTargetLen())
 
 	mat := &parityMaterial{
 		sni:          sni,
@@ -901,10 +912,7 @@ func (m *parityMaterial) recalibrate(sni string, prof *DonorProfile) *parityMate
 	if sni == "" {
 		sni = m.sni
 	}
-	targetDERLen := 0
-	if eff := prof.EffectiveCertTargetLen(); eff > 300 {
-		targetDERLen = eff - 30
-	}
+	targetDERLen := targetCertDERLenForFlightBytes(prof.EffectiveCertTargetLen())
 	next := &parityMaterial{
 		sni:          sni,
 		priv:         m.priv,
@@ -1127,12 +1135,21 @@ func desiredTicketParity(prof *DonorProfile) (count, len1, len2 int) {
 	var lens []int
 	if len(prof.InFlightTicketLens) > 0 {
 		lens = append(lens, prof.InFlightTicketLens...)
-	} else if prof.InFlightTicketCount > 0 && len(prof.ServerFlightAppDataLens) >= 5 {
-		lim := prof.InFlightTicketCount
-		if lim > len(prof.ServerFlightAppDataLens)-4 {
-			lim = len(prof.ServerFlightAppDataLens) - 4
+	} else if prof.InFlightTicketCount > 0 && len(prof.ServerFlightAppDataLens) >= 4 {
+		// RL-05: Compute exact pre-ticket flight boundary dynamically instead of assuming
+		// 1-record Certificate (4 records), so >16 KiB multi-record PQC certs never slice ServerFinished!
+		_, _, _, _, certRecs := parsePreCFServerFlight(prof.ServerFlightAppDataLens)
+		if certRecs < 1 {
+			certRecs = 1
 		}
-		lens = append(lens, prof.ServerFlightAppDataLens[4:4+lim]...)
+		baseFlightRecs := 3 + certRecs
+		if len(prof.ServerFlightAppDataLens) > baseFlightRecs {
+			lim := prof.InFlightTicketCount
+			if lim > len(prof.ServerFlightAppDataLens)-baseFlightRecs {
+				lim = len(prof.ServerFlightAppDataLens) - baseFlightRecs
+			}
+			lens = append(lens, prof.ServerFlightAppDataLens[baseFlightRecs:baseFlightRecs+lim]...)
+		}
 	}
 	if len(prof.PostCFTicketLens) > 0 {
 		lens = append(lens, prof.PostCFTicketLens...)
@@ -1198,6 +1215,11 @@ func (m *parityMaterial) createDER(padLen int, buildPrefix func(serialBytes []by
 // while preserving exact ±0B Certificate record length parity!
 func (m *parityMaterial) mintBoundCert(clientRandom, sid, cliX25519Pub []byte, psk string, srvStaticPriv *ecdh.PrivateKey) (tls.Certificate, error) {
 	var sharedSecret []byte
+	defer func() {
+		if len(sharedSecret) > 0 {
+			clear(sharedSecret)
+		}
+	}()
 	if srvStaticPriv != nil && len(cliX25519Pub) == 32 {
 		if cpub, err := ecdh.X25519().NewPublicKey(cliX25519Pub); err == nil {
 			if ss, err := srvStaticPriv.ECDH(cpub); err == nil {
@@ -1284,10 +1306,7 @@ func GenerateParityCert(sni string, prof *DonorProfile) (tls.Certificate, error)
 
 	// In Go TLS 1.3, the encrypted Certificate record for a 1-cert chain is ALWAYS:
 	//   len(certDER) + 4(hsHdr) + 1(ctx) + 3(listLen) + 3(entryLen) + 2(extLen) + 1(innerType) + 16(AEAD tag) = len(certDER) + 30
-	targetDERLen := 0
-	if eff := prof.EffectiveCertTargetLen(); eff > 300 {
-		targetDERLen = eff - 30
-	}
+	targetDERLen := targetCertDERLenForFlightBytes(prof.EffectiveCertTargetLen())
 
 	makeDER := func(padLen int) ([]byte, error) {
 		var sb [8]byte
