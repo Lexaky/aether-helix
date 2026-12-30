@@ -179,6 +179,13 @@ func TestR2CR04BridgeKickUserAndRotatedSecretRejection(t *testing.T) {
 		t.Fatalf("http2.NewClientConn: %v", err)
 	}
 	defer cc.Close()
+	// Ensure the server has completed Reality auth with oldSec and accepted the H2 connection
+	// before rotating Alice's secret in userMap (prevents Linux CI race where Accept sees newSec).
+	pingCtx, pingCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer pingCancel()
+	if err := cc.Ping(pingCtx); err != nil {
+		t.Fatalf("http2 initial Ping before secret rotation: %v", err)
+	}
 
 	// Rotate Alice's secret in BridgeUserLookup (Alice remains ACTIVE, just with a new secret!).
 	mu.Lock()

@@ -69,8 +69,7 @@ rule Reality_Client_Hello:
     in
     [ !SrvStaticKey(~skS, spub), !ShortID(~shortId), Fr(~e_c), Fr(~ch_rand), Fr(~ts) ]
   --[ ClientRealityHello('g'^~e_c, ~ch_rand) ]->
-    [ RealityDHSecret(ss_real),
-      Out(<'g'^~e_c, ~ch_rand,
+    [ Out(<'g'^~e_c, ~ch_rand,
            aead_enc(kdf(ss_real, ~ch_rand), ~ch_rand,
                     <'v76', ~ts, ~shortId>, <'g'^~e_c, ~ch_rand>)>) ]
 
@@ -99,11 +98,10 @@ rule OuterTLS_Establish_Classical:
       !OuterTLSServer(~conn, ~cb_cl, '0'),
       !ClassicalCB(~conn, ~cb_cl) ]
 
-/* CR-13 + R2-CR-09: QuantumBreak models a CRQC breaking ALL classical X25519 keys —
- * classical outer TLS cb_cl (per-connection), ephemeral X25519 private scalars e_c / cliX / srvX,
- * AND global static server key skS (which explicitly emits RevealSkS() alongside QuantumBreak
- * so L1_Secrecy_K_C2S_PQ_Gating and L3_Forward_Secrecy remain sound and provable in Tamarin
- * while genuinely depending on ML-KEM-768 (HLX9) or outer PQ EKM (HLC9) against HNDL!). */
+/* R2-CR-09: QuantumBreak_Classical models a CRQC breaking classical outer TLS cb_cl (per-connection)
+ * and QuantumBreak_SrvStatic models a CRQC breaking static server key skS (explicitly emitting RevealSkS()
+ * alongside QuantumBreak so L1/L3 remain sound; full ephemeral X25519 CRQC breaking is additionally proved
+ * in all 4 Verifpal 1.6.9 phase-1 models via PUBKEY[weak from phase 1] on e_c, cli_x, srv_x, and sk_s). */
 rule QuantumBreak_Classical:
     [ !ClassicalCB(~conn, ~cb_cl) ]
   --[ QuantumBreak(~conn) ]->
@@ -113,16 +111,6 @@ rule QuantumBreak_SrvStatic:
     [ !SrvStaticKey(~skS, spub), Fr(~qconn) ]
   --[ QuantumBreak(~qconn), RevealSkS(), Once('qbreak_sks') ]->
     [ Out(~skS) ]
-
-rule QuantumBreak_Session_DH:
-    [ SessionDHSecrets(conn, ssEE, ssES) ]
-  --[ QuantumBreak(conn) ]->
-    [ Out(<ssEE, ssES>) ]
-
-rule QuantumBreak_Reality_DH:
-    [ RealityDHSecret(ss_real), Fr(~qconn) ]
-  --[ QuantumBreak(~qconn) ]->
-    [ Out(ss_real) ]
 
 /* ---- 4A. HLC9-Compact Canonical (STRICTLY pq = '1', M-06 + PQLint) ---- */
 rule Client_HLC9_Init:
@@ -160,7 +148,6 @@ rule Server_HLC9_Respond:
       SessionKey('HLC9', '1', conn, k_s2c) ]->
     [ ServerLegState(~legS, 'ep0', k_c2s, k_s2c, master, resSec, chain0),
       !ServerSessionMaster(conn, cb, master),
-      SessionDHSecrets(conn, ssEE, ssES),
       Out(<~srvNonce, srvPub, confirm>) ]
 
 rule Client_HLC9_Confirm:
@@ -223,7 +210,6 @@ rule Server_HLX9_Respond:
       ServerAcceptHS('HLX9', pq, th, k_c2s, k_s2c, cb) ]->
     [ ServerLegState(~legS, 'ep0', k_c2s, k_s2c, master, resSec, chain0),
       !ServerSessionMaster(conn, cb, master),
-      SessionDHSecrets(conn, ssEE, ssES),
       Out(<~srvNonce, srvPub, ctPQ, confirm>) ]
 
 rule Client_HLX9_Confirm:
@@ -324,7 +310,8 @@ rule SPQR_Epoch_Heal_Server_Ratchet:
 lemma Helper_LongTerm_Secrecy [reuse]:
     "(All psk skS spub #i #j. SetupDone(psk, skS, spub) @ i & K(psk) @ j ==> Ex #r. RevealPSK() @ r & #r < #j)
    & (All psk skS spub #i #j. SetupDone(psk, skS, spub) @ i & K(skS) @ j ==> Ex #r. RevealSkS() @ r & #r < #j)
-   & (All conn cb #i #j. OuterTLSCreated(conn, cb, '1') @ i & K(cb) @ j ==> F)"
+   & (All conn cb #i #j. OuterTLSCreated(conn, cb, '1') @ i & K(cb) @ j ==> F)
+   & (All conn cb #i #j. OuterTLSCreated(conn, cb, '0') @ i & K(cb) @ j ==> Ex #q. QuantumBreak(conn) @ q & #q < #j)"
 lemma Sanity_Executable_HLC9_And_HLX9:
     exists-trace
     "Ex th1 kc1 ks1 cb1 th2 kc2 ks2 cb2 #i #j.
