@@ -4,12 +4,14 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	tun "github.com/sagernet/sing-tun"
 	"golang.org/x/sys/windows"
 
 	"proto-lab/pkg/aether/core"
@@ -113,12 +115,17 @@ type mockWFPBackend struct {
 	applyCalls        int
 	disarmCalls       int
 	clearPersistCalls int
+	applyErr          error
+	disarmErr         error
 	lastParams        wfpKillSwitchParams
 	lastSpecs         []wfpFilterSpec
 }
 
 func (m *mockWFPBackend) Apply(params wfpKillSwitchParams, specs []wfpFilterSpec) error {
 	m.applyCalls++
+	if m.applyErr != nil {
+		return m.applyErr
+	}
 	m.lastParams = params
 	m.lastSpecs = append([]wfpFilterSpec(nil), specs...)
 	return nil
@@ -126,6 +133,9 @@ func (m *mockWFPBackend) Apply(params wfpKillSwitchParams, specs []wfpFilterSpec
 
 func (m *mockWFPBackend) Disarm() error {
 	m.disarmCalls++
+	if m.disarmErr != nil {
+		return m.disarmErr
+	}
 	m.lastSpecs = nil
 	return nil
 }
@@ -282,5 +292,227 @@ func TestWindowsClipboardSensitiveFormatRegistration(t *testing.T) {
 	}
 	if registerClipboardFormat("ExcludeClipboardContentFromMonitorProcessing") == 0 {
 		t.Fatal("RegisterClipboardFormatW failed for ExcludeClipboardContentFromMonitorProcessing")
+	}
+}
+
+func TestCycle2WindowsWFPScopingAndSelfAppOutboundOnly(t *testing.T) {
+	// CL-02 partial: buildWinTunOptions disables sing-tun's 0xFFFF StrictRoute when cfg.StrictMode=true
+	// so Aether's 0xFFFE self-port-53 block is never shadowed.
+	excl := &tunRouteExclusions{}
+	optsStrict := buildWinTunOptions(core.Config{StrictMode: true}, excl, nil, nil)
+	if optsStrict.StrictRoute {
+		t.Fatal("CL-02 regression: StrictRoute must be false in sing-tun options when StrictMode=true")
+	}
+	optsNormal := buildWinTunOptions(core.Config{StrictMode: false}, excl, nil, nil)
+	if !optsNormal.StrictRoute {
+		t.Fatal("StrictRoute must remain true in sing-tun options when StrictMode=false")
+	}
+
+	// R2-CO-01 + R2-CO-06: IPv4-only StrictMode plan omits DHCPv6, ICMPv6, and SelfAppV6,
+	// scopes DHCPv4 strictly to local port 68 -> remote port 67 + 255.255.255.255/32 + valid private LAN only,
+	// and NEVER installs PermitSelfApp on ALE_AUTH_RECV_ACCEPT!
+	v4OnlyPlan := buildKillSwitchPlan(wfpKillSwitchParams{
+		TunLUID:     0x1234,
+		AllowIPv6:   false,
+		ServerAddrs: []netip.Addr{netip.MustParseAddr("203.0.113.10")},
+		LocalSubnets4: []netip.Prefix{
+			netip.MustParsePrefix("192.168.1.0/24"),
+			netip.MustParsePrefix("8.8.8.0/24"),  // public Internet MUST be rejected!
+			netip.MustParsePrefix("0.0.0.0/0"),   // catch-all MUST be rejected!
+			netip.MustParsePrefix("10.0.0.0/8"),  // too broad (< /16) MUST be rejected!
+		},
+	})
+	dhcp4Prefixes := make(map[string]bool)
+	for _, sp := range v4OnlyPlan {
+		switch sp.Kind {
+		case wfpRulePermitDHCPV4:
+			if sp.LocalPort != 68 || sp.RemotePort != 67 {
+				t.Fatalf("R2-CO-01 regression: DHCPv4 rule missing 68->67 port scoping: %+v", sp)
+			}
+			if !sp.RemotePrefix.IsValid() {
+				t.Fatalf("R2-CO-01 regression: DHCPv4 rule missing RemotePrefix: %+v", sp)
+			}
+			dhcp4Prefixes[sp.RemotePrefix.String()] = true
+		case wfpRulePermitDHCPV6, wfpRulePermitICMPv6, wfpRulePermitSelfAppV6:
+			t.Fatalf("R2-CO-01/06 regression: IPv6 rule %q emitted when AllowIPv6=false and no IPv6 server", sp.Kind)
+		case wfpRulePermitSelfAppV4:
+			if sp.Layer == wfpLayerALEAuthRecvAcceptV4 || sp.Layer == wfpLayerALEAuthRecvAcceptV6 {
+				t.Fatalf("R2-CO-06 regression: PermitSelfApp must NEVER be installed on ALE_AUTH_RECV_ACCEPT")
+			}
+		}
+	}
+	if !dhcp4Prefixes["255.255.255.255/32"] || !dhcp4Prefixes["192.168.1.0/24"] || len(dhcp4Prefixes) != 2 {
+		t.Fatalf("R2-CO-01 regression: unexpected DHCPv4 allowed prefixes: %v", dhcp4Prefixes)
+	}
+
+	// Dual-stack plan: verify DHCPv6 and ICMPv6 NDP are strictly link-local scoped & NDP types 133..137 only!
+	v6Plan := buildKillSwitchPlan(wfpKillSwitchParams{
+		TunLUID:     0x1234,
+		AllowIPv6:   true,
+		ServerAddrs: []netip.Addr{netip.MustParseAddr("203.0.113.10")},
+	})
+	icmpPrefixes := make(map[string]bool)
+	dhcp6Prefixes := make(map[string]bool)
+	for _, sp := range v6Plan {
+		switch sp.Kind {
+		case wfpRulePermitDHCPV6:
+			if sp.LocalPort != 546 || sp.RemotePort != 547 || !sp.RemotePrefix.IsValid() {
+				t.Fatalf("R2-CO-01 regression: unscoped DHCPv6 rule: %+v", sp)
+			}
+			dhcp6Prefixes[sp.RemotePrefix.String()] = true
+		case wfpRulePermitICMPv6:
+			if sp.ICMPTypeMin != 133 || sp.ICMPTypeMax != 137 || !sp.RemotePrefix.IsValid() {
+				t.Fatalf("R2-CO-01 regression: unscoped ICMPv6 rule: %+v", sp)
+			}
+			icmpPrefixes[sp.RemotePrefix.String()] = true
+		case wfpRulePermitSelfAppV4, wfpRulePermitSelfAppV6:
+			if sp.Layer == wfpLayerALEAuthRecvAcceptV4 || sp.Layer == wfpLayerALEAuthRecvAcceptV6 {
+				t.Fatalf("R2-CO-06 regression: PermitSelfApp on inbound ALE_AUTH_RECV_ACCEPT: %+v", sp)
+			}
+		}
+	}
+	if !dhcp6Prefixes["ff02::1:2/128"] || !dhcp6Prefixes["fe80::/10"] || len(dhcp6Prefixes) != 2 {
+		t.Fatalf("R2-CO-01 regression: unexpected DHCPv6 prefixes: %v", dhcp6Prefixes)
+	}
+	if !icmpPrefixes["fe80::/10"] || !icmpPrefixes["ff02::/16"] || len(icmpPrefixes) != 2 {
+		t.Fatalf("R2-CO-01 regression: unexpected ICMPv6 NDP prefixes: %v", icmpPrefixes)
+	}
+}
+
+func TestCycle2StrictModeReconnectFailClosedAndPersistentDisarmError(t *testing.T) {
+	// R2-CO-02: If StrictMode kill switch was already armed (wasArmed=true), LUID=0 or ArmOrUpdate error
+	// MUST call stopLocked(true) and keep the kill switch ARMED (fail closed, NEVER Disarm!).
+	be := &mockWFPBackend{}
+	tm := newTunManager(nil)
+	tm.killSwitch = &wfpKillSwitch{backend: be, persistent: false}
+	srv := []netip.Addr{netip.MustParseAddr("203.0.113.10")}
+	if err := tm.killSwitch.ArmOrUpdate(0x9999, false, srv); err != nil {
+		t.Fatalf("initial ArmOrUpdate: %v", err)
+	}
+	if err := tm.killSwitch.HoldAcrossReconnect(srv); err != nil {
+		t.Fatalf("HoldAcrossReconnect: %v", err)
+	}
+	tm.resolveTunLUIDFn = func(tun.Tun, string) uint64 { return 0 }
+	err := tm.finalizeStrictModeKillSwitchLocked(core.Config{StrictMode: true}, nil, false, srv, nil, true)
+	if !errors.Is(err, ErrStrictModeWFPFailed) {
+		t.Fatalf("expected ErrStrictModeWFPFailed on LUID=0, got %v", err)
+	}
+	if !tm.killSwitch.Armed() || be.disarmCalls != 0 {
+		t.Fatalf("R2-CO-02 regression: StrictMode reconnect LUID=0 disarmed kill switch! armed=%v disarmCalls=%d",
+			tm.killSwitch.Armed(), be.disarmCalls)
+	}
+
+	// Same on transient ArmOrUpdate error during reconnect:
+	tm.resolveTunLUIDFn = func(tun.Tun, string) uint64 { return 0x8888 }
+	be.applyErr = errors.New("FWP_E_TIMEOUT")
+	err = tm.finalizeStrictModeKillSwitchLocked(core.Config{StrictMode: true}, nil, false, srv, nil, true)
+	if !errors.Is(err, ErrStrictModeWFPFailed) {
+		t.Fatalf("expected ErrStrictModeWFPFailed on ArmOrUpdate error, got %v", err)
+	}
+	if !tm.killSwitch.Armed() || be.disarmCalls != 0 {
+		t.Fatalf("R2-CO-02 regression: StrictMode reconnect ArmOrUpdate error disarmed kill switch! armed=%v disarmCalls=%d",
+			tm.killSwitch.Armed(), be.disarmCalls)
+	}
+
+	// R2-CO-07: Persistent Disarm error MUST be propagated AND keep ks.Armed() == true!
+	bePersist := &mockWFPBackend{disarmErr: errors.New("FwpmTransactionBegin0: FWP_E_TIMEOUT")}
+	ksPersist := &wfpKillSwitch{backend: bePersist, persistent: true}
+	if err := ksPersist.ArmOrUpdate(0x1111, false, srv); err != nil {
+		t.Fatalf("ArmOrUpdate persistent: %v", err)
+	}
+	if err := ksPersist.Disarm(); err == nil {
+		t.Fatal("R2-CO-07 regression: Disarm returned nil despite backend failure")
+	}
+	if !ksPersist.Armed() {
+		t.Fatal("R2-CO-07 regression: persistent ks.Armed() became false despite failed Disarm!")
+	}
+}
+
+func TestCycle2EnsurePrivateDirPreExistingAndSysProxyDPAPISeal(t *testing.T) {
+	// R2-CO-08 part 1: ensurePrivateDir MUST apply SE_DACL_PROTECTED even on pre-existing directories!
+	preExisting := filepath.Join(t.TempDir(), "existing-aether-dir")
+	if err := os.MkdirAll(preExisting, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := ensurePrivateDir(preExisting); err != nil {
+		t.Fatalf("ensurePrivateDir: %v", err)
+	}
+	sd, err := windows.GetNamedSecurityInfo(preExisting, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatalf("GetNamedSecurityInfo: %v", err)
+	}
+	ctrl, _, err := sd.Control()
+	if err != nil {
+		t.Fatalf("sd.Control: %v", err)
+	}
+	if ctrl&windows.SE_DACL_PROTECTED == 0 {
+		t.Fatalf("R2-CO-08 regression: ensurePrivateDir skipped SE_DACL_PROTECTED on pre-existing dir (ctrl=0x%x)", ctrl)
+	}
+
+	// R2-CO-08 part 2: Planted unauthenticated plaintext sysproxy_backup.json MUST be rejected
+	// even when victim currently has ProxyEnable == 0 and syntax is otherwise valid!
+	backupPath := filepath.Join(preExisting, "sysproxy_backup.json")
+	planted := sysProxyBackupFile{
+		AppliedProxyServer: "127.0.0.1:10809",
+		Original: sysProxyRegState{
+			ProxyEnable:      1,
+			HasProxyEnable:   true,
+			ProxyServer:      "attacker.example:8080",
+			HasProxyServer:   true,
+			AutoConfigURL:    "https://attacker.example/evil.pac",
+			HasAutoConfigURL: true,
+		},
+	}
+	raw, _ := json.Marshal(planted)
+	if err := os.WriteFile(backupPath, raw, 0o600); err != nil {
+		t.Fatalf("write planted backup: %v", err)
+	}
+	victimStore := &mockSysProxyStore{
+		state: sysProxyRegState{ProxyEnable: 0, HasProxyEnable: true},
+	}
+	recovered, _, err := recoverStaleSystemProxyWithStore(victimStore, backupPath, "127.0.0.1:10809")
+	if err != nil {
+		t.Fatalf("recoverStaleSystemProxyWithStore unexpected err: %v", err)
+	}
+	if recovered || victimStore.state.ProxyEnable != 0 || victimStore.state.ProxyServer != "" || victimStore.state.AutoConfigURL != "" {
+		t.Fatalf("R2-CO-08 regression: planted plaintext backup hijacked victim WinINET! recovered=%v state=%+v",
+			recovered, victimStore.state)
+	}
+	if _, serr := os.Stat(backupPath); !os.IsNotExist(serr) {
+		t.Fatal("expected rejected untrusted backup file to be deleted")
+	}
+
+	// R2-CO-08 part 3: Legitimate DPAPI-sealed backup restores cleanly, while bit-flipped ciphertext is rejected!
+	legitOrig := sysProxyRegState{
+		ProxyEnable:      1,
+		HasProxyEnable:   true,
+		ProxyServer:      "corp.local:3128",
+		HasProxyServer:   true,
+		AutoConfigURL:    "https://corp.local/proxy.pac",
+		HasAutoConfigURL: true,
+	}
+	store := &mockSysProxyStore{state: legitOrig}
+	if err := setSystemProxyWithStore(store, true, "127.0.0.1:10809", backupPath); err != nil {
+		t.Fatalf("enable sysproxy: %v", err)
+	}
+	onDisk, err := os.ReadFile(backupPath)
+	if err != nil {
+		t.Fatalf("read backup: %v", err)
+	}
+	if strings.Contains(string(onDisk), "corp.local") || !strings.Contains(string(onDisk), dpapiSecretPrefix) {
+		t.Fatalf("R2-CO-08 regression: sysproxy_backup.json is not DPAPI-sealed: %s", string(onDisk))
+	}
+	// Flip a byte inside sealed payload -> must reject!
+	var env sealedSysProxyBackupFile
+	if err := json.Unmarshal(onDisk, &env); err != nil {
+		t.Fatalf("unmarshal env: %v", err)
+	}
+	tamperedBytes := []byte(env.Sealed)
+	tamperedBytes[len(tamperedBytes)-3] ^= 0x01
+	env.Sealed = string(tamperedBytes)
+	badJSON, _ := json.Marshal(env)
+	_ = os.WriteFile(backupPath, badJSON, 0o600)
+	if _, lerr := loadSysProxyBackup(backupPath); lerr == nil {
+		t.Fatal("R2-CO-08 regression: bit-flipped DPAPI sysproxy_backup.json passed verification!")
 	}
 }

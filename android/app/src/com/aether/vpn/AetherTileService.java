@@ -64,6 +64,16 @@ public class AetherTileService extends TileService {
     @Override
     public void onClick() {
         super.onClick();
+        // R2-CO-11: Protect VPN toggle/disconnect on lock screen so an unauthorized person
+        // with physical access to a locked device cannot 1-tap disable VPN from Quick Settings.
+        if (isLocked()) {
+            unlockAndRun(this::handleTileClick);
+            return;
+        }
+        handleTileClick();
+    }
+
+    private void handleTileClick() {
         if (AetherVpnService.isVpnRunning || AetherVpnService.isConnecting) {
             renderTile(Tile.STATE_INACTIVE, "Aether Helix", "Отключение...");
             Intent stop = new Intent(this, AetherVpnService.class);

@@ -143,6 +143,8 @@ public class MainActivity extends Activity {
     private final AtomicBoolean pollInFlight = new AtomicBoolean(false);
     private boolean pendingConnectAfterVpn = false;
     private boolean configLoaded = false;
+    // R2-CO-04: Serialize cold-start Keystore loadSavedConfig() strictly before external URI import.
+    private String pendingExternalImportUri = null;
     private boolean currentlyRunning = false;
     private boolean currentlyConnecting = false;
     private volatile long connectRequestedMs = 0L;
@@ -217,11 +219,27 @@ public class MainActivity extends Activity {
             final String extracted = incoming;
             intent.setAction(null);
             intent.setData(null);
-            uiHandler.postDelayed(() -> {
-                if (isFinishing() || isDestroyed()) return;
-                // CL-01: Always require explicit user confirmation dialog before applying external imports!
-                onImportUri(extracted, true);
-            }, 200);
+            if (!configLoaded) {
+                // R2-CO-04: Queue until loadSavedConfig() finishes so Keystore decrypt never races
+                // or overwrites imported fields/cleared IMAP credentials.
+                pendingExternalImportUri = extracted;
+            } else {
+                uiHandler.post(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    // CL-01: Always require explicit user confirmation dialog before applying external imports!
+                    onImportUri(extracted, true);
+                });
+            }
+        }
+    }
+
+    private void dispatchPendingExternalImportIfAny() {
+        String pending = pendingExternalImportUri;
+        if (pending != null && !pending.isEmpty()) {
+            pendingExternalImportUri = null;
+            if (!isFinishing() && !isDestroyed()) {
+                onImportUri(pending, true);
+            }
         }
     }
 
@@ -579,6 +597,10 @@ public class MainActivity extends Activity {
         swSplitTunnel.setPadding(dp(4), dp(12), dp(4), dp(6));
         swSplitTunnel.setOnCheckedChangeListener((buttonView, isChecked) -> {
             if (suppressSplitSave) return;
+            if (isChecked && savedBaseConfig != null && savedBaseConfig.optBoolean("strict_mode", false)) {
+                setSplitSwitch(false);
+                return;
+            }
             final android.content.Context appCtx = getApplicationContext();
             storeExec.execute(() -> AetherConfigStore.setSplitTunnelEnabled(appCtx, isChecked));
         });
@@ -839,7 +861,9 @@ public class MainActivity extends Activity {
         }
         if (savedProxyDomains != null && savedProxyDomains.length() > 0) o.put("proxy_domains", savedProxyDomains);
         if (savedEndpoints != null && savedEndpoints.length() > 0) o.put("endpoints", savedEndpoints);
-        o.put("split_tunnel", swSplitTunnel != null && swSplitTunnel.isChecked());
+        boolean strictMode = o.optBoolean("strict_mode", false);
+        // R2-CO-03: StrictMode always forces split_tunnel=false.
+        o.put("split_tunnel", !strictMode && swSplitTunnel != null && swSplitTunnel.isChecked());
         o.put("udp_relay", swUdpRelay == null || swUdpRelay.isChecked());
         String sniVal = etSni.getText().toString().trim();
         String qsniVal = etQuicSni.getText().toString().trim();
@@ -939,8 +963,10 @@ public class MainActivity extends Activity {
                     selectStealthSpinner(fallbackProfile);
                     selectDesyncSpinner(fallbackDesync);
                     setSplitSwitch(fallbackSplit);
+                    if (swSplitTunnel != null) swSplitTunnel.setEnabled(true);
                     setUdpSwitch(fallbackUdp);
                     configLoaded = true;
+                    dispatchPendingExternalImportIfAny();
                     return;
                 }
                 try {
@@ -949,9 +975,11 @@ public class MainActivity extends Activity {
                     selectStealthSpinner(fallbackProfile);
                     selectDesyncSpinner(fallbackDesync);
                     setSplitSwitch(fallbackSplit);
+                    if (swSplitTunnel != null) swSplitTunnel.setEnabled(true);
                     setUdpSwitch(fallbackUdp);
                 }
                 configLoaded = true;
+                dispatchPendingExternalImportIfAny();
             });
         });
     }
@@ -1117,14 +1145,14 @@ public class MainActivity extends Activity {
         return safe.length() > 0 ? safe : null;
     }
 
-    private void applyConfigJson(JSONObject c, String fallbackStealthProfile, boolean fallbackSplit, String fallbackDesync, boolean fallbackUdp, boolean isExternalImport) {
+    private void applyConfigJson(JSONObject c, String fallbackStealthProfile, boolean fallbackSplit, String fallbackDesync, boolean fallbackUdp, boolean isUriImport) {
         String prevCarrier = selectedCarrier();
         String prevProvider = selectedMailProvider();
         String prevImapAddr = etMailImapAddr != null ? etMailImapAddr.getText().toString().trim() : "";
 
         // XV-CO-03: Preserve complete base JSONObject (including non-UI fields such as
         // exit_static_pub, exit_psk, outer_pq, xhttp_down_host, xhttp_dial_ip, udp_fast_path,
-        // udp_sidecar_port, udp_bulk_mbps, etc.).
+        // udp_sidecar_port, udp_bulk_mbps, strict_mode, etc.).
         JSONObject baseCopy;
         try {
             baseCopy = new JSONObject(c.toString());
@@ -1141,8 +1169,15 @@ public class MainActivity extends Activity {
             baseCopy.remove("direct_domains");
         }
 
+        boolean strictMode = c.optBoolean("strict_mode", false);
+        if (strictMode) {
+            try { baseCopy.put("split_tunnel", false); } catch (Exception ignored) {}
+        }
+
         String newCarrier = c.optString("carrier", "auto");
-        boolean clearMailCreds = isExternalImport && VpnLifecycleController.shouldClearMailCredentialsOnExternalImport(
+        // R2-CO-04: Clear saved IMAP credentials on ANY URI import (both deep-link AND manual/clipboard!)
+        // that alters mail_imap_addr or mail_provider or switches carrier to "mail".
+        boolean clearMailCreds = isUriImport && VpnLifecycleController.shouldClearMailCredentialsOnExternalImport(
                 prevCarrier,
                 prevProvider,
                 prevImapAddr,
@@ -1173,8 +1208,12 @@ public class MainActivity extends Activity {
         savedDirectDomains = filteredDirect;
         savedProxyDomains = c.optJSONArray("proxy_domains");
         savedEndpoints = c.optJSONArray("endpoints");
-        boolean splitVal = c.has("split_tunnel") ? c.optBoolean("split_tunnel", fallbackSplit) : fallbackSplit;
+        // R2-CO-03: Force Split Tunnel switch OFF and disabled whenever strict_mode is enabled!
+        boolean splitVal = !strictMode && (c.has("split_tunnel") ? c.optBoolean("split_tunnel", fallbackSplit) : fallbackSplit);
         setSplitSwitch(splitVal);
+        if (swSplitTunnel != null) {
+            swSplitTunnel.setEnabled(!strictMode);
+        }
         boolean udpVal = c.has("udp_relay") ? c.optBoolean("udp_relay", fallbackUdp) : fallbackUdp;
         setUdpSwitch(udpVal);
         String sni = c.optString("sni", DEFAULT_SNI);
@@ -1280,6 +1319,14 @@ public class MainActivity extends Activity {
               .append(!exitPsk.isEmpty() ? ", exit_psk ✓" : "")
               .append('\n');
         }
+        String xhttpDialIp = cfg.optString("xhttp_dial_ip", "").trim();
+        String xhttpDownHost = cfg.optString("xhttp_down_host", "").trim();
+        if (!xhttpDialIp.isEmpty() || !xhttpDownHost.isEmpty()) {
+            sb.append("XHTTP override:");
+            if (!xhttpDialIp.isEmpty()) sb.append(" dial_ip=").append(xhttpDialIp);
+            if (!xhttpDownHost.isEmpty()) sb.append(" down_host=").append(xhttpDownHost);
+            sb.append('\n');
+        }
 
         JSONArray eps = cfg.optJSONArray("endpoints");
         if (eps != null && eps.length() > 0) {
@@ -1347,7 +1394,8 @@ public class MainActivity extends Activity {
         String prevCarrier = selectedCarrier();
         String prevProvider = selectedMailProvider();
         String prevImapAddr = etMailImapAddr != null ? etMailImapAddr.getText().toString().trim() : "";
-        boolean willClearMail = isExternal && VpnLifecycleController.shouldClearMailCredentialsOnExternalImport(
+        // R2-CO-04: Always evaluate mail credential clearing for BOTH manual/clipboard and external URI imports!
+        boolean willClearMail = VpnLifecycleController.shouldClearMailCredentialsOnExternalImport(
                 prevCarrier,
                 prevProvider,
                 prevImapAddr,
@@ -1363,7 +1411,7 @@ public class MainActivity extends Activity {
                 .setMessage(msg)
                 .setCancelable(true)
                 .setNegativeButton("Отмена", (d, w) -> Toast.makeText(this, "Импорт отменён", Toast.LENGTH_SHORT).show())
-                .setPositiveButton("Применить", (d, w) -> applyAndSaveImportedConfig(cfg, fallbackProf, fallbackSplit, fallbackDesync, fallbackUdp, isExternal))
+                .setPositiveButton("Применить", (d, w) -> applyAndSaveImportedConfig(cfg, fallbackProf, fallbackSplit, fallbackDesync, fallbackUdp))
                 .show();
     }
 
@@ -1372,10 +1420,9 @@ public class MainActivity extends Activity {
             String fallbackProf,
             boolean fallbackSplit,
             String fallbackDesync,
-            boolean fallbackUdp,
-            boolean isExternal
+            boolean fallbackUdp
     ) {
-        applyConfigJson(cfg, fallbackProf, fallbackSplit, fallbackDesync, fallbackUdp, isExternal);
+        applyConfigJson(cfg, fallbackProf, fallbackSplit, fallbackDesync, fallbackUdp, true);
         // CL-07: Clear URI input after import so raw PSK is not left visible in EditText.
         etUri.setText("");
         saveConfigAsync(
@@ -1413,15 +1460,22 @@ public class MainActivity extends Activity {
                 boolean fallbackUdp = AetherConfigStore.isUdpRelayEnabled(getApplicationContext());
                 uiHandler.post(() -> {
                     if (isFinishing() || isDestroyed()) return;
+                    // R2-CO-04: Trigger confirmation dialog whenever an imported URI touches IMAP
+                    // settings (even with carrier=auto!), endpoints, direct_domains, ZTB, or XHTTP overrides.
                     boolean hasHiddenOrRisky = isExternal
                             || (cfg.optJSONArray("endpoints") != null && cfg.optJSONArray("endpoints").length() > 0)
                             || (cfg.optJSONArray("direct_domains") != null && cfg.optJSONArray("direct_domains").length() > 0)
                             || !cfg.optString("exit_static_pub", "").trim().isEmpty()
-                            || AetherConfigStore.CARRIER_MAIL.equalsIgnoreCase(cfg.optString("carrier", ""));
+                            || !cfg.optString("exit_psk", "").trim().isEmpty()
+                            || !cfg.optString("xhttp_dial_ip", "").trim().isEmpty()
+                            || !cfg.optString("xhttp_down_host", "").trim().isEmpty()
+                            || AetherConfigStore.CARRIER_MAIL.equalsIgnoreCase(cfg.optString("carrier", ""))
+                            || cfg.has("mail_imap_addr")
+                            || cfg.has("mail_provider");
                     if (hasHiddenOrRisky) {
                         showImportConfirmationDialog(cfg, fallbackProf, fallbackSplit, fallbackDesync, fallbackUdp, isExternal);
                     } else {
-                        applyAndSaveImportedConfig(cfg, fallbackProf, fallbackSplit, fallbackDesync, fallbackUdp, false);
+                        applyAndSaveImportedConfig(cfg, fallbackProf, fallbackSplit, fallbackDesync, fallbackUdp);
                     }
                 });
             } catch (Exception e) {

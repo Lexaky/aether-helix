@@ -13,7 +13,10 @@ import (
 	"proto-lab/pkg/aether/netutil"
 )
 
-var errOuterDNSBogonOnly = errors.New("outer dns returned only non-public/bogon addresses")
+var (
+	errOuterDNSBogonOnly        = errors.New("outer dns returned only non-public/bogon addresses")
+	errOuterDNSStrictModeFailed = errors.New("strict mode: encrypted outer dns failed and plaintext fallback is disabled")
+)
 
 const (
 	outerDNSCacheTTL   = 60 * time.Second
@@ -44,6 +47,7 @@ type cachedOuterIPs struct {
 type androidOuterDialer struct {
 	mu             sync.RWMutex
 	systemDNS      []string
+	strictMode     bool
 	cache          map[string]cachedOuterIPs
 	secureLookupFn func(ctx context.Context, host string, upstreams []netutil.SecureDNSUpstream) ([]netip.Addr, error)
 	udpLookupFn    func(ctx context.Context, host string, servers []string) []netip.Addr
@@ -53,6 +57,32 @@ func newAndroidOuterDialer() *androidOuterDialer {
 	return &androidOuterDialer{
 		cache: make(map[string]cachedOuterIPs, 16),
 	}
+}
+
+// SetStrictMode toggles StrictMode on the Android outer dialer (R2-CO-03).
+// When true, ALL plaintext ISP UDP/53 and net.DefaultResolver fallbacks are disabled fail-closed.
+func (d *androidOuterDialer) SetStrictMode(enabled bool) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	if d.strictMode != enabled {
+		d.strictMode = enabled
+		if enabled {
+			clear(d.cache)
+		}
+	}
+	d.mu.Unlock()
+}
+
+func (d *androidOuterDialer) isStrictMode() bool {
+	if d == nil {
+		return false
+	}
+	d.mu.RLock()
+	v := d.strictMode
+	d.mu.RUnlock()
+	return v
 }
 
 // SetSystemDNS updates the list of underlying Android network DNS servers (IPv4 or IPv6).
@@ -139,10 +169,13 @@ func (d *androidOuterDialer) DialContext(ctx context.Context, network, addr stri
 	}
 
 	ips, rerr := d.resolveHost(ctx, cleanHost)
-	if errors.Is(rerr, errOuterDNSBogonOnly) {
+	if errors.Is(rerr, errOuterDNSBogonOnly) || errors.Is(rerr, errOuterDNSStrictModeFailed) {
 		return nil, fmt.Errorf("outer dial %s rejected: %w", addr, rerr)
 	}
 	if rerr != nil || len(ips) == 0 {
+		if d.isStrictMode() {
+			return nil, fmt.Errorf("outer dial %s rejected under strict_mode: %w", addr, errOuterDNSStrictModeFailed)
+		}
 		// Last-resort fallback to standard Go dialer (covers /etc/hosts or standard Linux environments).
 		return netutil.NewNoMPTCPDialer(12 * time.Second).DialContext(ctx, network, addr)
 	}
@@ -248,13 +281,15 @@ func (d *androidOuterDialer) resolveHost(ctx context.Context, host string) ([]ne
 		return false
 	}
 
+	strict := d.isStrictMode()
 	sysDNS := d.getSystemDNS()
 	if netutil.IsDomesticRUDomain(key) {
-		// Domestic RU hostnames (e.g. imap.yandex.ru): encrypted Yandex DoT first, then sysDNS/domestic UDP.
+		// Domestic RU hostnames (e.g. imap.yandex.ru): encrypted Yandex DoT first, then sysDNS/domestic UDP
+		// (R2-CO-03: plaintext UDP/53 fallback completely disabled under strict_mode).
 		dctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 		res, err := d.resolveSecure(dctx, key, netutil.DomesticSecureDNSUpstreams)
 		cancel()
-		if err != nil || !accept(res) {
+		if (err != nil || !accept(res)) && !strict {
 			if len(sysDNS) > 0 {
 				accept(d.resolveUDP(ctx, key, sysDNS))
 			}
@@ -263,19 +298,19 @@ func (d *androidOuterDialer) resolveHost(ctx context.Context, host string) ([]ne
 			}
 		}
 	} else {
-		// CL-12: Non-RU hostnames MUST query encrypted foreign DoH/DoT FIRST and NEVER fall back
-		// to Yandex plaintext UDP/53 (defaultDirectDNSUpstreams) or DomesticSecureDNSUpstreams.
+		// CL-12 + R2-CO-03: Non-RU hostnames MUST query encrypted foreign DoH/DoT FIRST, NEVER fall back
+		// to Yandex plaintext UDP/53, and under strict_mode NEVER fall back to plaintext ISP sysDNS.
 		fctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 		res, err := d.resolveSecure(fctx, key, netutil.ForeignSecureDNSUpstreams)
 		cancel()
-		if err != nil || !accept(res) {
+		if (err != nil || !accept(res)) && !strict {
 			if len(sysDNS) > 0 {
 				accept(d.resolveUDP(ctx, key, sysDNS))
 			}
 		}
 	}
 
-	if len(ips) == 0 {
+	if len(ips) == 0 && !strict {
 		lctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 		res, err := net.DefaultResolver.LookupNetIP(lctx, "ip", key)
 		cancel()
@@ -287,6 +322,9 @@ func (d *androidOuterDialer) resolveHost(ctx context.Context, host string) ([]ne
 	if len(ips) == 0 {
 		if sawBogonOnly {
 			return nil, fmt.Errorf("android outer dns lookup %s: %w", key, errOuterDNSBogonOnly)
+		}
+		if strict {
+			return nil, fmt.Errorf("android outer dns lookup %s: %w", key, errOuterDNSStrictModeFailed)
 		}
 		return nil, fmt.Errorf("android outer dns lookup %s failed", key)
 	}

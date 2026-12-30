@@ -289,8 +289,10 @@ func Handler(ctx context.Context, req ycRequest) (ycResponse, error) {
 		return ycResponse{StatusCode: 400, Body: "target override forbidden"}, nil
 	}
 
-	if req.RequestContext.EventType == "CONNECT" || req.RequestContext.EventType == "DISCONNECT" {
-		return ycResponse{StatusCode: 200}, nil
+	// R2-CO-14: This bridge is strictly a stateless HTTPS POST (/sync) relay because Yandex API Gateway
+	// omits HTTP auth headers on WebSocket MESSAGE/DISCONNECT frames; fail closed on WebSocket events.
+	if req.RequestContext.EventType != "" {
+		return ycResponse{StatusCode: 404, Body: "not found"}, nil
 	}
 
 	var payload []byte

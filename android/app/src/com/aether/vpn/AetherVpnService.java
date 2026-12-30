@@ -326,9 +326,15 @@ public class AetherVpnService extends VpnService {
                     cfg.put("desync_mode", dm);
                 }
             }
+            boolean strictMode = cfg.optBoolean("strict_mode", false);
             boolean splitTunnel = cfg.has("split_tunnel")
                     ? cfg.optBoolean("split_tunnel", AetherConfigStore.DEFAULT_SPLIT_TUNNEL)
                     : AetherConfigStore.isSplitTunnelEnabled(this);
+            // R2-CO-03: StrictMode forces split_tunnel=false so zero bypass apps or local subnets escape tun0.
+            if (strictMode) {
+                splitTunnel = false;
+            }
+            cfg.put("strict_mode", strictMode);
             cfg.put("split_tunnel", splitTunnel);
             boolean udpRelay = cfg.has("udp_relay")
                     ? cfg.optBoolean("udp_relay", AetherConfigStore.DEFAULT_UDP_RELAY)
@@ -352,7 +358,7 @@ public class AetherVpnService extends VpnService {
 
             JSONObject status = AetherCoreBridge.httpJson(this, "POST", "/api/start", cfg, isMailCarrier ? 35000 : 25000);
             if (isStaleGen(myGen)) {
-                try { AetherCoreBridge.httpJson(getApplicationContext(), "POST", "/api/stop", new JSONObject(), 2000); } catch (Exception ignored) {}
+                handleStaleConnect(myGen, false);
                 return;
             }
             String activeCar = status.optString("active_carrier", "helix");
@@ -378,13 +384,17 @@ public class AetherVpnService extends VpnService {
                 b.setUnderlyingNetworks(null); // Seamless Android 10+ Wi-Fi <-> LTE roaming; inherits metered status (AUD-22)
             }
             // Dual-stack IPv6 TUN capture closes Russian LTE/5G & GPON Wi-Fi IPv6 bypass leaks.
-            // CL-10: Track failure explicitly and notify Go core to suppress AAAA/HTTPS/SVCB records.
+            // CL-10 + R2-CO-03: Fail closed under strict_mode if IPv6 route cannot be established;
+            // otherwise track failure explicitly and notify Go core to suppress AAAA/HTTPS/SVCB records.
             boolean ipv6Disabled = false;
             try {
                 b.addAddress("fd88::1", 126);
                 b.addRoute("::", 0);
                 b.addDnsServer("2606:4700:4700::1111");
             } catch (Exception e) {
+                if (strictMode) {
+                    throw new Exception("StrictMode: не удалось настроить IPv6-маршрут TUN (" + e.getMessage() + ")");
+                }
                 ipv6Disabled = true;
                 Log.w(TAG, "IPv6 TUN route failed (enabling Go AAAA/HTTPS/SVCB suppression): " + e.getMessage());
             }
@@ -394,8 +404,9 @@ public class AetherVpnService extends VpnService {
             } catch (Exception e) {
                 Log.w(TAG, "addDisallowedApplication warning: " + e.getMessage());
             }
-            // CL-10: Gate LAN/link-local/multicast route exclusions strictly on splitTunnel!
-            if (splitTunnel) {
+            // CL-10 + R2-CO-03: Gate LAN/link-local/multicast route exclusions AND BYPASS_RU_PACKAGES
+            // strictly on (splitTunnel && !strictMode)!
+            if (splitTunnel && !strictMode) {
                 if (Build.VERSION.SDK_INT >= 33) {
                     Api33RouteHelper.excludeLocalSubnets(b);
                 }
@@ -410,18 +421,22 @@ public class AetherVpnService extends VpnService {
             if (localVpn == null) {
                 throw new Exception("Android VpnService.establish() вернул null (нет разрешения VPN)");
             }
-            if (isStaleGen(myGen)) {
-                try { localVpn.close(); } catch (Exception ignored) {}
-                localVpn = null;
-                try { AetherCoreBridge.httpJson(getApplicationContext(), "POST", "/api/stop", new JSONObject(), 2000); } catch (Exception ignored) {}
-                return;
-            }
             ParcelFileDescriptor prevVpn;
             synchronized (tunLock) {
                 if (isStaleGen(myGen)) {
+                    if (lifecycle.isSupersededByConnect(myGen)) {
+                        // R2-CO-10: b.establish() already replaced kernel tun0 atomically; preserve localVpn
+                        // inside vpnInterface so tun0 stays active until the newer ACTION_CONNECT swaps it!
+                        prevVpn = vpnInterface;
+                        vpnInterface = localVpn;
+                        if (prevVpn != null && prevVpn != localVpn) {
+                            try { prevVpn.close(); } catch (Exception ignored) {}
+                        }
+                        return;
+                    }
                     try { localVpn.close(); } catch (Exception ignored) {}
                     localVpn = null;
-                    try { AetherCoreBridge.httpJson(getApplicationContext(), "POST", "/api/stop", new JSONObject(), 2000); } catch (Exception ignored) {}
+                    handleStaleConnect(myGen, true);
                     return;
                 }
                 prevVpn = vpnInterface;
@@ -451,8 +466,7 @@ public class AetherVpnService extends VpnService {
                 activePfd = vpnInterface;
             }
             if (activePfd == null || isStaleGen(myGen)) {
-                closeInterfaceOnly();
-                try { AetherCoreBridge.httpJson(getApplicationContext(), "POST", "/api/stop", new JSONObject(), 2000); } catch (Exception ignored) {}
+                handleStaleConnect(myGen, true);
                 return;
             }
             boolean tunOk = AetherCoreBridge.sendTunFd(this, activePfd.getFileDescriptor());
@@ -460,22 +474,19 @@ public class AetherVpnService extends VpnService {
                 throw new Exception("Не удалось подключить TUN fd к sing-tun gVisor (отмена во избежание blackhole)");
             }
             if (isStaleGen(myGen)) {
-                closeInterfaceOnly();
-                try { AetherCoreBridge.httpJson(getApplicationContext(), "POST", "/api/stop", new JSONObject(), 2000); } catch (Exception ignored) {}
+                handleStaleConnect(myGen, true);
                 return;
             }
 
             if (!lifecycle.markConnected(myGen, carrier, host)) {
-                closeInterfaceOnly();
-                try { AetherCoreBridge.httpJson(getApplicationContext(), "POST", "/api/stop", new JSONObject(), 2000); } catch (Exception ignored) {}
+                handleStaleConnect(myGen, true);
                 return;
             }
             syncStaticState();
             registerDefaultNetworkMonitor(myGen);
             if (isStaleGen(myGen)) {
                 unregisterNetworkCallback();
-                closeInterfaceOnly();
-                try { AetherCoreBridge.httpJson(getApplicationContext(), "POST", "/api/stop", new JSONObject(), 2000); } catch (Exception ignored) {}
+                handleStaleConnect(myGen, true);
                 return;
             }
             AetherConfigStore.saveState(this, true, true, carrier, host, "");
@@ -488,7 +499,10 @@ public class AetherVpnService extends VpnService {
             AetherTileService.requestRefresh(this);
         } catch (Exception e) {
             if (isStaleGen(myGen)) {
-                closeInterfaceOnly();
+                // R2-CO-10: Do NOT tear down the live vpnInterface when superseded by a newer ACTION_CONNECT!
+                if (!lifecycle.isSupersededByConnect(myGen)) {
+                    closeInterfaceOnly();
+                }
                 return;
             }
             Log.e(TAG, "connectVpn failed", e);
@@ -642,6 +656,22 @@ public class AetherVpnService extends VpnService {
                 AetherCoreBridge.httpJson(getApplicationContext(), "POST", "/api/network-change", body, 2500);
             } catch (Exception ignored) {}
         }, "aether-net-handover").start();
+    }
+
+    // R2-CO-10: When a connect attempt is superseded by a newer ACTION_CONNECT queued on
+    // lifecycleExec, preserve the live vpnInterface (tun0) so the newer connect replaces it
+    // atomically without opening a 25-35s cleartext leak window (CL-10). Only tear down on
+    // disconnect, revoke, or destroy.
+    private void handleStaleConnect(long myGen, boolean mayCloseInterface) {
+        if (lifecycle.isSupersededByConnect(myGen)) {
+            return;
+        }
+        if (mayCloseInterface) {
+            closeInterfaceOnly();
+        }
+        try {
+            AetherCoreBridge.httpJson(getApplicationContext(), "POST", "/api/stop", new JSONObject(), 2000);
+        } catch (Exception ignored) {}
     }
 
     private void closeInterfaceOnly() {

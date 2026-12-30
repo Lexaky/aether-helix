@@ -71,6 +71,11 @@ var (
 		Data1: 0xb235ae9a, Data2: 0x1d64, Data3: 0x49b8,
 		Data4: [8]byte{0xa4, 0x4c, 0x5f, 0xf3, 0xd9, 0x09, 0x50, 0x45},
 	}
+	// FWPM_CONDITION_IP_LOCAL_PORT (also aliased as FWPM_CONDITION_ICMP_TYPE in Windows SDK fwpmu.h).
+	wfpCondIPLocalPort = windows.GUID{
+		Data1: 0x0c1ba1af, Data2: 0x5765, Data3: 0x453f,
+		Data4: [8]byte{0xaf, 0x22, 0xa8, 0xf7, 0x91, 0xac, 0x77, 0x5b},
+	}
 	wfpCondIPRemotePort = windows.GUID{
 		Data1: 0xc35a604d, Data2: 0xd22b, Data3: 0x4e1a,
 		Data4: [8]byte{0x91, 0xb4, 0x68, 0xf6, 0x74, 0xee, 0x67, 0x4b},
@@ -87,10 +92,12 @@ const (
 	wfpProviderFlagPersistent   uint32 = 0x00000001
 	wfpSubLayerFlagPersistent   uint32 = 0x00000001
 	wfpFilterFlagPersistent     uint32 = 0x00000001
-	wfpFilterFlagClearAction    uint32 = 0x00000008
+	// Note (R2-CO-06): FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT is intentionally NEVER set on Aether
+	// PERMIT filters so lower-weight security sublayers (Windows Defender Firewall) retain veto rights.
 	wfpActionBlock              uint32 = 0x00001001
 	wfpActionPermit             uint32 = 0x00001002
 	wfpMatchEqual               uint32 = 0
+	wfpMatchRange               uint32 = 5
 	wfpTypeUint8                uint32 = 1
 	wfpTypeUint16               uint32 = 2
 	wfpTypeUint32               uint32 = 3
@@ -98,6 +105,7 @@ const (
 	wfpTypeByteBlob             uint32 = 12
 	wfpTypeV4AddrMask           uint32 = 256
 	wfpTypeV6AddrMask           uint32 = 257
+	wfpTypeRange                uint32 = 258
 	wfpErrAlreadyExists         uint32 = 0x80320009
 	wfpErrFilterNotFound        uint32 = 0x80320003
 	wfpErrSubLayerNotFound      uint32 = 0x80320007
@@ -189,6 +197,11 @@ type wfpV6AddrAndMask struct {
 	PrefixLength uint8
 }
 
+type wfpRange struct {
+	ValueLow  wfpValue
+	ValueHigh wfpValue
+}
+
 var (
 	modFwpuclnt                  = windows.NewLazySystemDLL("fwpuclnt.dll")
 	modIphlpapi                  = windows.NewLazySystemDLL("iphlpapi.dll")
@@ -225,10 +238,11 @@ func interfaceIndexToLUID(ifIndex int) (uint64, error) {
 
 // wfpKillSwitchParams describes the exact policy to apply to Aether's WFP sublayer.
 type wfpKillSwitchParams struct {
-	Persistent  bool
-	TunLUID     uint64       // 0 while reconnecting (blocks all non-Aether/non-loopback traffic!)
-	AllowIPv6   bool         // true only when IPv6 TUN is active; false blocks all non-loopback IPv6
-	ServerAddrs []netip.Addr // optional resolved server/carrier endpoints (informational / strict pinning)
+	Persistent    bool
+	TunLUID       uint64         // 0 while reconnecting (blocks all non-Aether/non-loopback traffic!)
+	AllowIPv6     bool           // true only when IPv6 TUN is active; false blocks all non-loopback IPv6
+	ServerAddrs   []netip.Addr   // optional resolved server/carrier endpoints (informational / strict pinning)
+	LocalSubnets4 []netip.Prefix // optional physical NIC private/link-local IPv4 subnets for unicast DHCPv4 RENEW
 }
 
 type wfpRuleKind string
@@ -255,20 +269,95 @@ const (
 
 // wfpFilterSpec is a testable declarative rule specification compiled into Win32 FWPM_FILTER0.
 type wfpFilterSpec struct {
-	Kind       wfpRuleKind
-	Name       string
-	Layer      windows.GUID
-	Action     uint32
-	Weight     uint8
-	Persistent bool
-	TunLUID    uint64
-	RemoteAddr netip.Addr
+	Kind         wfpRuleKind
+	Name         string
+	Layer        windows.GUID
+	Action       uint32
+	Weight       uint8
+	Persistent   bool
+	TunLUID      uint64
+	RemoteAddr   netip.Addr
+	RemotePrefix netip.Prefix
+	LocalPort    uint16
+	RemotePort   uint16
+	ICMPTypeMin  uint16
+	ICMPTypeMax  uint16
+}
+
+var (
+	wfpPrefixLoopbackV4    = netip.MustParsePrefix("127.0.0.0/8")
+	wfpPrefixLoopbackV6    = netip.MustParsePrefix("::1/128")
+	wfpPrefixBroadcastV4   = netip.MustParsePrefix("255.255.255.255/32")
+	wfpPrefixDHCPv6Mcast   = netip.MustParsePrefix("ff02::1:2/128")
+	wfpPrefixLinkLocalV6   = netip.MustParsePrefix("fe80::/10")
+	wfpPrefixLinkMcastV6   = netip.MustParsePrefix("ff02::/16")
+	wfpLocalDHCPv4Nets     = []netip.Prefix{
+		netip.MustParsePrefix("10.0.0.0/8"),
+		netip.MustParsePrefix("172.16.0.0/12"),
+		netip.MustParsePrefix("192.168.0.0/16"),
+		netip.MustParsePrefix("169.254.0.0/16"),
+		netip.MustParsePrefix("100.64.0.0/10"),
+	}
+)
+
+// isLocalDHCPv4Subnet reports whether pfx is a valid non-public local IPv4 subnet (/16../32
+// inside RFC1918, APIPA link-local, or CGNAT) safe to allow for unicast DHCPv4 RENEW (R2-CO-01).
+func isLocalDHCPv4Subnet(pfx netip.Prefix) bool {
+	if !pfx.IsValid() {
+		return false
+	}
+	pfx = pfx.Masked()
+	addr := pfx.Addr()
+	if !addr.Is4() || addr.IsLoopback() || addr.IsUnspecified() || addr.IsMulticast() {
+		return false
+	}
+	if pfx.Bits() < 16 {
+		return false
+	}
+	for _, allowed := range wfpLocalDHCPv4Nets {
+		if allowed.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasIPv6ServerAddr(addrs []netip.Addr) bool {
+	for _, raw := range addrs {
+		ip := raw.Unmap()
+		if ip.IsValid() && ip.Is6() && !ip.IsLoopback() && !ip.IsUnspecified() {
+			return true
+		}
+	}
+	return false
+}
+
+func prefixToWFPv4(pfx netip.Prefix) *wfpV4AddrAndMask {
+	pfx = pfx.Masked()
+	a4 := pfx.Addr().As4()
+	bits := pfx.Bits()
+	var mask uint32
+	if bits > 0 {
+		mask = ^uint32(0) << uint(32-bits)
+	}
+	return &wfpV4AddrAndMask{
+		Addr: binary.BigEndian.Uint32(a4[:]),
+		Mask: mask,
+	}
+}
+
+func prefixToWFPv6(pfx netip.Prefix) *wfpV6AddrAndMask {
+	pfx = pfx.Masked()
+	return &wfpV6AddrAndMask{
+		Addr:         pfx.Addr().As16(),
+		PrefixLength: uint8(pfx.Bits()),
+	}
 }
 
 // buildKillSwitchPlan computes the complete ordered WFP filter plan for Aether's sublayer.
 // Pure function so unit tests verify every security invariant without mutating live host WFP.
 func buildKillSwitchPlan(p wfpKillSwitchParams) []wfpFilterSpec {
-	specs := make([]wfpFilterSpec, 0, 20+len(p.ServerAddrs)*2)
+	specs := make([]wfpFilterSpec, 0, 24+len(p.ServerAddrs)*2+len(p.LocalSubnets4))
 	add := func(kind wfpRuleKind, name string, layer windows.GUID, action uint32, weight uint8) {
 		specs = append(specs, wfpFilterSpec{
 			Kind:       kind,
@@ -281,26 +370,116 @@ func buildKillSwitchPlan(p wfpKillSwitchParams) []wfpFilterSpec {
 		})
 	}
 
-	// 1. Loopback always permitted (SOCKS5/HTTP local proxy + local IPC) on Connect & RecvAccept.
-	add(wfpRulePermitLoopbackV4, "Aether KS Permit Loopback V4 Out", wfpLayerALEAuthConnectV4, wfpActionPermit, 15)
-	add(wfpRulePermitLoopbackV4, "Aether KS Permit Loopback V4 In", wfpLayerALEAuthRecvAcceptV4, wfpActionPermit, 15)
-	add(wfpRulePermitLoopbackV6, "Aether KS Permit Loopback V6 Out", wfpLayerALEAuthConnectV6, wfpActionPermit, 15)
-	add(wfpRulePermitLoopbackV6, "Aether KS Permit Loopback V6 In", wfpLayerALEAuthRecvAcceptV6, wfpActionPermit, 15)
+	allowV6Infra := p.AllowIPv6 || hasIPv6ServerAddr(p.ServerAddrs)
 
-	// 2. DHCP + ICMPv6 NDP so physical NIC retains network lease while kill-switch is armed.
-	add(wfpRulePermitDHCPV4, "Aether KS Permit DHCPv4", wfpLayerALEAuthConnectV4, wfpActionPermit, 14)
-	add(wfpRulePermitDHCPV6, "Aether KS Permit DHCPv6", wfpLayerALEAuthConnectV6, wfpActionPermit, 14)
-	add(wfpRulePermitICMPv6, "Aether KS Permit ICMPv6 NDP", wfpLayerALEAuthConnectV6, wfpActionPermit, 14)
+	// 1. Loopback always permitted (SOCKS5/HTTP local proxy + local IPC) on Connect & RecvAccept.
+	specs = append(specs,
+		wfpFilterSpec{Kind: wfpRulePermitLoopbackV4, Name: "Aether KS Permit Loopback V4 Out", Layer: wfpLayerALEAuthConnectV4, Action: wfpActionPermit, Weight: 15, Persistent: p.Persistent, RemotePrefix: wfpPrefixLoopbackV4},
+		wfpFilterSpec{Kind: wfpRulePermitLoopbackV4, Name: "Aether KS Permit Loopback V4 In", Layer: wfpLayerALEAuthRecvAcceptV4, Action: wfpActionPermit, Weight: 15, Persistent: p.Persistent, RemotePrefix: wfpPrefixLoopbackV4},
+		wfpFilterSpec{Kind: wfpRulePermitLoopbackV6, Name: "Aether KS Permit Loopback V6 Out", Layer: wfpLayerALEAuthConnectV6, Action: wfpActionPermit, Weight: 15, Persistent: p.Persistent, RemotePrefix: wfpPrefixLoopbackV6},
+		wfpFilterSpec{Kind: wfpRulePermitLoopbackV6, Name: "Aether KS Permit Loopback V6 In", Layer: wfpLayerALEAuthRecvAcceptV6, Action: wfpActionPermit, Weight: 15, Persistent: p.Persistent, RemotePrefix: wfpPrefixLoopbackV6},
+	)
+
+	// 2. Strictly scoped DHCP + link-local ICMPv6 NDP (R2-CO-01: NEVER unscoped public Internet!).
+	// DHCPv4: UDP local port 68 -> remote port 67 to broadcast 255.255.255.255/32 + local physical subnet(s).
+	specs = append(specs, wfpFilterSpec{
+		Kind:         wfpRulePermitDHCPV4,
+		Name:         "Aether KS Permit DHCPv4 Broadcast",
+		Layer:        wfpLayerALEAuthConnectV4,
+		Action:       wfpActionPermit,
+		Weight:       14,
+		Persistent:   p.Persistent,
+		RemotePrefix: wfpPrefixBroadcastV4,
+		LocalPort:    68,
+		RemotePort:   67,
+	})
+	seenDHCP4 := make(map[netip.Prefix]struct{}, len(p.LocalSubnets4))
+	for _, rawPfx := range p.LocalSubnets4 {
+		pfx := rawPfx.Masked()
+		if !isLocalDHCPv4Subnet(pfx) {
+			continue
+		}
+		if _, dup := seenDHCP4[pfx]; dup {
+			continue
+		}
+		seenDHCP4[pfx] = struct{}{}
+		specs = append(specs, wfpFilterSpec{
+			Kind:         wfpRulePermitDHCPV4,
+			Name:         "Aether KS Permit DHCPv4 Local " + pfx.String(),
+			Layer:        wfpLayerALEAuthConnectV4,
+			Action:       wfpActionPermit,
+			Weight:       14,
+			Persistent:   p.Persistent,
+			RemotePrefix: pfx,
+			LocalPort:    68,
+			RemotePort:   67,
+		})
+	}
+
+	// DHCPv6 & ICMPv6 NDP only when IPv6 TUN or an IPv6 outer server is in use, and strictly link-local!
+	if allowV6Infra {
+		specs = append(specs,
+			wfpFilterSpec{
+				Kind:         wfpRulePermitDHCPV6,
+				Name:         "Aether KS Permit DHCPv6 Multicast",
+				Layer:        wfpLayerALEAuthConnectV6,
+				Action:       wfpActionPermit,
+				Weight:       14,
+				Persistent:   p.Persistent,
+				RemotePrefix: wfpPrefixDHCPv6Mcast,
+				LocalPort:    546,
+				RemotePort:   547,
+			},
+			wfpFilterSpec{
+				Kind:         wfpRulePermitDHCPV6,
+				Name:         "Aether KS Permit DHCPv6 LinkLocal",
+				Layer:        wfpLayerALEAuthConnectV6,
+				Action:       wfpActionPermit,
+				Weight:       14,
+				Persistent:   p.Persistent,
+				RemotePrefix: wfpPrefixLinkLocalV6,
+				LocalPort:    546,
+				RemotePort:   547,
+			},
+			// ICMPv6 NDP (types 133..137 ONLY: RS/RA/NS/NA/Redirect) restricted strictly to fe80::/10 & ff02::/16.
+			wfpFilterSpec{
+				Kind:         wfpRulePermitICMPv6,
+				Name:         "Aether KS Permit ICMPv6 NDP LinkLocal",
+				Layer:        wfpLayerALEAuthConnectV6,
+				Action:       wfpActionPermit,
+				Weight:       14,
+				Persistent:   p.Persistent,
+				RemotePrefix: wfpPrefixLinkLocalV6,
+				ICMPTypeMin:  133,
+				ICMPTypeMax:  137,
+			},
+			wfpFilterSpec{
+				Kind:         wfpRulePermitICMPv6,
+				Name:         "Aether KS Permit ICMPv6 NDP Multicast",
+				Layer:        wfpLayerALEAuthConnectV6,
+				Action:       wfpActionPermit,
+				Weight:       14,
+				Persistent:   p.Persistent,
+				RemotePrefix: wfpPrefixLinkMcastV6,
+				ICMPTypeMin:  133,
+				ICMPTypeMax:  137,
+			},
+		)
+	}
 
 	// 3. Never allow plaintext port 53 even from aether-pc.exe when StrictMode kill-switch is active.
-	add(wfpRuleBlockSelfPort53V4, "Aether KS Block Self DNS53 V4", wfpLayerALEAuthConnectV4, wfpActionBlock, 14)
-	add(wfpRuleBlockSelfPort53V6, "Aether KS Block Self DNS53 V6", wfpLayerALEAuthConnectV6, wfpActionBlock, 14)
+	specs = append(specs,
+		wfpFilterSpec{Kind: wfpRuleBlockSelfPort53V4, Name: "Aether KS Block Self DNS53 V4", Layer: wfpLayerALEAuthConnectV4, Action: wfpActionBlock, Weight: 14, Persistent: p.Persistent, RemotePort: 53},
+		wfpFilterSpec{Kind: wfpRuleBlockSelfPort53V6, Name: "Aether KS Block Self DNS53 V6", Layer: wfpLayerALEAuthConnectV6, Action: wfpActionBlock, Weight: 14, Persistent: p.Persistent, RemotePort: 53},
+	)
 
-	// 4. Permit aether-pc.exe outer tunnel traffic (and explicitly permit resolved server IPs when known).
+	// 4. Permit aether-pc.exe outbound outer tunnel connections ONLY on ALE_AUTH_CONNECT
+	// (R2-CO-06: NEVER on inbound ALE_AUTH_RECV_ACCEPT, NEVER with CLEAR_ACTION_RIGHT,
+	// and omit IPv6 self-app permit when IPv6 is disabled and no IPv6 server is configured).
 	add(wfpRulePermitSelfAppV4, "Aether KS Permit Self App V4 Out", wfpLayerALEAuthConnectV4, wfpActionPermit, 13)
-	add(wfpRulePermitSelfAppV6, "Aether KS Permit Self App V6 Out", wfpLayerALEAuthConnectV6, wfpActionPermit, 13)
-	add(wfpRulePermitSelfAppV4, "Aether KS Permit Self App V4 In", wfpLayerALEAuthRecvAcceptV4, wfpActionPermit, 13)
-	add(wfpRulePermitSelfAppV6, "Aether KS Permit Self App V6 In", wfpLayerALEAuthRecvAcceptV6, wfpActionPermit, 13)
+	if allowV6Infra {
+		add(wfpRulePermitSelfAppV6, "Aether KS Permit Self App V6 Out", wfpLayerALEAuthConnectV6, wfpActionPermit, 13)
+	}
 
 	seen := make(map[netip.Addr]struct{}, len(p.ServerAddrs))
 	for _, rawIP := range p.ServerAddrs {
@@ -314,23 +493,25 @@ func buildKillSwitchPlan(p wfpKillSwitchParams) []wfpFilterSpec {
 		seen[ip] = struct{}{}
 		if ip.Is4() {
 			specs = append(specs, wfpFilterSpec{
-				Kind:       wfpRulePermitServerIPv4,
-				Name:       "Aether KS Permit Server V4 " + ip.String(),
-				Layer:      wfpLayerALEAuthConnectV4,
-				Action:     wfpActionPermit,
-				Weight:     13,
-				Persistent: p.Persistent,
-				RemoteAddr: ip,
+				Kind:         wfpRulePermitServerIPv4,
+				Name:         "Aether KS Permit Server V4 " + ip.String(),
+				Layer:        wfpLayerALEAuthConnectV4,
+				Action:       wfpActionPermit,
+				Weight:       13,
+				Persistent:   p.Persistent,
+				RemoteAddr:   ip,
+				RemotePrefix: netip.PrefixFrom(ip, 32),
 			})
 		} else {
 			specs = append(specs, wfpFilterSpec{
-				Kind:       wfpRulePermitServerIPv6,
-				Name:       "Aether KS Permit Server V6 " + ip.String(),
-				Layer:      wfpLayerALEAuthConnectV6,
-				Action:     wfpActionPermit,
-				Weight:     13,
-				Persistent: p.Persistent,
-				RemoteAddr: ip,
+				Kind:         wfpRulePermitServerIPv6,
+				Name:         "Aether KS Permit Server V6 " + ip.String(),
+				Layer:        wfpLayerALEAuthConnectV6,
+				Action:       wfpActionPermit,
+				Weight:       13,
+				Persistent:   p.Persistent,
+				RemoteAddr:   ip,
+				RemotePrefix: netip.PrefixFrom(ip, 128),
 			})
 		}
 	}
@@ -394,17 +575,18 @@ func (k *wfpKillSwitch) SetPersistent(persistent bool) {
 	k.mu.Unlock()
 }
 
-func (k *wfpKillSwitch) ArmOrUpdate(tunLUID uint64, allowIPv6 bool, serverAddrs []netip.Addr) error {
+func (k *wfpKillSwitch) ArmOrUpdate(tunLUID uint64, allowIPv6 bool, serverAddrs []netip.Addr, localSubnets4 ...netip.Prefix) error {
 	if k == nil {
 		return nil
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	params := wfpKillSwitchParams{
-		Persistent:  k.persistent,
-		TunLUID:     tunLUID,
-		AllowIPv6:   allowIPv6,
-		ServerAddrs: append([]netip.Addr(nil), serverAddrs...),
+		Persistent:    k.persistent,
+		TunLUID:       tunLUID,
+		AllowIPv6:     allowIPv6,
+		ServerAddrs:   append([]netip.Addr(nil), serverAddrs...),
+		LocalSubnets4: append([]netip.Prefix(nil), localSubnets4...),
 	}
 	specs := buildKillSwitchPlan(params)
 	if err := k.backend.Apply(params, specs); err != nil {
@@ -431,10 +613,11 @@ func (k *wfpKillSwitch) HoldAcrossReconnect(serverAddrs []netip.Addr) error {
 		addrs = k.lastParams.ServerAddrs
 	}
 	params := wfpKillSwitchParams{
-		Persistent:  k.persistent,
-		TunLUID:     0,
-		AllowIPv6:   false,
-		ServerAddrs: append([]netip.Addr(nil), addrs...),
+		Persistent:    k.persistent,
+		TunLUID:       0,
+		AllowIPv6:     false,
+		ServerAddrs:   append([]netip.Addr(nil), addrs...),
+		LocalSubnets4: append([]netip.Prefix(nil), k.lastParams.LocalSubnets4...),
 	}
 	specs := buildKillSwitchPlan(params)
 	if err := k.backend.Apply(params, specs); err != nil {
@@ -451,8 +634,11 @@ func (k *wfpKillSwitch) Disarm() error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	err := k.backend.Disarm()
-	k.armed = false
-	k.lastParams = wfpKillSwitchParams{}
+	// R2-CO-07: If persistent disarm failed, keep k.armed=true so callers know filters remain stuck in BFE.
+	if err == nil || !k.persistent {
+		k.armed = false
+		k.lastParams = wfpKillSwitchParams{}
+	}
 	return err
 }
 
@@ -543,6 +729,19 @@ func fwpmGetSelfAppID() (*wfpByteBlob, error) {
 	return appID, nil
 }
 
+// fwpmFilterDeleteByID invokes FwpmFilterDeleteById0(HANDLE, UINT64) safely on both
+// 64-bit (amd64/arm64) and 32-bit (386, stdcall lo/hi DWORD pair) Windows ABIs (R2-CO-13).
+func fwpmFilterDeleteByID(eng uintptr, id uint64) uintptr {
+	if unsafe.Sizeof(uintptr(0)) == 4 {
+		lo := uintptr(uint32(id))
+		hi := uintptr(uint32(id >> 32))
+		r1, _, _ := procFwpmFilterDeleteById0.Call(eng, lo, hi)
+		return r1
+	}
+	r1, _, _ := procFwpmFilterDeleteById0.Call(eng, uintptr(id))
+	return r1
+}
+
 func fwpmDeleteAllSubLayerFilters(eng uintptr) error {
 	var enumHandle uintptr
 	r1, _, _ := procFwpmFilterCreateEnum0.Call(eng, 0, uintptr(unsafe.Pointer(&enumHandle)))
@@ -573,7 +772,7 @@ func fwpmDeleteAllSubLayerFilters(eng uintptr) error {
 		ptrs := unsafe.Slice(entries, numReturned)
 		for _, f := range ptrs {
 			if f != nil && f.SubLayerKey == aetherWFPSubLayerGUID {
-				dr1, _, _ := procFwpmFilterDeleteById0.Call(eng, uintptr(f.FilterId))
+				dr1 := fwpmFilterDeleteByID(eng, f.FilterId)
 				if dr1 != 0 && uint32(dr1) != wfpErrFilterNotFound {
 					_, _, _ = procFwpmFreeMemory0.Call(uintptr(unsafe.Pointer(&entries)))
 					return fmt.Errorf("FwpmFilterDeleteById0(%d): %w", f.FilterId, windows.Errno(dr1))
@@ -658,13 +857,14 @@ func (b *winWFPBackend) Apply(params wfpKillSwitchParams, specs []wfpFilterSpec)
 
 	// Remove any prior filters owned by our sublayer inside the same transaction.
 	for _, oldID := range b.filterIDs {
-		r1, _, _ := procFwpmFilterDeleteById0.Call(b.engine, uintptr(oldID))
+		r1 := fwpmFilterDeleteByID(b.engine, oldID)
 		if r1 != 0 && uint32(r1) != wfpErrFilterNotFound {
 			return fmt.Errorf("FwpmFilterDeleteById0(%d): %w", oldID, windows.Errno(r1))
 		}
 	}
-	if params.Persistent && len(b.filterIDs) == 0 {
-		// Clean up any leftover persistent filters from a previous crashed run inside this txn.
+	if len(b.filterIDs) == 0 {
+		// R2-CO-07: Always purge any stale leftover persistent Aether filters from an earlier
+		// crashed run inside this transaction — even when starting in dynamic mode!
 		if err := fwpmDeleteAllSubLayerFilters(b.engine); err != nil {
 			return err
 		}
@@ -677,6 +877,7 @@ func (b *winWFPBackend) Apply(params wfpKillSwitchParams, specs []wfpFilterSpec)
 		tunLUID64 = params.TunLUID
 		keepV4    []*wfpV4AddrAndMask
 		keepV6    []*wfpV6AddrAndMask
+		keepRange []*wfpRange
 		newIDs    = make([]uint64, 0, len(specs))
 	)
 
@@ -696,6 +897,20 @@ func (b *winWFPBackend) Apply(params wfpKillSwitchParams, specs []wfpFilterSpec)
 				ConditionValue: wfpValue{Type: wfpTypeV6AddrMask, Value: uintptr(unsafe.Pointer(&loopV6))},
 			}}
 		case wfpRulePermitDHCPV4:
+			pfx := sp.RemotePrefix
+			if !pfx.IsValid() {
+				pfx = wfpPrefixBroadcastV4
+			}
+			v4 := prefixToWFPv4(pfx)
+			keepV4 = append(keepV4, v4)
+			localPort := sp.LocalPort
+			if localPort == 0 {
+				localPort = 68
+			}
+			remotePort := sp.RemotePort
+			if remotePort == 0 {
+				remotePort = 67
+			}
 			conds = []wfpFilterCondition{
 				{
 					FieldKey:       wfpCondIPProtocol,
@@ -703,12 +918,36 @@ func (b *winWFPBackend) Apply(params wfpKillSwitchParams, specs []wfpFilterSpec)
 					ConditionValue: wfpValue{Type: wfpTypeUint8, Value: uintptr(wfpIPProtoUDP)},
 				},
 				{
+					FieldKey:       wfpCondIPLocalPort,
+					MatchType:      wfpMatchEqual,
+					ConditionValue: wfpValue{Type: wfpTypeUint16, Value: uintptr(localPort)},
+				},
+				{
 					FieldKey:       wfpCondIPRemotePort,
 					MatchType:      wfpMatchEqual,
-					ConditionValue: wfpValue{Type: wfpTypeUint16, Value: uintptr(uint16(67))},
+					ConditionValue: wfpValue{Type: wfpTypeUint16, Value: uintptr(remotePort)},
+				},
+				{
+					FieldKey:       wfpCondIPRemoteAddress,
+					MatchType:      wfpMatchEqual,
+					ConditionValue: wfpValue{Type: wfpTypeV4AddrMask, Value: uintptr(unsafe.Pointer(v4))},
 				},
 			}
 		case wfpRulePermitDHCPV6:
+			pfx := sp.RemotePrefix
+			if !pfx.IsValid() {
+				pfx = wfpPrefixDHCPv6Mcast
+			}
+			v6 := prefixToWFPv6(pfx)
+			keepV6 = append(keepV6, v6)
+			localPort := sp.LocalPort
+			if localPort == 0 {
+				localPort = 546
+			}
+			remotePort := sp.RemotePort
+			if remotePort == 0 {
+				remotePort = 547
+			}
 			conds = []wfpFilterCondition{
 				{
 					FieldKey:       wfpCondIPProtocol,
@@ -716,17 +955,55 @@ func (b *winWFPBackend) Apply(params wfpKillSwitchParams, specs []wfpFilterSpec)
 					ConditionValue: wfpValue{Type: wfpTypeUint8, Value: uintptr(wfpIPProtoUDP)},
 				},
 				{
+					FieldKey:       wfpCondIPLocalPort,
+					MatchType:      wfpMatchEqual,
+					ConditionValue: wfpValue{Type: wfpTypeUint16, Value: uintptr(localPort)},
+				},
+				{
 					FieldKey:       wfpCondIPRemotePort,
 					MatchType:      wfpMatchEqual,
-					ConditionValue: wfpValue{Type: wfpTypeUint16, Value: uintptr(uint16(547))},
+					ConditionValue: wfpValue{Type: wfpTypeUint16, Value: uintptr(remotePort)},
+				},
+				{
+					FieldKey:       wfpCondIPRemoteAddress,
+					MatchType:      wfpMatchEqual,
+					ConditionValue: wfpValue{Type: wfpTypeV6AddrMask, Value: uintptr(unsafe.Pointer(v6))},
 				},
 			}
 		case wfpRulePermitICMPv6:
-			conds = []wfpFilterCondition{{
-				FieldKey:       wfpCondIPProtocol,
-				MatchType:      wfpMatchEqual,
-				ConditionValue: wfpValue{Type: wfpTypeUint8, Value: uintptr(wfpIPProtoICMPv6)},
-			}}
+			pfx := sp.RemotePrefix
+			if !pfx.IsValid() {
+				pfx = wfpPrefixLinkLocalV6
+			}
+			v6 := prefixToWFPv6(pfx)
+			keepV6 = append(keepV6, v6)
+			minType := sp.ICMPTypeMin
+			maxType := sp.ICMPTypeMax
+			if minType == 0 || maxType < minType {
+				minType, maxType = 133, 137
+			}
+			rng := &wfpRange{
+				ValueLow:  wfpValue{Type: wfpTypeUint16, Value: uintptr(minType)},
+				ValueHigh: wfpValue{Type: wfpTypeUint16, Value: uintptr(maxType)},
+			}
+			keepRange = append(keepRange, rng)
+			conds = []wfpFilterCondition{
+				{
+					FieldKey:       wfpCondIPProtocol,
+					MatchType:      wfpMatchEqual,
+					ConditionValue: wfpValue{Type: wfpTypeUint8, Value: uintptr(wfpIPProtoICMPv6)},
+				},
+				{
+					FieldKey:       wfpCondIPLocalPort, // FWPM_CONDITION_ICMP_TYPE
+					MatchType:      wfpMatchRange,
+					ConditionValue: wfpValue{Type: wfpTypeRange, Value: uintptr(unsafe.Pointer(rng))},
+				},
+				{
+					FieldKey:       wfpCondIPRemoteAddress,
+					MatchType:      wfpMatchEqual,
+					ConditionValue: wfpValue{Type: wfpTypeV6AddrMask, Value: uintptr(unsafe.Pointer(v6))},
+				},
+			}
 		case wfpRuleBlockSelfPort53V4, wfpRuleBlockSelfPort53V6:
 			conds = []wfpFilterCondition{
 				{
@@ -798,9 +1075,6 @@ func (b *winWFPBackend) Apply(params wfpKillSwitchParams, specs []wfpFilterSpec)
 		if sp.Persistent {
 			f.Flags |= wfpFilterFlagPersistent
 		}
-		if sp.Action == wfpActionPermit && (sp.Kind == wfpRulePermitSelfAppV4 || sp.Kind == wfpRulePermitSelfAppV6 || sp.Kind == wfpRulePermitLoopbackV4 || sp.Kind == wfpRulePermitLoopbackV6) {
-			f.Flags |= wfpFilterFlagClearAction
-		}
 		if len(conds) > 0 {
 			f.NumFilterConditions = uint32(len(conds))
 			f.FilterCondition = &conds[0]
@@ -825,6 +1099,7 @@ func (b *winWFPBackend) Apply(params wfpKillSwitchParams, specs []wfpFilterSpec)
 	runtime.KeepAlive(&tunLUID64)
 	runtime.KeepAlive(keepV4)
 	runtime.KeepAlive(keepV6)
+	runtime.KeepAlive(keepRange)
 	if err := fwpmTxnCommit(b.engine); err != nil {
 		return err
 	}
@@ -846,7 +1121,10 @@ func (b *winWFPBackend) Disarm() error {
 	b.filterIDs = nil
 
 	var firstErr error
-	if err := fwpmTxnBegin(eng); err == nil {
+	if err := fwpmTxnBegin(eng); err != nil {
+		// R2-CO-07: Propagate transaction begin errors (never return nil while filters remain stuck!).
+		firstErr = err
+	} else {
 		if err := fwpmDeleteAllSubLayerFilters(eng); err != nil && firstErr == nil {
 			firstErr = err
 		}
@@ -865,7 +1143,10 @@ func (b *winWFPBackend) Disarm() error {
 	}
 	fwpmCloseEngine(eng)
 	if wasPersistent && firstErr != nil {
-		return b.ClearPersistent()
+		if cerr := b.ClearPersistent(); cerr != nil {
+			return fmt.Errorf("%w (ClearPersistent fallback failed: %v)", firstErr, cerr)
+		}
+		return nil
 	}
 	return firstErr
 }

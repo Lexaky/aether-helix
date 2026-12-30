@@ -401,3 +401,47 @@ func TestResolveDefaultConfigPath(t *testing.T) {
 		}
 	}
 }
+
+func TestCycle2DirectDomainSanitizerAlignment(t *testing.T) {
+	// R2-CO-12: isSafeDirectDomainEntry MUST match core.ValidateDirectDomainRule identically!
+	bad := []string{
+		"",
+		".",
+		"*",
+		"*.",
+		"..",
+		"com",
+		"ru",
+		"domain:.",
+		"domain:*",
+		"domain:0.0.0.0/0",
+		"full:com",
+		"0.0.0.0",
+		"::",
+		"::ffff:0.0.0.0",
+		"::ffff:0.0.0.0/96",
+		"::ffff:192.0.0.0/104",
+		"0.0.0.0/0",
+		"10.0.0.0/8",
+		"2001::/16",
+	}
+	for _, entry := range bad {
+		if isSafeDirectDomainEntry(entry) {
+			t.Errorf("R2-CO-12 regression: isSafeDirectDomainEntry(%q) = true, want false", entry)
+		}
+	}
+	good := []string{
+		"gosuslugi.ru",
+		"domain:sberbank.ru",
+		"full:online.sberbank.ru",
+		"194.54.14.0/24",
+		"194.54.14.131",
+		"::ffff:192.168.0.0/112",
+		"2001:db8::/32",
+	}
+	for _, entry := range good {
+		if !isSafeDirectDomainEntry(entry) {
+			t.Errorf("R2-CO-12 regression: isSafeDirectDomainEntry(%q) = false, want true", entry)
+		}
+	}
+}

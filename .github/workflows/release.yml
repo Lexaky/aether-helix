@@ -26,6 +26,11 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: temurin
+          java-version: '17'
+
       - name: Determine & strictly validate release version
         id: ver
         run: |
@@ -53,10 +58,23 @@ jobs:
       - name: Full release test, vet & govulncheck gate
         run: |
           go vet ./pkg/... ./cmd/... ./deploy/censorless_yc/...
+          GOOS=linux GOARCH=arm64 go vet -tags with_gvisor ./cmd/aether-android-core/...
+          GOOS=linux GOARCH=arm64 go test -tags with_gvisor -c -o /tmp/android-core-test.bin ./cmd/aether-android-core/...
+          rm -f /tmp/android-core-test.bin
           go test -race -p=1 -count=1 ./pkg/... ./cmd/... ./deploy/censorless_yc/...
+          go test -tags with_gvisor -race -count=1 ./cmd/aether-android-core/...
           go test -tags full_carriers -race -count=1 ./pkg/aether/core/... ./pkg/aether/anytls_tcp/... ./pkg/aether/netguise_huma/...
+          bash -n tools/install_server.sh docs/formal/run_tamarin_docker.sh
           go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
           govulncheck ./pkg/... ./cmd/... ./deploy/censorless_yc/...
+
+      - name: Run Android JVM VpnLifecycleController unit tests
+        run: |
+          mkdir -p /tmp/aether-java-test
+          javac -encoding UTF-8 -source 11 -target 11 -d /tmp/aether-java-test \
+            android/app/src/com/aether/vpn/VpnLifecycleController.java \
+            android/test/com/aether/vpn/VpnLifecycleControllerTest.java
+          java -ea -cp /tmp/aether-java-test com.aether.vpn.VpnLifecycleControllerTest
 
       - name: Build release binaries with injected single-source version
         env:

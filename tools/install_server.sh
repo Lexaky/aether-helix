@@ -22,8 +22,9 @@ BIN_SRC=""
 PUBLIC_IP=""
 FIRST_USER="admin"
 TCP_PORT="443"
-DONOR="github.com:443"
+DONOR=""
 SNI="github.com"
+SNI_EXPLICIT="0"
 
 require_arg() {
   local flag="$1"
@@ -138,7 +139,7 @@ while [[ $# -gt 0 ]]; do
     --user)  require_arg "$1" "$#"; FIRST_USER="$2"; shift 2 ;;
     --port)  require_arg "$1" "$#"; TCP_PORT="$2"; shift 2 ;;
     --donor) require_arg "$1" "$#"; DONOR="$2"; shift 2 ;;
-    --sni)   require_arg "$1" "$#"; SNI="$2"; shift 2 ;;
+    --sni)   require_arg "$1" "$#"; SNI="$2"; SNI_EXPLICIT="1"; shift 2 ;;
     *) echo "Unknown argument: $1" >&2; exit 1 ;;
   esac
 done
@@ -158,7 +159,20 @@ fi
 
 validate_ip_or_host "--ip" "$PUBLIC_IP"
 validate_port "--port" "$TCP_PORT"
-validate_donor "$DONOR"
+if [[ -n "$DONOR" ]]; then
+  validate_donor "$DONOR"
+  if [[ "$SNI_EXPLICIT" == "0" ]]; then
+    SNI="${DONOR%:*}"
+  fi
+  DONOR_POOL="${DONOR}"
+  DONOR_AUTO="false"
+else
+  # R2-CO-05: Default install enables the full rotating 28-donor R7 pool (-donor-auto=true,
+  # empty -reality-donor/-donor-pool) so the running server's DonorPool & UserSNIValidator match
+  # `aether-server user add` 1:1 (0% fresh-install lockout + R7 per-user SNI containment active!).
+  DONOR_POOL=""
+  DONOR_AUTO="true"
+fi
 validate_hostname "--sni" "$SNI"
 validate_user "$FIRST_USER"
 
@@ -201,6 +215,8 @@ if [[ ! -f /etc/aether/server.env ]]; then
 AETHER_PUBLIC_IP=${PUBLIC_IP}
 AETHER_TCP_PORT=${TCP_PORT}
 AETHER_DONOR=${DONOR}
+AETHER_DONOR_POOL=${DONOR_POOL}
+AETHER_DONOR_AUTO=${DONOR_AUTO}
 AETHER_SNI=${SNI}
 AETHER_PSK=${PSK_HEX}
 EOF
@@ -221,15 +237,24 @@ reject_symlink /var/lib/aether/users.json
 reject_symlink /var/lib/aether/identity.key
 if [[ ! -s /var/lib/aether/users.json ]]; then
   echo "[5/6] Creating first user '${FIRST_USER}' as 'aether' before service start..."
-  runuser -u aether -- /usr/local/bin/aether-server user add \
-    -users-file /var/lib/aether/users.json \
-    -identity-key /var/lib/aether/identity.key \
-    -public-ip "${PUBLIC_IP}" \
-    -tcp-port "${TCP_PORT}" \
-    -sni "${SNI}" \
+  USER_ADD_ARGS=(
+    -users-file /var/lib/aether/users.json
+    -identity-key /var/lib/aether/identity.key
+    -public-ip "${PUBLIC_IP}"
+    -tcp-port "${TCP_PORT}"
+    -sni "${SNI}"
     -name "${FIRST_USER}"
+  )
+  if [[ -n "$DONOR_POOL" ]]; then
+    USER_ADD_ARGS+=(-donor-pool "${DONOR_POOL}")
+  fi
+  runuser -u aether -- /usr/local/bin/aether-server user add "${USER_ADD_ARGS[@]}"
 else
-  echo "[5/6] Keeping existing /var/lib/aether/users.json (add users with: runuser -u aether -- /usr/local/bin/aether-server user add ...)"
+  if [[ -n "$DONOR_POOL" ]]; then
+    echo "[5/6] Keeping existing /var/lib/aether/users.json (add users with: runuser -u aether -- /usr/local/bin/aether-server user add -public-ip ${PUBLIC_IP} -tcp-port ${TCP_PORT} -donor-pool ${DONOR_POOL} -sni ${SNI} -name <user>)"
+  else
+    echo "[5/6] Keeping existing /var/lib/aether/users.json (add users with: runuser -u aether -- /usr/local/bin/aether-server user add -public-ip ${PUBLIC_IP} -tcp-port ${TCP_PORT} -name <user>)"
+  fi
 fi
 
 echo "[6/6] Installing hardened systemd unit /etc/systemd/system/aether-server.service..."
@@ -247,16 +272,22 @@ Wants=network-online.target
 Type=simple
 User=aether
 Group=aether
+# Defaults for pre-R2-CO-05 /etc/aether/server.env files (overridden by EnvironmentFile when set).
+Environment=AETHER_DONOR=
+Environment=AETHER_DONOR_POOL=
+Environment=AETHER_DONOR_AUTO=true
 # systemd reads EnvironmentFile as root before dropping to User=aether.
 # AETHER_PSK is read from environment by aether-server (never passed on ExecStart argv).
 EnvironmentFile=/etc/aether/server.env
 ExecStart=/usr/local/bin/aether-server \
-  -public-ip ${AETHER_PUBLIC_IP} \
-  -tcp-port ${AETHER_TCP_PORT} \
-  -reality-donor ${AETHER_DONOR} \
-  -sni ${AETHER_SNI} \
-  -identity-key /var/lib/aether/identity.key \
-  -users-file /var/lib/aether/users.json \
+  -public-ip=${AETHER_PUBLIC_IP} \
+  -tcp-port=${AETHER_TCP_PORT} \
+  -reality-donor=${AETHER_DONOR} \
+  -donor-pool=${AETHER_DONOR_POOL} \
+  -donor-auto=${AETHER_DONOR_AUTO} \
+  -sni=${AETHER_SNI} \
+  -identity-key=/var/lib/aether/identity.key \
+  -users-file=/var/lib/aether/users.json \
   -disable-legacy-psk
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure

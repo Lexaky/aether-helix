@@ -64,6 +64,15 @@ public final class VpnLifecycleController {
         return destroyed.get() || sessionGen.get() != gen;
     }
 
+    /**
+     * R2-CO-10: Returns true when generation {@code gen} was superseded by a newer in-flight
+     * ACTION_CONNECT (rather than disconnect, revoke, or destroy) so the live TUN interface must
+     * stay open for atomic replacement (CL-10).
+     */
+    public boolean isSupersededByConnect(long gen) {
+        return !destroyed.get() && sessionGen.get() != gen && connecting;
+    }
+
     public boolean isConnecting() {
         return connecting;
     }
@@ -318,9 +327,12 @@ public final class VpnLifecycleController {
     }
 
     /**
-     * CL-01 / CL-13: Identifies overly broad or catch-all direct_domains[] split-tunnel entries
-     * (such as "*", ".", "0.0.0.0/0", "0.0.0.0/1", "::/0", "::/1", IPv4 prefix < /16, IPv6 prefix < /32)
-     * that a malicious imported URI could use to silently bypass the VPN for all traffic.
+     * CL-01 / CL-13 / R2-CO-12: Identifies overly broad, catch-all, or malformed direct_domains[]
+     * split-tunnel entries aligned 1:1 with core.ValidateDirectDomainRule:
+     * rejects empty, ".", "*", "*.", wildcards, bare single-label TLDs ("com", "ru"),
+     * whitespace, "..", unspecified IPs ("0.0.0.0", "::", "::ffff:0.0.0.0"),
+     * IPv4 CIDRs < /16, IPv4-mapped IPv6 CIDRs < /112 (e.g. "::ffff:0.0.0.0/96"),
+     * and IPv6 CIDRs < /32, while handling "domain:" and "full:" prefixes consistently.
      */
     public static boolean isBroadDirectDomainEntry(String raw) {
         if (raw == null) {
@@ -330,23 +342,53 @@ public final class VpnLifecycleController {
         if (s.isEmpty()) {
             return true;
         }
-        if ("*".equals(s) || ".".equals(s) || "*.".equals(s) || "all".equals(s) || "any".equals(s)) {
+        if (s.startsWith("domain:")) {
+            s = s.substring(7);
+        }
+        if (s.startsWith("full:")) {
+            s = s.substring(5);
+        }
+        s = s.trim();
+        if (s.isEmpty() || ".".equals(s) || "*".equals(s) || "*.".equals(s)) {
             return true;
         }
         if (s.startsWith("*.")) {
             s = s.substring(2);
-        } else if (s.startsWith(".")) {
-            s = s.substring(1);
         }
-        if (s.isEmpty() || "*".equals(s)) {
+        if (s.indexOf('*') >= 0) {
             return true;
         }
+        while (s.startsWith(".")) {
+            s = s.substring(1);
+        }
+        while (s.endsWith(".")) {
+            s = s.substring(0, s.length() - 1);
+        }
+        if (s.isEmpty()) {
+            return true;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            char ch = s.charAt(i);
+            if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+                return true;
+            }
+        }
+
         int slash = s.indexOf('/');
         if (slash >= 0) {
-            String ipPart = s.substring(0, slash).trim();
-            String maskPart = s.substring(slash + 1).trim();
-            if (ipPart.isEmpty() || maskPart.isEmpty()) {
+            if (s.indexOf('/', slash + 1) >= 0) {
                 return true;
+            }
+            String ipPart = s.substring(0, slash);
+            String maskPart = s.substring(slash + 1);
+            if (ipPart.isEmpty() || maskPart.isEmpty() || maskPart.length() > 3) {
+                return true;
+            }
+            for (int i = 0; i < maskPart.length(); i++) {
+                char ch = maskPart.charAt(i);
+                if (ch < '0' || ch > '9') {
+                    return true;
+                }
             }
             int prefix;
             try {
@@ -354,13 +396,146 @@ public final class VpnLifecycleController {
             } catch (NumberFormatException e) {
                 return true;
             }
-            boolean isV6 = ipPart.indexOf(':') >= 0;
-            if (isV6) {
-                return prefix < 32 || prefix > 128;
+            byte[] v4 = parseIpv4Literal(ipPart);
+            if (v4 != null) {
+                return prefix < 16 || prefix > 32;
             }
-            return prefix < 16 || prefix > 32;
+            byte[] v6 = parseIpv6Literal(ipPart);
+            if (v6 != null) {
+                if (prefix < 0 || prefix > 128) {
+                    return true;
+                }
+                if (isIpv4MappedIpv6(v6)) {
+                    return (prefix - 96) < 16;
+                }
+                return prefix < 32;
+            }
+            return true;
+        }
+
+        byte[] v4 = parseIpv4Literal(s);
+        if (v4 != null) {
+            return isAllZeroBytes(v4);
+        }
+        String ipNoZone = s;
+        int pct = s.indexOf('%');
+        if (pct >= 0) {
+            ipNoZone = s.substring(0, pct);
+        }
+        byte[] v6 = parseIpv6Literal(ipNoZone);
+        if (v6 != null) {
+            if (isAllZeroBytes(v6)) {
+                return true;
+            }
+            if (isIpv4MappedIpv6(v6)) {
+                return v6[12] == 0 && v6[13] == 0 && v6[14] == 0 && v6[15] == 0;
+            }
+            return false;
+        }
+        if (s.indexOf(':') >= 0) {
+            return true;
+        }
+        // Reject single-label bare TLDs (e.g. "com", "org", "ru") and empty labels ("..").
+        if (s.indexOf('.') < 0 || s.contains("..")) {
+            return true;
         }
         return false;
+    }
+
+    private static boolean isAllZeroBytes(byte[] b) {
+        for (byte x : b) {
+            if (x != 0) return false;
+        }
+        return true;
+    }
+
+    private static boolean isIpv4MappedIpv6(byte[] v6) {
+        if (v6 == null || v6.length != 16) return false;
+        for (int i = 0; i < 10; i++) {
+            if (v6[i] != 0) return false;
+        }
+        return (v6[10] & 0xFF) == 0xFF && (v6[11] & 0xFF) == 0xFF;
+    }
+
+    private static byte[] parseIpv4Literal(String s) {
+        if (s == null || s.isEmpty()) return null;
+        String[] parts = s.split("\\.", -1);
+        if (parts.length != 4) return null;
+        byte[] out = new byte[4];
+        for (int i = 0; i < 4; i++) {
+            String p = parts[i];
+            if (p.isEmpty() || p.length() > 3) return null;
+            if (p.length() > 1 && p.charAt(0) == '0') return null;
+            int val = 0;
+            for (int j = 0; j < p.length(); j++) {
+                char c = p.charAt(j);
+                if (c < '0' || c > '9') return null;
+                val = val * 10 + (c - '0');
+            }
+            if (val > 255) return null;
+            out[i] = (byte) val;
+        }
+        return out;
+    }
+
+    private static byte[] parseIpv6Literal(String s) {
+        if (s == null || s.isEmpty() || s.indexOf(':') < 0) return null;
+        String work = s;
+        int lastColon = work.lastIndexOf(':');
+        if (lastColon >= 0 && work.indexOf('.', lastColon + 1) >= 0) {
+            byte[] v4 = parseIpv4Literal(work.substring(lastColon + 1));
+            if (v4 == null) return null;
+            int hi = ((v4[0] & 0xFF) << 8) | (v4[1] & 0xFF);
+            int lo = ((v4[2] & 0xFF) << 8) | (v4[3] & 0xFF);
+            work = work.substring(0, lastColon + 1) + Integer.toHexString(hi) + ":" + Integer.toHexString(lo);
+        }
+        int dbl = work.indexOf("::");
+        String[] leftParts;
+        String[] rightParts;
+        if (dbl >= 0) {
+            if (work.indexOf("::", dbl + 2) >= 0) return null;
+            String left = work.substring(0, dbl);
+            String right = work.substring(dbl + 2);
+            leftParts = left.isEmpty() ? new String[0] : left.split(":", -1);
+            rightParts = right.isEmpty() ? new String[0] : right.split(":", -1);
+            if (leftParts.length + rightParts.length >= 8) return null;
+        } else {
+            leftParts = work.split(":", -1);
+            if (leftParts.length != 8) return null;
+            rightParts = new String[0];
+        }
+        byte[] out = new byte[16];
+        int idx = 0;
+        for (String g : leftParts) {
+            int val = parseHex16(g);
+            if (val < 0) return null;
+            out[idx++] = (byte) (val >>> 8);
+            out[idx++] = (byte) (val & 0xFF);
+        }
+        int zeros = 8 - leftParts.length - rightParts.length;
+        idx += zeros * 2;
+        for (String g : rightParts) {
+            int val = parseHex16(g);
+            if (val < 0) return null;
+            out[idx++] = (byte) (val >>> 8);
+            out[idx++] = (byte) (val & 0xFF);
+        }
+        return out;
+    }
+
+    private static int parseHex16(String g) {
+        if (g == null || g.isEmpty() || g.length() > 4) return -1;
+        int val = 0;
+        for (int i = 0; i < g.length(); i++) {
+            char c = g.charAt(i);
+            int d;
+            if (c >= '0' && c <= '9') d = c - '0';
+            else if (c >= 'a' && c <= 'f') d = 10 + (c - 'a');
+            else if (c >= 'A' && c <= 'F') d = 10 + (c - 'A');
+            else return -1;
+            val = (val << 4) | d;
+        }
+        return val;
     }
 
     public static boolean isSafeDirectDomainEntry(String raw) {

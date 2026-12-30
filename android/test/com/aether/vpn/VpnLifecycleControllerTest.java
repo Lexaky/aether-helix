@@ -167,9 +167,21 @@ public final class VpnLifecycleControllerTest {
     }
 
     private static void testBroadDirectDomainValidation() {
-        // CL-01 / CL-13: Broad catch-all entries and CIDRs < /16 (v4) or < /32 (v6) must be flagged!
+        // CL-01 / CL-13 / R2-CO-12: Full alignment with core.ValidateDirectDomainRule!
         check(VpnLifecycleController.isBroadDirectDomainEntry("*"), "wildcard * is broad");
         check(VpnLifecycleController.isBroadDirectDomainEntry("."), "root dot is broad");
+        check(VpnLifecycleController.isBroadDirectDomainEntry(".."), "double dot is broad");
+        check(VpnLifecycleController.isBroadDirectDomainEntry("com"), "bare TLD com is broad");
+        check(VpnLifecycleController.isBroadDirectDomainEntry("ru"), "bare TLD ru is broad");
+        check(VpnLifecycleController.isBroadDirectDomainEntry("domain:."), "domain:. is broad");
+        check(VpnLifecycleController.isBroadDirectDomainEntry("domain:*"), "domain:* is broad");
+        check(VpnLifecycleController.isBroadDirectDomainEntry("domain:0.0.0.0/0"), "domain:0.0.0.0/0 is broad");
+        check(VpnLifecycleController.isBroadDirectDomainEntry("full:org"), "full:org bare TLD is broad");
+        check(VpnLifecycleController.isBroadDirectDomainEntry("0.0.0.0"), "unspecified 0.0.0.0 is broad");
+        check(VpnLifecycleController.isBroadDirectDomainEntry("::"), "unspecified :: is broad");
+        check(VpnLifecycleController.isBroadDirectDomainEntry("::ffff:0.0.0.0"), "unspecified ::ffff:0.0.0.0 is broad");
+        check(VpnLifecycleController.isBroadDirectDomainEntry("::ffff:0.0.0.0/96"), "IPv4-mapped ::ffff:0.0.0.0/96 is broad");
+        check(VpnLifecycleController.isBroadDirectDomainEntry("::ffff:192.0.0.0/104"), "IPv4-mapped /104 is broad");
         check(VpnLifecycleController.isBroadDirectDomainEntry("0.0.0.0/0"), "0.0.0.0/0 is broad");
         check(VpnLifecycleController.isBroadDirectDomainEntry("0.0.0.0/1"), "0.0.0.0/1 is broad");
         check(VpnLifecycleController.isBroadDirectDomainEntry("128.0.0.0/8"), "/8 is broad");
@@ -179,8 +191,40 @@ public final class VpnLifecycleControllerTest {
         check(!VpnLifecycleController.isSafeDirectDomainEntry("  "), "blank unsafe");
 
         check(VpnLifecycleController.isSafeDirectDomainEntry("gosuslugi.ru"), "normal domain safe");
+        check(VpnLifecycleController.isSafeDirectDomainEntry("domain:sberbank.ru"), "domain: prefix safe");
+        check(VpnLifecycleController.isSafeDirectDomainEntry("full:online.sberbank.ru"), "full: prefix safe");
         check(VpnLifecycleController.isSafeDirectDomainEntry("194.54.14.0/24"), "v4 /24 safe");
+        check(VpnLifecycleController.isSafeDirectDomainEntry("194.54.14.131"), "single v4 IP safe");
+        check(VpnLifecycleController.isSafeDirectDomainEntry("::ffff:192.168.0.0/112"), "IPv4-mapped /112 safe");
         check(VpnLifecycleController.isSafeDirectDomainEntry("2a02:6b8::/32"), "v6 /32 safe");
+        passed++;
+    }
+
+    private static void testSupersededByConnectPreservesAtomicTunSwap() {
+        // R2-CO-10: Distinguish superseded-by-connect from disconnect/revoke/destroy.
+        AtomicLong clock = new AtomicLong(30_000L);
+        VpnLifecycleController ctrl = new VpnLifecycleController(clock::get);
+
+        long gen1 = ctrl.beginConnect();
+        check(ctrl.markConnected(gen1, "helix", "203.0.113.10"), "gen1 connected");
+
+        // User initiates reconnect (gen2), then changes settings and reconnects again (gen3).
+        long gen2 = ctrl.beginConnect();
+        long gen3 = ctrl.beginConnect();
+        check(ctrl.isStale(gen2), "gen2 is stale after gen3");
+        check(ctrl.isSupersededByConnect(gen2), "gen2 MUST report superseded-by-connect so live tun0 stays open");
+        check(!ctrl.isSupersededByConnect(gen3), "active gen3 is not superseded");
+
+        // If user disconnects (gen4), superseded-by-connect MUST become false immediately!
+        long gen4 = ctrl.beginDisconnect(false, "");
+        check(!ctrl.isSupersededByConnect(gen2), "disconnect clears superseded-by-connect for gen2");
+        check(!ctrl.isSupersededByConnect(gen3), "disconnect clears superseded-by-connect for gen3");
+        check(!ctrl.isSupersededByConnect(gen4), "gen4 is not superseded");
+
+        // If service is destroyed while connecting, superseded-by-connect MUST be false!
+        long gen5 = ctrl.beginConnect();
+        ctrl.markDestroyed();
+        check(!ctrl.isSupersededByConnect(gen5), "destroy clears superseded-by-connect");
         passed++;
     }
 
@@ -211,7 +255,8 @@ public final class VpnLifecycleControllerTest {
         testExtractAetherUriDeepLinkAndQr();
         testUiConnectingStatePreservedAcrossPolls();
         testBroadDirectDomainValidation();
+        testSupersededByConnectPreservesAtomicTunSwap();
         testExternalImportMailCredentialClearing();
-        System.out.println("VpnLifecycleControllerTest: " + passed + "/7 PASS");
+        System.out.println("VpnLifecycleControllerTest: " + passed + "/8 PASS");
     }
 }

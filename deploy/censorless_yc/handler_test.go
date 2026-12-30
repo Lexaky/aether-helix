@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 )
@@ -234,5 +235,35 @@ func TestHandlerNoRedirectsAndSizeBounds(t *testing.T) {
 	})
 	if res.StatusCode != 502 {
 		t.Fatalf("expected 502 for oversized upstream response, got %d", res.StatusCode)
+	}
+}
+
+func TestCycle2PureHTTPSPostOnlyNoBrokenWebSocketRoute(t *testing.T) {
+	// R2-CO-14: Verify apigw-spec.yaml exposes POST /sync only (no broken /ws WebSocket route)
+	// and Handler fails closed (404) on WebSocket lifecycle EventTypes.
+	spec, err := os.ReadFile("apigw-spec.yaml")
+	if err != nil {
+		t.Fatalf("read apigw-spec.yaml: %v", err)
+	}
+	specText := string(spec)
+	if strings.Contains(specText, "/ws:") || strings.Contains(specText, "websocket-message") {
+		t.Fatal("R2-CO-14 regression: apigw-spec.yaml still defines broken /ws WebSocket route")
+	}
+	if !strings.Contains(specText, "/sync:") {
+		t.Fatal("apigw-spec.yaml missing /sync HTTPS POST route")
+	}
+
+	t.Setenv("BRIDGE_TOKEN", testBridgeToken)
+	t.Setenv("UPSTREAM_URL", "https://203.0.113.10:443/api/v2/xhttp")
+	t.Setenv("UPSTREAM_CERT_SHA256", "")
+	for _, ev := range []string{"CONNECT", "MESSAGE", "DISCONNECT"} {
+		req := ycRequest{
+			Headers: map[string]string{"X-Censorless-Token": testBridgeToken},
+		}
+		req.RequestContext.EventType = ev
+		res, herr := Handler(context.Background(), req)
+		if herr != nil || res.StatusCode != 404 {
+			t.Fatalf("expected 404 for unsupported WebSocket EventType=%q, got status=%d err=%v", ev, res.StatusCode, herr)
+		}
 	}
 }
