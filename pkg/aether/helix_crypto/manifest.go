@@ -53,17 +53,19 @@ var (
 
 // ManifestEndpoint describes a signed backup/CDN/bridge upstream advertised by Exit-VPS.
 type ManifestEndpoint struct {
-	Name          string   `json:"name,omitempty"`
-	Tier          string   `json:"tier,omitempty"` // "direct" | "cdn" | "bridge"
-	Host          string   `json:"host"`
-	TCPPort       int      `json:"tcp_port,omitempty"`
-	UDPPort       int      `json:"udp_port,omitempty"`
-	Carrier       string   `json:"carrier,omitempty"`
-	SNI           string   `json:"sni,omitempty"`
-	AltSNIs       []string `json:"alt_snis,omitempty"`
-	XHTTPPath     string   `json:"xhttp_path,omitempty"`
-	XHTTPDialIP   string   `json:"xhttp_dial_ip,omitempty"`
-	ExitStaticPub string   `json:"exit_static_pub,omitempty"`
+	Name            string   `json:"name,omitempty"`
+	Tier            string   `json:"tier,omitempty"` // "direct" | "cdn" | "bridge"
+	Host            string   `json:"host"`
+	TCPPort         int      `json:"tcp_port,omitempty"`
+	UDPPort         int      `json:"udp_port,omitempty"`
+	Carrier         string   `json:"carrier,omitempty"`
+	SNI             string   `json:"sni,omitempty"`
+	AltSNIs         []string `json:"alt_snis,omitempty"`
+	XHTTPPath       string   `json:"xhttp_path,omitempty"`
+	XHTTPDialIP     string   `json:"xhttp_dial_ip,omitempty"`
+	ServerStaticPub string   `json:"server_static_pub,omitempty"` // CO-03: Hop-1 Reality X25519 static pubkey (e.g. for TierBridge endpoints)
+	ServerCertPin   string   `json:"server_cert_pin,omitempty"`   // CO-03: Hop-1 Reality SPKI cert pin (single or comma-separated dual pin)
+	ExitStaticPub   string   `json:"exit_static_pub,omitempty"`
 }
 
 // ServerManifest is the signed configuration statement issued by an Exit-VPS.

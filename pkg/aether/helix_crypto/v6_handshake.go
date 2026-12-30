@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -576,7 +577,7 @@ func serverHandshakeV7XWing(
 		var rkey [16]byte
 		copy(rkey[:], cliNonce[:16])
 		tsSec := int64(binary.BigEndian.Uint64(prePlain[4:12]))
-		if !rc.CheckAndAddTimestamped(rkey, tsSec) {
+		if !rc.CheckAndAddScoped(pskReplayScopeKey(pskKey), rkey, tsSec) {
 			return nil, [16]byte{}, false, errors.New("helix v7 replay rejected")
 		}
 	}
@@ -975,7 +976,7 @@ func serverHandshakeV7Compact(
 		var rkey [16]byte
 		copy(rkey[:], cliNonce[:16])
 		tsSec := int64(binary.BigEndian.Uint64(prePlain[4:12]))
-		if !rc.CheckAndAddTimestamped(rkey, tsSec) {
+		if !rc.CheckAndAddScoped(pskReplayScopeKey(pskKey), rkey, tsSec) {
 			return nil, [16]byte{}, false, errors.New("helix v7.3 compact replay rejected")
 		}
 	}
@@ -1106,6 +1107,13 @@ func serverHandshakeV7Compact(
 
 // clientHandshakeV6 dispatches connections to canonical "HLC9"/"HLX9", and fails closed
 // with ErrPDKDisabled if retired Classic McEliece PDK ("HLX7") is requested.
+// pskReplayScopeKey derives an opaque per-PSK/per-user ReplayCache scope key for HLX9/HLC9
+// without exposing raw PSK or pskKey bytes (CR-08).
+func pskReplayScopeKey(pskKey [32]byte) string {
+	tag := blake3Keyed(pskKey[:], []byte("helix-rc-scope-v83"))
+	return "hlx:" + hex.EncodeToString(tag[:8])
+}
+
 func clientHandshakeV6(raw io.ReadWriteCloser, psk string, opts Options) (*Stream, error) {
 	if opts.McElieceServerPub != nil {
 		return nil, ErrPDKDisabled

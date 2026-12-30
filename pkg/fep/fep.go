@@ -38,16 +38,19 @@ const (
 // CR-14 Cleanup:
 //   - Removed dead insecure prototype handshake functions (DialFormal/AcceptFormal/DialNaive/AcceptNaive).
 type ReplayCache struct {
-	mu            sync.Mutex
-	cur           map[[16]byte]struct{}
-	prev          map[[16]byte]struct{}
-	rotatedAt     time.Time
-	curStartUnix  int64
-	prevStartUnix int64
-	earlyRotated  bool
-	window        time.Duration
-	maxPerGen     int
-	nowFn         func() time.Time
+	mu                sync.Mutex
+	cur               map[[16]byte]struct{}
+	prev              map[[16]byte]struct{}
+	rotatedAt         time.Time
+	curStartUnix      int64
+	prevStartUnix     int64
+	curMaxMsgUnix     int64
+	prevMaxMsgUnix    int64
+	evictedMaxMsgUnix int64
+	earlyRotated      bool
+	window            time.Duration
+	maxPerGen         int
+	nowFn             func() time.Time
 
 	// Per-scope bounded 2-generation insertion rate limiter (CR-08 DoS mitigation).
 	scopeLimit     int
@@ -133,17 +136,30 @@ func (rc *ReplayCache) initLocked(now time.Time) {
 func (rc *ReplayCache) maybeTimeRotateLocked(now time.Time) {
 	elapsed := now.Sub(rc.rotatedAt)
 	if elapsed >= 2*rc.window {
+		if rc.prev != nil && rc.prevMaxMsgUnix > rc.evictedMaxMsgUnix {
+			rc.evictedMaxMsgUnix = rc.prevMaxMsgUnix
+		}
+		if len(rc.cur) > 0 && rc.curMaxMsgUnix > rc.evictedMaxMsgUnix {
+			rc.evictedMaxMsgUnix = rc.curMaxMsgUnix
+		}
 		rc.prev = nil
 		rc.cur = make(map[[16]byte]struct{})
 		rc.prevStartUnix = 0
+		rc.prevMaxMsgUnix = 0
 		rc.curStartUnix = now.Unix()
+		rc.curMaxMsgUnix = 0
 		rc.rotatedAt = now
 		rc.earlyRotated = false
 	} else if elapsed >= rc.window {
+		if rc.prev != nil && rc.prevMaxMsgUnix > rc.evictedMaxMsgUnix {
+			rc.evictedMaxMsgUnix = rc.prevMaxMsgUnix
+		}
 		rc.prev = rc.cur
+		rc.prevMaxMsgUnix = rc.curMaxMsgUnix
 		rc.cur = make(map[[16]byte]struct{})
 		rc.prevStartUnix = rc.curStartUnix
 		rc.curStartUnix = now.Unix()
+		rc.curMaxMsgUnix = 0
 		rc.rotatedAt = now
 		rc.earlyRotated = false
 	}
@@ -171,13 +187,32 @@ func (rc *ReplayCache) checkScopeBudgetLocked(scopeKey string, now time.Time) bo
 		rc.scopeCur = make(map[string]int)
 		rc.scopeRotatedAt = now
 	}
-	cnt := rc.scopeCur[scopeKey]
-	if cnt >= rc.scopeLimit {
+	// R2-CR-06: Enforce rolling 2-generation scope budget across BOTH scopeCur and scopePrev
+	// so window boundaries and 65536-key rotations cannot instantly reset a subject's counter!
+	curCnt := rc.scopeCur[scopeKey]
+	prevCnt := 0
+	if rc.scopePrev != nil {
+		prevCnt = rc.scopePrev[scopeKey]
+	}
+	if curCnt+prevCnt >= rc.scopeLimit {
 		rc.rateRejects.Add(1)
 		return false
 	}
-	rc.scopeCur[scopeKey] = cnt + 1
+	rc.scopeCur[scopeKey] = curCnt + 1
 	return true
+}
+
+func (rc *ReplayCache) isStaleTimestampLocked(msgUnix int64) bool {
+	if msgUnix <= 0 {
+		return true
+	}
+	if rc.earlyRotated && rc.prevStartUnix > 0 && msgUnix <= rc.prevStartUnix {
+		return true
+	}
+	if rc.evictedMaxMsgUnix > 0 && msgUnix <= rc.evictedMaxMsgUnix {
+		return true
+	}
+	return false
 }
 
 func (rc *ReplayCache) checkAndAddLocked(nonce [16]byte, msgUnix int64, hasTimestamp bool, scopeKey string) bool {
@@ -185,17 +220,12 @@ func (rc *ReplayCache) checkAndAddLocked(nonce [16]byte, msgUnix int64, hasTimes
 	rc.initLocked(now)
 	rc.maybeTimeRotateLocked(now)
 
-	// CR-08: When a timestamp is supplied, reject invalid timestamps and fail closed whenever
-	// an early capacity rotation evicted older entries (msgUnix < prevStartUnix).
-	if hasTimestamp {
-		if msgUnix <= 0 {
-			rc.staleRejects.Add(1)
-			return false
-		}
-		if rc.earlyRotated && rc.prevStartUnix > 0 && msgUnix < rc.prevStartUnix {
-			rc.staleRejects.Add(1)
-			return false
-		}
+	// CR-08 + R2-CR-06: When a timestamp is supplied, reject invalid timestamps (<= 0) and fail
+	// closed whenever msgUnix <= prevStartUnix after early capacity eviction OR msgUnix <= evictedMaxMsgUnix
+	// (closing zero-skew same-second, backward NTP step, and future-skewed eviction replay bypasses!).
+	if hasTimestamp && rc.isStaleTimestampLocked(msgUnix) {
+		rc.staleRejects.Add(1)
+		return false
 	}
 
 	if _, exists := rc.cur[nonce]; exists {
@@ -211,25 +241,39 @@ func (rc *ReplayCache) checkAndAddLocked(nonce [16]byte, msgUnix int64, hasTimes
 
 	// Capacity-based O(1) generation rotation: strictly caps total entries <= 2*maxPerGen
 	// without any O(N) full-map scan even under continuous flood. Track premature rotations
-	// inside the active time window and advance prevStartUnix so evicted timestamps cannot replay!
+	// inside the active time window and advance prevStartUnix / evictedMaxMsgUnix so evicted
+	// timestamps (including same-second & future-skewed entries) can NEVER replay!
 	if len(rc.cur) >= rc.maxPerGen {
-		if now.Sub(rc.rotatedAt) < rc.window {
+		isEarly := now.Sub(rc.rotatedAt) < rc.window
+		if isEarly {
 			rc.capRotations.Add(1)
-			rc.earlyRotated = true
+		}
+		if len(rc.prev) > 0 {
+			if rc.prevMaxMsgUnix > rc.evictedMaxMsgUnix {
+				rc.evictedMaxMsgUnix = rc.prevMaxMsgUnix
+			}
+			if isEarly {
+				rc.earlyRotated = true
+			}
 		}
 		rc.prev = rc.cur
+		rc.prevMaxMsgUnix = rc.curMaxMsgUnix
 		rc.cur = make(map[[16]byte]struct{})
+		rc.curMaxMsgUnix = 0
 		rc.prevStartUnix = rc.curStartUnix
 		rc.curStartUnix = now.Unix()
 		rc.rotatedAt = now
-		// Re-check timestamp against newly advanced prevStartUnix before accepting!
-		if hasTimestamp && rc.earlyRotated && rc.prevStartUnix > 0 && msgUnix < rc.prevStartUnix {
+		// Re-check timestamp against newly advanced prevStartUnix / evictedMaxMsgUnix before accepting!
+		if hasTimestamp && rc.isStaleTimestampLocked(msgUnix) {
 			rc.staleRejects.Add(1)
 			return false
 		}
 	}
 
 	rc.cur[nonce] = struct{}{}
+	if hasTimestamp && msgUnix > rc.curMaxMsgUnix {
+		rc.curMaxMsgUnix = msgUnix
+	}
 	return true
 }
 
@@ -261,14 +305,15 @@ func (rc *ReplayCache) CheckAndAddWithTimestamp(nonce [16]byte, msgUnix int64) b
 }
 
 // CheckAndAddScoped combines timestamped anti-replay with per-subject (userID or IP) insertion
-// rate limiting so a single noisy/compromised subject cannot flush the shared cache (CR-08).
+// rate limiting so a single noisy/compromised subject cannot flush the shared cache (CR-08 + R2-CR-06).
+// Always enforces timestamp validation (rejects msgUnix <= 0 fail-closed).
 func (rc *ReplayCache) CheckAndAddScoped(scopeKey string, nonce [16]byte, msgUnix int64) bool {
 	if rc == nil {
 		return true
 	}
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
-	return rc.checkAndAddLocked(nonce, msgUnix, msgUnix > 0, scopeKey)
+	return rc.checkAndAddLocked(nonce, msgUnix, true, scopeKey)
 }
 
 // PrevStartUnix returns the Unix timestamp when the previous generation began accepting entries

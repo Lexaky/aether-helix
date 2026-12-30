@@ -729,7 +729,7 @@ func CertSPKIPinSHA256(cert tls.Certificate) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-// parsePinBytes parses a 32-byte SHA-256 pin from hex, standard base64, raw base64, or base64url
+// parsePinBytes parses a single 32-byte SHA-256 pin from hex, standard base64, raw base64, or base64url
 // (optionally prefixed with "sha256:" or "sha256/").
 func parsePinBytes(pin string) ([32]byte, error) {
 	var out [32]byte
@@ -759,10 +759,33 @@ func parsePinBytes(pin string) ([32]byte, error) {
 	return out, fmt.Errorf("invalid SHA-256 cert pin %q", pin)
 }
 
-// VerifyCertPin verifies rawCert DER against a SHA-256 pin matching either the full leaf certificate
-// DER SHA-256 OR the leaf SubjectPublicKeyInfo (SPKI) SHA-256 in constant time.
+// parsePinList parses 1..4 comma-separated 32-byte SHA-256 pins (e.g. dual "ecdsaPin,rsaPin" SPKI pins,
+// CO-07 / XV-CO-02) so all Reality callers accept dual ECDSA+RSA pins natively on the first handshake.
+func parsePinList(pinSpec string) ([][32]byte, error) {
+	raw := strings.TrimSpace(pinSpec)
+	if raw == "" {
+		return nil, fmt.Errorf("invalid SHA-256 cert pin %q", pinSpec)
+	}
+	parts := strings.Split(raw, ",")
+	if len(parts) > 4 {
+		return nil, fmt.Errorf("too many SHA-256 cert pins (%d > 4)", len(parts))
+	}
+	out := make([][32]byte, 0, len(parts))
+	for _, p := range parts {
+		b, err := parsePinBytes(p)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, nil
+}
+
+// VerifyCertPin verifies rawCert DER against one or more comma-separated SHA-256 pins (CO-07 / XV-CO-02),
+// matching either the full leaf certificate DER SHA-256 OR the leaf SubjectPublicKeyInfo (SPKI) SHA-256
+// in constant time across all configured pins.
 func VerifyCertPin(rawCert []byte, pin string) error {
-	want, err := parsePinBytes(pin)
+	wants, err := parsePinList(pin)
 	if err != nil {
 		return err
 	}
@@ -770,15 +793,20 @@ func VerifyCertPin(rawCert []byte, pin string) error {
 		return ErrPeerVerificationFailed
 	}
 	derSum := sha256.Sum256(rawCert)
-	if subtle.ConstantTimeCompare(derSum[:], want[:]) == 1 {
-		return nil
+	var spkiSum [32]byte
+	hasSPKI := false
+	if leaf, perr := x509.ParseCertificate(rawCert); perr == nil && len(leaf.RawSubjectPublicKeyInfo) > 0 {
+		spkiSum = sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
+		hasSPKI = true
 	}
-	leaf, err := x509.ParseCertificate(rawCert)
-	if err != nil {
-		return ErrPeerVerificationFailed
+	matched := 0
+	for i := range wants {
+		matched |= subtle.ConstantTimeCompare(derSum[:], wants[i][:])
+		if hasSPKI {
+			matched |= subtle.ConstantTimeCompare(spkiSum[:], wants[i][:])
+		}
 	}
-	spkiSum := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
-	if subtle.ConstantTimeCompare(spkiSum[:], want[:]) == 1 {
+	if matched == 1 {
 		return nil
 	}
 	return ErrPeerVerificationFailed

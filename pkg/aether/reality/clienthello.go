@@ -99,6 +99,157 @@ func extractClientHelloSNI(hs []byte) (string, bool) {
 	return "", false
 }
 
+// looksLikeTLSHandshakePrefix reports whether raw is empty or begins with a valid TLS 0x16
+// handshake record header prefix (R2-CR-03).
+func looksLikeTLSHandshakePrefix(raw []byte) bool {
+	if len(raw) == 0 {
+		return true
+	}
+	if raw[0] != 0x16 {
+		return false
+	}
+	if len(raw) >= 2 && raw[1] != 0x03 {
+		return false
+	}
+	if len(raw) >= 3 && raw[2] > 0x04 {
+		return false
+	}
+	return true
+}
+
+// extractPartialClientHelloSNI incrementally extracts the TLS SNI hostname (extension 0x0000)
+// from partial or multi-record raw wire bytes (R2-CR-03).
+// Returns:
+//   - (sni, true, true): SNI hostname was successfully extracted.
+//   - ("", false, true): input is non-TLS, non-ClientHello, malformed, or a complete ClientHello without SNI.
+//   - ("", false, false): valid partial TLS 0x16 ClientHello prefix still awaiting more bytes.
+func extractPartialClientHelloSNI(rawWire []byte) (sni string, found bool, done bool) {
+	const (
+		maxRecords   = 4
+		maxTotalWire = 16384
+	)
+	if len(rawWire) == 0 {
+		return "", false, false
+	}
+	if !looksLikeTLSHandshakePrefix(rawWire) {
+		return "", false, true
+	}
+	var hs []byte
+	pos := 0
+	recCount := 0
+	for pos < len(rawWire) {
+		if rawWire[pos] != 0x16 {
+			if len(hs) == 0 {
+				return "", false, true
+			}
+			break
+		}
+		if len(rawWire)-pos >= 2 && rawWire[pos+1] != 0x03 {
+			return "", false, true
+		}
+		if len(rawWire)-pos >= 3 && rawWire[pos+2] > 0x04 {
+			return "", false, true
+		}
+		if len(rawWire)-pos < 5 {
+			break
+		}
+		recLen := int(binary.BigEndian.Uint16(rawWire[pos+3 : pos+5]))
+		if recLen <= 0 || recLen > maxTotalWire {
+			return "", false, true
+		}
+		avail := len(rawWire) - (pos + 5)
+		if avail < recLen {
+			hs = append(hs, rawWire[pos+5:]...)
+			break
+		}
+		hs = append(hs, rawWire[pos+5:pos+5+recLen]...)
+		pos += 5 + recLen
+		recCount++
+		if recCount >= maxRecords {
+			break
+		}
+	}
+	if len(hs) == 0 {
+		return "", false, false
+	}
+	if hs[0] != 0x01 {
+		return "", false, true
+	}
+	if len(hs) < 4 {
+		return "", false, false
+	}
+	hsLen := (int(hs[1]) << 16) | (int(hs[2]) << 8) | int(hs[3])
+	if hsLen <= 0 || hsLen > maxTotalWire {
+		return "", false, true
+	}
+	hsFull := len(hs) >= 4+hsLen
+	if hsFull {
+		hs = hs[:4+hsLen]
+	}
+
+	// Fixed ClientHello header: type(1)+len(3)+version(2)+random(32)+sidLen(1) = 39B
+	const sidLenOff = 4 + 2 + 32
+	if len(hs) < sidLenOff+1 {
+		return "", false, hsFull
+	}
+	sidLen := int(hs[sidLenOff])
+	p := sidLenOff + 1 + sidLen
+	if p+2 > len(hs) {
+		return "", false, hsFull
+	}
+	csLen := int(binary.BigEndian.Uint16(hs[p : p+2]))
+	p += 2 + csLen
+	if p+1 > len(hs) {
+		return "", false, hsFull
+	}
+	compLen := int(hs[p])
+	p += 1 + compLen
+	if p+2 > len(hs) {
+		return "", false, hsFull
+	}
+	extsLen := int(binary.BigEndian.Uint16(hs[p : p+2]))
+	p += 2
+	extsEnd := p + extsLen
+	for p+4 <= len(hs) && p+4 <= extsEnd {
+		extType := binary.BigEndian.Uint16(hs[p : p+2])
+		extLen := int(binary.BigEndian.Uint16(hs[p+2 : p+4]))
+		extStart := p + 4
+		extEnd := extStart + extLen
+		if extEnd > extsEnd {
+			return "", false, true
+		}
+		if extEnd > len(hs) {
+			return "", false, hsFull
+		}
+		if extType == 0x0000 && extLen >= 5 {
+			listLen := int(binary.BigEndian.Uint16(hs[extStart : extStart+2]))
+			if 2+listLen != extLen {
+				return "", false, true
+			}
+			sPos := extStart + 2
+			sEnd := sPos + listLen
+			for sPos+3 <= sEnd {
+				nameType := hs[sPos]
+				nameLen := int(binary.BigEndian.Uint16(hs[sPos+1 : sPos+3]))
+				nStart := sPos + 3
+				nEnd := nStart + nameLen
+				if nEnd > sEnd {
+					return "", false, true
+				}
+				if nameType == 0x00 && nameLen > 0 {
+					return strings.ToLower(string(hs[nStart:nEnd])), true, true
+				}
+				sPos = nEnd
+			}
+		}
+		p = extEnd
+	}
+	if p >= extsEnd || hsFull {
+		return "", false, true
+	}
+	return "", false, false
+}
+
 var (
 	x25519ProbeCheckOnce sync.Once
 	x25519ProbeCheckKey  *ecdh.PrivateKey

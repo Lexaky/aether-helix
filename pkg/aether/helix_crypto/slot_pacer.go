@@ -274,6 +274,9 @@ func (p *streamSlotPacer) loop() {
 				}
 				emitErr = p.s.writeFrameLockedMode(flagData, chunk, padLen, true)
 				if emitErr == nil {
+					if p.s.morpher != nil {
+						p.s.morpher.RecordScheduledDataCell(len(chunk), ov+len(chunk)+padLen)
+					}
 					p.s.txFrames++
 					p.s.txEpochBytes += int64(len(chunk))
 					p.s.TotalTxBytes.Add(int64(len(chunk)))

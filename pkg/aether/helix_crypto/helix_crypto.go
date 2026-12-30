@@ -38,7 +38,7 @@ const (
 	magicResV5 = "HLR5" // Retired legacy 0-RTT magic (rejected fail-closed)
 	magicV51   = "HLX6" // Retired legacy 1-RTT magic (rejected fail-closed)
 	magicRes51 = "HLR6" // Legacy grace 0-RTT resumption (accepted by server unless DisableLegacyHLR6Grace)
-	magicRes83 = "HLR7" // Canonical v8.3 0-RTT resumption: srvStaticPub-masked prefix + PQLint legMaster + ssES0/ssPQ0 ratcheted resSecret (CR-09 / XV-CP-05)
+	magicRes83 = "HLR7" // Canonical v8.3 0-RTT resumption: ssES0-masked SID + (resSecret,ssES0)-masked header/body + PQLint legMaster + ssES0/ssPQ0 ratcheted resSecret (CR-09 / XV-CP-05 / R2-CR-01)
 
 	cipherAES256GCM        byte = 0x01
 	cipherChaCha20Poly1305 byte = 0x02

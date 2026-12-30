@@ -752,19 +752,28 @@ func TestCR09HLR7AndXVCP05AnonymousResume(t *testing.T) {
 		t.Fatalf("HLR7 read mismatch: err=%v got=%q", err, string(got))
 	}
 
-	// 5. Reserved flag bits 0x0E rejected on HLR7!
+	// 5. Reserved flag bits 0x0E rejected on HLR7 (with valid ssES0 + resSecret, R2-CR-01)!
 	{
 		var nonce [32]byte
 		_, _ = rand.Read(nonce[:])
+		cliX0, _ := ecdh.X25519().GenerateKey(rand.Reader)
+		srvPubObj, _ := ecdh.X25519().NewPublicKey(srvPub)
+		ssES0, _ := cliX0.ECDH(srvPubObj)
+		cliPubX0 := cliX0.PublicKey().Bytes()
 		var pre [15]byte
 		copy(pre[0:4], magicRes83)
 		binary.BigEndian.PutUint64(pre[4:12], uint64(time.Now().Unix()))
 		binary.BigEndian.PutUint16(pre[12:14], 48)
 		pre[14] = (cipherAES256GCM << 4) | 0x02 // set reserved bit 1!
-		hdrMask := blake3XOF(srvPub, 15, []byte("helix-hlr7-hdr-v83"), nonce[:])
-		wire := make([]byte, 47)
-		copy(wire[:32], nonce[:])
-		xorBytes(wire[32:47], pre[:], hdrMask)
+		pubX0Mask := blake3XOF(srvPub, 32, []byte("helix-hlr7-pubx-v83"), nonce[:])
+		sidMask := blake3XOF(ssES0, 16, []byte("helix-hlr7-sid-v83"), nonce[:], cliPubX0, srvPub)
+		hdrKey := blake3KeyedLenPrefixed(resSec[:], "helix-hlr7-hdrkey-v83", ssES0, sid[:], nonce[:], cliPubX0, srvPub)
+		hdrMask := blake3XOF(hdrKey[:], 15, []byte("helix-hlr7-hdr-v83"), nonce[:], cliPubX0, srvPub)
+		wire := make([]byte, 95)
+		copy(wire[0:32], nonce[:])
+		xorBytes(wire[32:64], cliPubX0, pubX0Mask)
+		xorBytes(wire[64:80], sid[:], sidMask)
+		xorBytes(wire[80:95], pre[:], hdrMask)
 		_, _, _, err := ServerHandshakeOrResumeMulti(&nopReadCloser{bytes.NewReader(wire)}, "", rc, lookupRes, Options{
 			ServerStaticSeed: srvSeed[:],
 		})
@@ -1096,5 +1105,249 @@ func TestCR16StreamReadCoverCapUnknownFlagsAndSkewDispatch(t *testing.T) {
 		}); ok {
 			t.Fatal("CR-07 FAILURE: unknown UID accepted")
 		}
+	}
+}
+
+// TestR2CR01HLR7NoUntrustedRelayLeakOrActiveProbeOracle verifies:
+//   1. An untrusted Hop-1 relay holding public srvStaticPub CANNOT unmask "HLR7", timestamp,
+//      hsPad, flags, or sessionID from captured HLR7 wire bytes.
+//   2. A zero-secret active prober holding ONLY srvStaticPub (even after generating their own
+//      ephemeral X25519 key and computing ssES0) CANNOT trigger HLR7-specific rejection oracles
+//      (reserved flags, bad hsPad, timestamp skew, or PrevServerStaticSeed detection).
+func TestR2CR01HLR7NoUntrustedRelayLeakOrActiveProbeOracle(t *testing.T) {
+	srvSeed, _ := GenerateServerStaticSeed()
+	prevSeed, _ := GenerateServerStaticSeed()
+	srvPub, _ := DeriveServerStaticPubFromSeed(srvSeed)
+	prevPub, _ := DeriveServerStaticPubFromSeed(prevSeed)
+
+	var sid [16]byte
+	var resSec [32]byte
+	_, _ = rand.Read(sid[:])
+	_, _ = rand.Read(resSec[:])
+
+	// 1. Passive untrusted-relay check: capture raw HLR7 wire bytes and verify srvPub alone
+	//    cannot unmask "HLR7" at either offset 32..47 or offset 80..95.
+	var captured bytes.Buffer
+	_, err := ClientResume0RTT(&r2BufRWC{&captured}, "", sid, resSec, Options{
+		ServerStaticPub:          srvPub,
+		RequireExplicitServerKey: true,
+		DisableCellQuantize:      true,
+		DisableSPQR:              true,
+	})
+	if err != nil {
+		t.Fatalf("ClientResume0RTT: %v", err)
+	}
+	raw := captured.Bytes()
+	if len(raw) < 127 {
+		t.Fatalf("unexpected short HLR7 wire len %d", len(raw))
+	}
+	oldMask := blake3XOF(srvPub, 15, []byte("helix-hlr7-hdr-v83"), raw[:32])
+	var tryOld [15]byte
+	xorBytes(tryOld[:], raw[32:47], oldMask)
+	if string(tryOld[:4]) == magicRes83 {
+		t.Fatal("R2-CR-01 FAILURE: untrusted relay with public srvPub unmasked HLR7 header at [32:47]!")
+	}
+	xorBytes(tryOld[:], raw[80:95], oldMask)
+	if string(tryOld[:4]) == magicRes83 {
+		t.Fatal("R2-CR-01 FAILURE: untrusted relay with public srvPub unmasked HLR7 header at [80:95]!")
+	}
+
+	// 2. Zero-secret active prober check: prober knows srvPub & prevPub, generates attX0,
+	//    computes ssES0 = DH(attX0, candPub), crafts fake SID + "HLR7" + reserved bit 0x02.
+	//    Server MUST fall through identically to random bytes (NEVER emit hlr7 reserved/skew/hsPad oracle!).
+	ring, _ := NewAnonPQKeyRing(2)
+	defer ring.Close()
+	lookupRes := func(id [16]byte) ([][32]byte, bool) {
+		if id == sid {
+			return [][32]byte{resSec}, true
+		}
+		return nil, false
+	}
+
+	for _, candPub := range [][]byte{srvPub, prevPub} {
+		var nonce [32]byte
+		var fakeSID [16]byte
+		var fakeRes [32]byte
+		_, _ = rand.Read(nonce[:])
+		_, _ = rand.Read(fakeSID[:])
+		_, _ = rand.Read(fakeRes[:])
+		attX0, _ := ecdh.X25519().GenerateKey(rand.Reader)
+		cpObj, _ := ecdh.X25519().NewPublicKey(candPub)
+		ssES0, _ := attX0.ECDH(cpObj)
+		attPub := attX0.PublicKey().Bytes()
+
+		var pre [15]byte
+		copy(pre[0:4], magicRes83)
+		binary.BigEndian.PutUint64(pre[4:12], uint64(time.Now().Unix()))
+		binary.BigEndian.PutUint16(pre[12:14], 48)
+		pre[14] = (cipherAES256GCM << 4) | 0x02
+
+		pubMask := blake3XOF(candPub, 32, []byte("helix-hlr7-pubx-v83"), nonce[:])
+		sidMask := blake3XOF(ssES0, 16, []byte("helix-hlr7-sid-v83"), nonce[:], attPub, candPub)
+		hdrKey := blake3KeyedLenPrefixed(fakeRes[:], "helix-hlr7-hdrkey-v83", ssES0, fakeSID[:], nonce[:], attPub, candPub)
+		hdrMask := blake3XOF(hdrKey[:], 15, []byte("helix-hlr7-hdr-v83"), nonce[:], attPub, candPub)
+
+		probe := make([]byte, 95)
+		copy(probe[0:32], nonce[:])
+		xorBytes(probe[32:64], attPub, pubMask)
+		xorBytes(probe[64:80], fakeSID[:], sidMask)
+		xorBytes(probe[80:95], pre[:], hdrMask)
+
+		// Even knowing the REAL sid (without resSec), attacker STILL cannot unmask "HLR7"!
+		probeKnownSID := append([]byte(nil), probe...)
+		xorBytes(probeKnownSID[64:80], sid[:], sidMask)
+
+		for _, payload := range [][]byte{probe, probeKnownSID} {
+			c, s := net.Pipe()
+			go func(p []byte) {
+				_, _ = c.Write(p)
+				_ = c.Close()
+			}(payload)
+			_, _, _, serr := ServerHandshakeOrResumeMulti(s, "", fep.NewReplayCache(), lookupRes, Options{
+				ServerStaticSeed:     srvSeed,
+				PrevServerStaticSeed: prevSeed,
+				AnonPQRing:           ring,
+				AnonUserLookup:       func([8]byte) (string, bool) { return "", false },
+			})
+			_ = s.Close()
+			if serr == nil {
+				t.Fatal("R2-CR-01 FAILURE: zero-secret active probe succeeded!")
+			}
+			if strings.Contains(serr.Error(), "hlr7") || strings.Contains(serr.Error(), "reserved flag") || strings.Contains(serr.Error(), "timestamp skew") {
+				t.Fatalf("R2-CR-01 FAILURE: zero-secret active probe triggered HLR7 oracle error: %v", serr)
+			}
+		}
+	}
+}
+
+type r2BufRWC struct{ *bytes.Buffer }
+
+func (n *r2BufRWC) Close() error { return nil }
+
+// TestRL11SlotPacerRecordsScheduledDataCells verifies streamSlotPacer calls
+// morpher.RecordScheduledDataCell on scheduled data writes so cumPayloadBytes > 0 and
+// DAITA-Max idle cover does not permanently halt after ~9.8 KB (RL-11).
+func TestRL11SlotPacerRecordsScheduledDataCells(t *testing.T) {
+	c, s := loopbackPair(t)
+	defer c.Close()
+	defer s.Close()
+
+	const psk = "rl11-slot-pacer-data-accounting-psk"
+	srvSeed, _ := GenerateServerStaticSeed()
+	srvPub, _ := DeriveServerStaticPubFromSeed(srvSeed)
+
+	srvErr := make(chan error, 1)
+	var srvSt *Stream
+	go func() {
+		var err error
+		srvSt, err = ServerHandshake(s, psk, fep.NewReplayCache(), Options{
+			ServerStaticSeed: srvSeed,
+			DisableSPQR:      true,
+		})
+		srvErr <- err
+	}()
+	cliSt, err := ClientHandshake(c, psk, Options{
+		ServerStaticPub:      srvPub,
+		StealthProfile:       string(morph.ProfileDAITAMax),
+		EnableScheduleDriven: true,
+		ScheduleConfig: morph.ScheduleConfig{
+			MinSlotInterval:   1 * time.Millisecond,
+			MaxSlotInterval:   3 * time.Millisecond,
+			MaxIdleCoverSlots: 4,
+		},
+		DisableSPQR: true,
+	})
+	if err != nil {
+		t.Fatalf("ClientHandshake: %v", err)
+	}
+	defer cliSt.Close()
+	if err := <-srvErr; err != nil {
+		t.Fatalf("ServerHandshake: %v", err)
+	}
+	defer srvSt.Close()
+
+	// Drain server reads concurrently so backpressure never stalls client pacer.
+	payload := bytes.Repeat([]byte("R"), 20*1024)
+	rxDone := make(chan error, 1)
+	go func() {
+		got := make([]byte, len(payload))
+		_, rerr := io.ReadFull(srvSt, got)
+		if rerr == nil && !bytes.Equal(got, payload) {
+			rerr = errors.New("payload mismatch")
+		}
+		rxDone <- rerr
+	}()
+
+	if _, err := cliSt.Write(payload); err != nil {
+		t.Fatalf("cliSt.Write: %v", err)
+	}
+	if err := cliSt.Flush(); err != nil {
+		t.Fatalf("cliSt.Flush: %v", err)
+	}
+	if err := <-rxDone; err != nil {
+		t.Fatalf("server read: %v", err)
+	}
+	if cliSt.morpher == nil {
+		t.Fatal("expected non-nil morpher")
+	}
+	stats := cliSt.morpher.Stats()
+	if stats.PayloadBytes < int64(len(payload)) {
+		t.Fatalf("RL-11 FAILURE: morpher.Stats().PayloadBytes=%d < %d (RecordScheduledDataCell not wired!)", stats.PayloadBytes, len(payload))
+	}
+	if cliSt.ScheduledDataSlots.Load() == 0 {
+		t.Fatal("expected ScheduledDataSlots > 0")
+	}
+}
+
+// TestCO03ManifestEndpointHop1PinsRoundTrip verifies ManifestEndpoint carries Hop-1
+// ServerStaticPub and ServerCertPin (dual comma-separated) through Ed25519 sign/verify (CO-03).
+func TestCO03ManifestEndpointHop1PinsRoundTrip(t *testing.T) {
+	seed, _ := GenerateServerStaticSeed()
+	pub, priv, err := DeriveManifestSigningKey(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spub, _ := DeriveServerStaticPubFromSeed(seed)
+	now := time.Now().Unix()
+	const hop1Pub = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	const hop1DualPin = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	const exitPub = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+
+	stmt, err := SignServerManifest(priv, ServerManifest{
+		Epoch:           1,
+		IssuedAt:        now,
+		ExpiresAt:       now + 3600,
+		ServerStaticPub: spub,
+		Endpoints: []ManifestEndpoint{{
+			Name:            "bridge-ru-1",
+			Tier:            "bridge",
+			Host:            "198.51.100.10",
+			TCPPort:         443,
+			ServerStaticPub: hop1Pub,
+			ServerCertPin:   hop1DualPin,
+			ExitStaticPub:   exitPub,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("SignServerManifest: %v", err)
+	}
+	raw, err := stmt.Marshal()
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	decoded, err := UnmarshalSignedStatement(raw)
+	if err != nil {
+		t.Fatalf("UnmarshalSignedStatement: %v", err)
+	}
+	got, _, err := VerifySignedManifestChain(decoded, ManifestVerifyOptions{
+		ExpectedSignerPub:       pub,
+		ExpectedServerStaticPub: spub,
+		NowUnix:                 now,
+	})
+	if err != nil {
+		t.Fatalf("VerifySignedManifestChain: %v", err)
+	}
+	if len(got.Endpoints) != 1 || got.Endpoints[0].ServerStaticPub != hop1Pub || got.Endpoints[0].ServerCertPin != hop1DualPin || got.Endpoints[0].ExitStaticPub != exitPub {
+		t.Fatalf("CO-03 FAILURE: ManifestEndpoint Hop-1 pins not preserved: %+v", got.Endpoints)
 	}
 }

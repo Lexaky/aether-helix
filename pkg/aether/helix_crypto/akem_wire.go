@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -412,6 +413,7 @@ func serverHandshakeV82AnonPQ(
 	rc *fep.ReplayCache,
 	cb []byte,
 	prefix [47]byte,
+	preRead []byte,
 	opts Options,
 	t0 time.Time,
 ) (*Stream, [16]byte, bool, error) {
@@ -424,8 +426,17 @@ func serverHandshakeV82AnonPQ(
 	// Read remaining 17B of maskedCliPubX + 1120B of maskedPQID + 15B of masked inner header
 	const headTailLen = 17 + PQMaskedIdentityWireLen + 15
 	headTail := make([]byte, headTailLen)
-	if _, err := io.ReadFull(raw, headTail); err != nil {
-		return nil, [16]byte{}, false, fmt.Errorf("helix hlxb server read identity envelope: %w", err)
+	copied := 0
+	if len(preRead) > 0 {
+		if len(preRead) > headTailLen {
+			return nil, [16]byte{}, false, errors.New("helix hlxb server preread overflow")
+		}
+		copied = copy(headTail, preRead)
+	}
+	if copied < headTailLen {
+		if _, err := io.ReadFull(raw, headTail[copied:]); err != nil {
+			return nil, [16]byte{}, false, fmt.Errorf("helix hlxb server read identity envelope: %w", err)
+		}
 	}
 
 	var maskedCliPubX [32]byte
@@ -591,11 +602,12 @@ func serverHandshakeV82AnonPQ(
 		return nil, [16]byte{}, false, errors.New("helix hlxb client auth tag mismatch")
 	}
 
-	// AUD-04 + CR-08: Record cliNonce in ReplayCache with timestamp strictly AFTER both PQ-AKEM and full cliAuth succeed!
+	// AUD-04 + CR-08: Record cliNonce in ReplayCache with per-user scope strictly AFTER both PQ-AKEM and full cliAuth succeed!
 	if rc != nil {
 		var rkey [16]byte
 		copy(rkey[:], cliNonce[:16])
-		if !rc.CheckAndAddTimestamped(rkey, tsSec) {
+		scopeKey := "hlxb:u:" + hex.EncodeToString(uid[:])
+		if !rc.CheckAndAddScoped(scopeKey, rkey, tsSec) {
 			return nil, [16]byte{}, false, errors.New("helix hlxb replay rejected")
 		}
 	}

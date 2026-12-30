@@ -129,6 +129,18 @@ func QueryWireSecureDNS(
 	return queryWireSecureDNSWithRoots(ctx, query, upstreams, dialContext, PlatformRootCAs())
 }
 
+// isRetryableDNSRCODE returns true for upstream server/policy error RCODEs
+// (FORMERR=1, SERVFAIL=2, NOTIMP=4, REFUSED=5) that should trigger failover to
+// remaining healthy secure DNS upstreams (R2-CR-14).
+func isRetryableDNSRCODE(rcode byte) bool {
+	switch rcode {
+	case 1, 2, 4, 5:
+		return true
+	default:
+		return false
+	}
+}
+
 func queryWireSecureDNSWithRoots(
 	ctx context.Context,
 	query []byte,
@@ -147,6 +159,7 @@ func queryWireSecureDNSWithRoots(
 	}
 
 	var lastErr error
+	var lastRCODEResp []byte
 	for _, u := range upstreams {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -164,9 +177,18 @@ func queryWireSecureDNSWithRoots(
 		}
 		cancel()
 		if err == nil {
+			rcode := resp[3] & 0x0F
+			if isRetryableDNSRCODE(rcode) {
+				lastRCODEResp = resp
+				lastErr = fmt.Errorf("%s(%s): dns rcode=%d", u.Mode, u.Addr, rcode)
+				continue
+			}
 			return resp, nil
 		}
 		lastErr = fmt.Errorf("%s(%s): %w", u.Mode, u.Addr, err)
+	}
+	if lastRCODEResp != nil {
+		return lastRCODEResp, nil
 	}
 	if lastErr == nil {
 		lastErr = io.ErrUnexpectedEOF
@@ -301,7 +323,7 @@ func queryOneDoT(
 }
 
 // ValidateWireDNSResponse validates that resp is a non-truncated DNS response matching
-// query's transaction ID and (when QDCOUNT >= 1) its Question QNAME/QTYPE/QCLASS (RL-12).
+// query's transaction ID and (when QDCOUNT >= 1) its exact QDCOUNT and Question labels/QTYPE/QCLASS (RL-12 / R2-CR-14).
 func ValidateWireDNSResponse(query, resp []byte) error {
 	if len(query) < 12 || len(resp) < 12 || resp[0] != query[0] || resp[1] != query[1] {
 		return ErrSecureDNSBadResponse
@@ -313,18 +335,18 @@ func ValidateWireDNSResponse(query, resp []byte) error {
 	qQD := int(binary.BigEndian.Uint16(query[4:6]))
 	rQD := int(binary.BigEndian.Uint16(resp[4:6]))
 	if qQD > 0 {
-		if rQD < 1 {
+		if rQD != qQD {
 			return ErrSecureDNSBadResponse
 		}
-		qName, qOff, okQ := readDNSWireName(query, 12)
+		qLabels, qOff, okQ := readDNSWireLabels(query, 12)
 		if !okQ || qOff+4 > len(query) {
 			return ErrSecureDNSBadQuery
 		}
-		rName, rOff, okR := readDNSWireName(resp, 12)
+		rLabels, rOff, okR := readDNSWireLabels(resp, 12)
 		if !okR || rOff+4 > len(resp) {
 			return ErrSecureDNSBadResponse
 		}
-		if !strings.EqualFold(qName, rName) ||
+		if !dnsLabelsEqualFold(qLabels, rLabels) ||
 			binary.BigEndian.Uint16(query[qOff:qOff+2]) != binary.BigEndian.Uint16(resp[rOff:rOff+2]) ||
 			binary.BigEndian.Uint16(query[qOff+2:qOff+4]) != binary.BigEndian.Uint16(resp[rOff+2:rOff+4]) {
 			return ErrSecureDNSBadResponse
@@ -377,11 +399,15 @@ func ParseDNSResponseIPs(resp []byte) ([]netip.Addr, error) {
 	qdCount := int(binary.BigEndian.Uint16(resp[4:6]))
 	anCount := int(binary.BigEndian.Uint16(resp[6:8]))
 	off := 12
+	var qType uint16
 	for q := 0; q < qdCount; q++ {
 		var ok bool
 		off, ok = skipDNSWireName(resp, off)
 		if !ok || off+4 > len(resp) {
 			return nil, ErrSecureDNSBadResponse
+		}
+		if q == 0 && qdCount == 1 {
+			qType = binary.BigEndian.Uint16(resp[off : off+2])
 		}
 		off += 4
 	}
@@ -404,15 +430,19 @@ func ParseDNSResponseIPs(resp []byte) ([]netip.Addr, error) {
 				if rdLen != 4 {
 					return nil, ErrSecureDNSBadResponse
 				}
-				if addr, ok := netip.AddrFromSlice(resp[off : off+4]); ok {
-					ips = append(ips, addr.Unmap())
+				if qType == 0 || qType == 1 || qType == 255 {
+					if addr, ok := netip.AddrFromSlice(resp[off : off+4]); ok {
+						ips = append(ips, addr.Unmap())
+					}
 				}
 			} else if rrType == 28 {
 				if rdLen != 16 {
 					return nil, ErrSecureDNSBadResponse
 				}
-				if addr, ok := netip.AddrFromSlice(resp[off : off+16]); ok {
-					ips = append(ips, addr.Unmap())
+				if qType == 0 || qType == 28 || qType == 255 {
+					if addr, ok := netip.AddrFromSlice(resp[off : off+16]); ok {
+						ips = append(ips, addr.Unmap())
+					}
 				}
 			}
 		}
@@ -424,7 +454,7 @@ func ParseDNSResponseIPs(resp []byte) ([]netip.Addr, error) {
 	return ips, nil
 }
 
-func readDNSWireName(msg []byte, off int) (string, int, bool) {
+func readDNSWireLabels(msg []byte, off int) ([]string, int, bool) {
 	var labels []string
 	cur := off
 	nextOff := -1
@@ -432,22 +462,22 @@ func readDNSWireName(msg []byte, off int) (string, int, bool) {
 	totalLen := 0
 	for steps := 0; steps < 128; steps++ {
 		if cur >= len(msg) {
-			return "", 0, false
+			return nil, 0, false
 		}
 		l := int(msg[cur])
 		if l == 0 {
 			if !jumped {
 				nextOff = cur + 1
 			}
-			return strings.Join(labels, "."), nextOff, true
+			return labels, nextOff, true
 		}
 		if l&0xC0 == 0xC0 {
 			if cur+2 > len(msg) {
-				return "", 0, false
+				return nil, 0, false
 			}
 			ptr := int(binary.BigEndian.Uint16(msg[cur:cur+2]) & 0x3FFF)
 			if ptr >= len(msg) {
-				return "", 0, false
+				return nil, 0, false
 			}
 			if !jumped {
 				nextOff = cur + 2
@@ -457,16 +487,36 @@ func readDNSWireName(msg []byte, off int) (string, int, bool) {
 			continue
 		}
 		if l&0xC0 != 0 || l > 63 || cur+1+l > len(msg) {
-			return "", 0, false
+			return nil, 0, false
 		}
 		totalLen += l + 1
 		if totalLen > 255 {
-			return "", 0, false
+			return nil, 0, false
 		}
 		labels = append(labels, string(msg[cur+1:cur+1+l]))
 		cur += 1 + l
 	}
-	return "", 0, false
+	return nil, 0, false
+}
+
+func dnsLabelsEqualFold(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !strings.EqualFold(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func readDNSWireName(msg []byte, off int) (string, int, bool) {
+	labels, nextOff, ok := readDNSWireLabels(msg, off)
+	if !ok {
+		return "", 0, false
+	}
+	return strings.Join(labels, "."), nextOff, true
 }
 
 func skipDNSWireName(msg []byte, off int) (int, bool) {

@@ -82,11 +82,10 @@ Retired legacy handshakes (`HLX5`, `HLR5`, `HLX6`, `HLX7`, `HLX8`, `HLC8`) are r
 
 ```text
 [0..31]  cliNonce    (32B CSPRNG)
-[32..46] maskedHdr   (15B):
-           - PSK-masked ("HLX9" | "HLC9" | grace "HLR6"):
-               plainHdr XOR BLAKE3_XOF(pskKey, 15, "helix-obfukem-c2s-v5", cliNonce)
-           - Server-static-masked ("HLR7"):
-               plainHdr XOR BLAKE3_XOF(srvStaticPub, 15, "helix-hlr7-hdr-v83", cliNonce)
+[32..46] maskedHdr   (15B, PSK-masked "HLX9" | "HLC9" | grace "HLR6"):
+           plainHdr XOR BLAKE3_XOF(pskKey, 15, "helix-obfukem-c2s-v5", cliNonce)
+         (Note: "HLR7" places 32B maskedCliPubX0 at [32..63], 16B ssES0-masked sessionID at [64..79],
+          and 15B (resSecret,ssES0)-masked plainHdr at [80..94]; "HLXB"/"HLXA" places 32B maskedCliPubX at [32..63].)
 
 plainHdr (15B):
   [0..3]   magic      ("HLX9" | "HLC9" | "HLR7" | grace "HLR6")
@@ -164,19 +163,21 @@ srvConfirm = BLAKE3-LP(master, "helix-srv-cmt4-hlc9", c2sKey, s2cKey, th)
 
 ### 4.4 `HLR7` (Canonical) & `HLR6` (Grace) — 0-RTT Resumption with N1 One-Time Prekeys
 
-**`HLR7` (v8.3 Canonical, CR-09 + XV-CP-05):** Masks the 15-byte header and 32-byte `cliPubX0` using `srvStaticPub` (supporting §7.6 `PrevServerStaticSeed` fallback) and masks `bodyPlain` (`sessionID`, optional `prekeyID`/`ctPQ0`, and `hsPad`) using ephemeral-static `ssES0 = X25519(cliX0, srvStaticPub)` so multi-user `HLXB`/`HLXA` sessions resume cleanly over transports without outer `AuthenticatedUser` (ZTB v2 Bridge, Mail carrier, `DisableLegacyPSK`), while hiding `sessionID` from other users holding `srvStaticPub`:
+**`HLR7` (v8.3 Canonical, CR-09 + XV-CP-05 + R2-CR-01):** Sends `maskedCliPubX0` first at `[32..63]` (supporting §7.6 `PrevServerStaticSeed` fallback), computes ephemeral-static `ssES0 = X25519(cliX0, srvStaticPub)` before unmasking `sessionID` at `[64..79]`, and derives `hdrKey` from `(resSecret, ssES0, sessionID, ...)` to mask BOTH the 15-byte header (`"HLR7"`, timestamp, `hsPad`, flags) and `bodyPlain` (optional `prekeyID`/`ctPQ0` and `hsPad`). Multi-user `HLXB`/`HLXA` sessions resume cleanly over anonymous transports without outer `AuthenticatedUser` (ZTB v2 Bridge, Mail carrier, `DisableLegacyPSK`), while untrusted Hop-1 relays and active probers holding `srvStaticPub` learn zero metadata and cannot trigger any `HLR7` length/close/key-rotation oracle:
 
 ```text
 Flight 1 (Client -> Server):
   [0..31]           cliNonce       (32B CSPRNG)
-  [32..46]          maskedPreHdr   = prePlain("HLR7", unix_ts, hsPad, hasPQPrekey|(cipherID<<4))
-                                     XOR BLAKE3_XOF(srvStaticPub, 15, "helix-hlr7-hdr-v83", cliNonce)
-  [47..78]          maskedCliPubX0 = cliPubX0 XOR BLAKE3_XOF(srvStaticPub, 32, "helix-hlr7-pubx-v83", cliNonce)
-  [79..79+bodyLen)  maskedBody     = bodyPlain(sessionID(16B) [|| prekeyID(8B) || ctPQ0(1088B)] || pad(hsPad))
-                                     XOR BLAKE3_XOF(ssES0, bodyLen, "helix-hlr7-body-v83", cliNonce, cliPubX0, srvStaticPub)
+  [32..63]          maskedCliPubX0 = cliPubX0 XOR BLAKE3_XOF(srvStaticPub, 32, "helix-hlr7-pubx-v83", cliNonce)
+  [64..79]          maskedSID      = sessionID XOR BLAKE3_XOF(ssES0, 16, "helix-hlr7-sid-v83", cliNonce, cliPubX0, srvStaticPub)
+  hdrKey                           = BLAKE3-LP(resSecret, "helix-hlr7-hdrkey-v83", ssES0, sessionID, cliNonce, cliPubX0, srvStaticPub)
+  [80..94]          maskedPreHdr   = prePlain("HLR7", unix_ts, hsPad, hasPQPrekey|(cipherID<<4))
+                                     XOR BLAKE3_XOF(hdrKey, 15, "helix-hlr7-hdr-v83", cliNonce, cliPubX0, srvStaticPub)
+  [95..95+bodyLen)  maskedBody     = bodyPlain([prekeyID(8B) || ctPQ0(1088B)] || pad(hsPad))
+                                     XOR BLAKE3_XOF(hdrKey, bodyLen, "helix-hlr7-body-v83", cliNonce, cliPubX0, srvStaticPub)
   [..+32B]          ticketAuth     = BLAKE3-LP(resSecret, "helix-0rtt-auth-v83",
                                        ssES0, ssPQ0, ctPQ0, prekeyID, ekPQ0, cliPubX0, srvStaticPub,
-                                       u8(hasPQPrekey), prePlain, bodyPlain, cliNonce, cb)
+                                       u8(hasPQPrekey), sessionID, prePlain, bodyPlain, cliNonce, cb)
 
 HLR7 Key Schedule (PQLint-bound + FS/PCS ratcheted):
   legMaster = BLAKE3-LP(resSecret, "helix-0rtt-master-v83",
@@ -188,7 +189,7 @@ HLR7 Key Schedule (PQLint-bound + FS/PCS ratcheted):
 ```
 
 - Reserved bits `0x0E` in `prePlain[14]` MUST be zero; `ParsePrekeyEntry` and `ClientResume0RTT` strictly validate `ML-KEM-768` coefficients `< 3329` via `mlkem.NewEncapsulationKey768` (fail-closed, never silent classical downgrade).
-- Server peeks the one-time prekey (`DecapsulatePeekForSessionWithEK`) without consuming it, checks `ticketAuth` against up to 4 recent `resSecretRing` candidates in constant time, and **only after authentication succeeds** atomically consumes/zeros the prekey seed and records `(cliNonce[0:16], tsSec)` in `ReplayCache.CheckAndAddTimestamped`.
+- Server computes `ssES0 = X25519(sk_s, cliPubX0)`, unmasks `sessionID`, looks up up to 4 recent `resSecretRing` candidates, verifies `prePlain` unmasks to `"HLR7"` under `hdrKey(resSecret, ssES0, ...)`, peeks the one-time prekey (`DecapsulatePeekForSessionWithEK`) without consuming it, checks full 256-bit `ticketAuth` in constant time, and **only after authentication succeeds** atomically consumes/zeros the prekey seed and records `(scope="hlr:s:<sid>", cliNonce[0:16], tsSec)` in `ReplayCache.CheckAndAddScoped`.
 - Legacy `HLR6` (`plain = [0..14] plainHdr("HLR6") || [15..30] sessionID || [31..62] cliPubX0 || [optional prekeyID+ctPQ0] || pad`) remains accepted during rolling-upgrade grace unless `DisableLegacyHLR6Grace` is set, with §7.6 `PrevServerStaticSeed` fallback and reserved-bit rejection.
 
 ### 4.5 R4 PQ Forward-Secret Anonymous AKEM Masked-UserID (`akem_pq.go`)

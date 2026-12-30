@@ -190,7 +190,7 @@ func dialRealitySpec(ctx context.Context, addr, sni, psk string, direct bool, sp
 		srvStaticPub = pub
 	}
 	if opts.ServerCertPin != "" {
-		if _, err := parsePinBytes(opts.ServerCertPin); err != nil {
+		if _, err := parsePinList(opts.ServerCertPin); err != nil {
 			_ = raw.Close()
 			return nil, err
 		}

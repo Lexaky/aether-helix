@@ -108,6 +108,11 @@ type userSnapshot struct {
 	evaluatedAt int64
 }
 
+type revokeCallback struct {
+	id uint64
+	fn func([8]byte)
+}
+
 // Store manages per-user credentials with lock-free O(1) lookup, atomic JSON persistence,
 // fsnotify/SIGHUP hot-reload, periodic expiry/quota reaping, and instant revocation callbacks.
 type Store struct {
@@ -115,13 +120,19 @@ type Store struct {
 
 	snap atomic.Pointer[userSnapshot]
 
-	mu             sync.Mutex // serializes reloads, mutations, callback updates, and watcher/reaper lifecycle
-	onRevoke       []func([8]byte)
+	// Lock hierarchy (R2-CR-10): watchMu MUST always be acquired BEFORE mu, and background
+	// watcher/reaper goroutines NEVER acquire watchMu so StopWatch/Close can hold watchMu
+	// across wg.Wait() with zero WaitGroup race and zero deadlock.
+	watchMu        sync.Mutex
+	mu             sync.Mutex // serializes reloads, mutations, callback updates, and watcher/reaper state
+	nextRevokeID   uint64
+	onRevoke       []revokeCallback
 	watcher        *fsnotify.Watcher
 	stopWatchCh    chan struct{}
 	reaperResetCh  chan time.Duration
 	reaperInterval time.Duration
 	reaperRunning  bool
+	reaperExplicit bool
 	closed         bool
 	wg             sync.WaitGroup
 }
@@ -203,17 +214,60 @@ func NewMemoryStore(records []Record) (*Store, error) {
 	return s, nil
 }
 
+func (s *Store) copyRevokeCallbacksLocked() []func([8]byte) {
+	if len(s.onRevoke) == 0 {
+		return nil
+	}
+	cbs := make([]func([8]byte), len(s.onRevoke))
+	for i, e := range s.onRevoke {
+		cbs[i] = e.fn
+	}
+	return cbs
+}
+
 // OnRevoke registers a callback invoked immediately whenever a previously active or connected
 // user is disabled, deleted, secret-rotated, or expires / exhausts traffic quota (CR-03 / CO-06).
 // Automatically ensures the periodic expiry/quota reaper goroutine is active until StopWatch/Close.
-func (s *Store) OnRevoke(fn func([8]byte)) {
+// Returns an idempotent unsubscribe function that removes the callback and stops an auto-started
+// reaper when no callbacks or watcher remain, preventing goroutine/closure leaks on non-owned stores (R2-CR-10).
+func (s *Store) OnRevoke(fn func([8]byte)) func() {
 	if s == nil || fn == nil {
-		return
+		return func() {}
 	}
+	s.watchMu.Lock()
 	s.mu.Lock()
-	s.onRevoke = append(s.onRevoke, fn)
+	s.nextRevokeID++
+	id := s.nextRevokeID
+	s.onRevoke = append(s.onRevoke, revokeCallback{id: id, fn: fn})
 	s.ensureReaperLocked()
 	s.mu.Unlock()
+	s.watchMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.watchMu.Lock()
+			defer s.watchMu.Unlock()
+			s.mu.Lock()
+			for i := range s.onRevoke {
+				if s.onRevoke[i].id == id {
+					s.onRevoke = append(s.onRevoke[:i], s.onRevoke[i+1:]...)
+					break
+				}
+			}
+			var stopCh chan struct{}
+			if len(s.onRevoke) == 0 && s.watcher == nil && !s.reaperExplicit && s.reaperRunning {
+				stopCh = s.stopWatchCh
+				s.stopWatchCh = nil
+				s.reaperRunning = false
+			}
+			s.mu.Unlock()
+			if stopCh != nil {
+				close(stopCh)
+				s.wg.Wait()
+			}
+		})
+	}
 }
 
 // StartExpiryReaper configures the periodic expiry/quota reaper interval and ensures the
@@ -225,9 +279,12 @@ func (s *Store) StartExpiryReaper(interval time.Duration) {
 	if interval <= 0 {
 		interval = defaultExpiryReaperInterval
 	}
+	s.watchMu.Lock()
+	defer s.watchMu.Unlock()
 	s.mu.Lock()
 	s.reaperInterval = interval
 	if !s.closed {
+		s.reaperExplicit = true
 		s.ensureReaperLocked()
 		select {
 		case s.reaperResetCh <- interval:
@@ -274,7 +331,7 @@ func (s *Store) ReapExpired() [][8]byte {
 		return nil
 	}
 	s.mu.Lock()
-	cbs := append([]func([8]byte){}, s.onRevoke...)
+	cbs := s.copyRevokeCallbacksLocked()
 	s.mu.Unlock()
 	dispatchRevokeCallbacks(revoked, cbs)
 	return revoked
@@ -502,7 +559,7 @@ func (s *Store) ReleaseSession(id [8]byte) {
 func (s *Store) ReplaceRecords(records []Record) error {
 	s.mu.Lock()
 	revoked, err := s.applyRecordsLocked(records)
-	cbs := append([]func([8]byte){}, s.onRevoke...)
+	cbs := s.copyRevokeCallbacksLocked()
 	s.mu.Unlock()
 	if err != nil {
 		return err
@@ -581,7 +638,10 @@ func (s *Store) applyRecordsLocked(records []Record) ([][8]byte, error) {
 			cur, exists := next.byID[uid]
 			if !exists || !cur.IsActive(now) || cur.Secret != old.Secret {
 				revoked = append(revoked, uid)
-				if old.userCounters != nil {
+				// R2-CR-07: Only mark revokedNotified=true when the user actually transitioned
+				// to deleted or inactive — NEVER when a still-active user rotated their secret,
+				// or future expiry/quota ReapExpired() kicks would be permanently suppressed!
+				if (!exists || !cur.IsActive(now)) && old.userCounters != nil {
 					old.userCounters.revokedNotified.Store(true)
 				}
 			}
@@ -606,7 +666,7 @@ func readUsersFileLimited(path string) ([]byte, error) {
 	if fi.Size() > maxUsersFileBytes {
 		return nil, fmt.Errorf("users: %s size %d exceeds limit %d", path, fi.Size(), maxUsersFileBytes)
 	}
-	f, err := os.Open(path)
+	f, err := openUsersFileForRead(path)
 	if err != nil {
 		return nil, err
 	}
@@ -639,20 +699,44 @@ func parseUsersJSON(path string, raw []byte) ([]Record, error) {
 	return nil, fmt.Errorf("users: parse %s: %w", path, schemaErr)
 }
 
-// Reload reads users.json from disk and atomically applies updates, firing OnRevoke on revoked users.
+// Reload reads users.json from disk under s.mu + shared OS advisory file lock and atomically
+// applies updates, firing OnRevoke strictly outside locks. Serializing Reload() prevents
+// stale-snapshot revocation resurrection races and Windows MoveFileEx sharing violations (R2-CR-08).
 func (s *Store) Reload() error {
 	if s == nil || s.path == "" {
 		return nil
 	}
+	s.mu.Lock()
+	if _, err := os.Lstat(s.path); err != nil {
+		s.mu.Unlock()
+		return fmt.Errorf("users: read %s: %w", s.path, err)
+	}
+	unlockFile, lerr := acquireSharedFileLock(s.path)
+	if lerr != nil {
+		s.mu.Unlock()
+		return lerr
+	}
 	raw, err := readUsersFileLimited(s.path)
 	if err != nil {
+		unlockFile()
+		s.mu.Unlock()
 		return fmt.Errorf("users: read %s: %w", s.path, err)
 	}
 	records, err := parseUsersJSON(s.path, raw)
 	if err != nil {
+		unlockFile()
+		s.mu.Unlock()
 		return err
 	}
-	return s.ReplaceRecords(records)
+	revoked, err := s.applyRecordsLocked(records)
+	cbs := s.copyRevokeCallbacksLocked()
+	unlockFile()
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	dispatchRevokeCallbacks(revoked, cbs)
+	return nil
 }
 
 func (s *Store) readRecordsLocked() ([]Record, error) {
@@ -819,7 +903,7 @@ func (s *Store) AddUser(label string, expiresAt int64, maxConns int) (Record, er
 		unlockFile()
 	}
 	revoked, err := s.applyRecordsLocked(records)
-	cbs := append([]func([8]byte){}, s.onRevoke...)
+	cbs := s.copyRevokeCallbacksLocked()
 	s.mu.Unlock()
 	if err != nil {
 		return Record{}, err
@@ -879,7 +963,7 @@ func (s *Store) SetEnabled(idOrLabel string, enabled bool) (Record, error) {
 		unlockFile()
 	}
 	revoked, err := s.applyRecordsLocked(records)
-	cbs := append([]func([8]byte){}, s.onRevoke...)
+	cbs := s.copyRevokeCallbacksLocked()
 	s.mu.Unlock()
 	if err != nil {
 		return Record{}, err
@@ -939,7 +1023,7 @@ func (s *Store) DeleteUser(idOrLabel string) (Record, error) {
 		unlockFile()
 	}
 	revoked, err := s.applyRecordsLocked(records)
-	cbs := append([]func([8]byte){}, s.onRevoke...)
+	cbs := s.copyRevokeCallbacksLocked()
 	s.mu.Unlock()
 	if err != nil {
 		return Record{}, err
@@ -953,6 +1037,15 @@ func (s *Store) FindRecord(idOrLabel string) (Record, bool, error) {
 	key := strings.TrimSpace(idOrLabel)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.path != "" {
+		if _, statErr := os.Lstat(s.path); statErr == nil {
+			unlockFile, lerr := acquireSharedFileLock(s.path)
+			if lerr != nil {
+				return Record{}, false, lerr
+			}
+			defer unlockFile()
+		}
+	}
 	records, err := s.readRecordsLocked()
 	if err != nil {
 		return Record{}, false, err
@@ -971,6 +1064,8 @@ func (s *Store) StartWatch(onErr func(error)) error {
 	if s == nil {
 		return nil
 	}
+	s.watchMu.Lock()
+	defer s.watchMu.Unlock()
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -979,6 +1074,7 @@ func (s *Store) StartWatch(onErr func(error)) error {
 	if s.stopWatchCh == nil {
 		s.stopWatchCh = make(chan struct{})
 	}
+	s.reaperExplicit = true
 	s.ensureReaperLocked()
 	if s.path == "" || s.watcher != nil {
 		s.mu.Unlock()
@@ -1055,16 +1151,12 @@ func (s *Store) StartWatch(onErr func(error)) error {
 	return nil
 }
 
-// StopWatch cleanly stops both the fsnotify watcher and the periodic expiry/quota reaper
-// goroutine and waits for them to exit (CR-03 / zero goroutine leaks).
-func (s *Store) StopWatch() error {
-	if s == nil {
-		return nil
-	}
+func (s *Store) stopWatchLocked() error {
 	s.mu.Lock()
 	stopCh := s.stopWatchCh
 	s.stopWatchCh = nil
 	s.reaperRunning = false
+	s.reaperExplicit = false
 	w := s.watcher
 	s.watcher = nil
 	s.mu.Unlock()
@@ -1080,13 +1172,26 @@ func (s *Store) StopWatch() error {
 	return err
 }
 
+// StopWatch cleanly stops both the fsnotify watcher and the periodic expiry/quota reaper
+// goroutine and waits for them to exit under watchMu (eliminating WaitGroup races, R2-CR-10).
+func (s *Store) StopWatch() error {
+	if s == nil {
+		return nil
+	}
+	s.watchMu.Lock()
+	defer s.watchMu.Unlock()
+	return s.stopWatchLocked()
+}
+
 // Close marks the store closed and cleanly stops the fsnotify watcher and expiry reaper.
 func (s *Store) Close() error {
 	if s == nil {
 		return nil
 	}
+	s.watchMu.Lock()
+	defer s.watchMu.Unlock()
 	s.mu.Lock()
 	s.closed = true
 	s.mu.Unlock()
-	return s.StopWatch()
+	return s.stopWatchLocked()
 }
