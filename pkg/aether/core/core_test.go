@@ -64,7 +64,7 @@ func startLocalEchoServer(t *testing.T) (string, func()) {
 }
 
 func TestConfigURIRoundTrip(t *testing.T) {
-	orig := DefaultConfig("2.26.137.58", "test-psk-v72-secret")
+	orig := DefaultConfig("203.0.113.10", "test-psk-v72-secret")
 	if orig.TCPPort != 443 {
 		t.Fatalf("expected default TCPPort=443, got %d", orig.TCPPort)
 	}
@@ -1311,7 +1311,7 @@ func TestCarrierAutoNoStartupSelfProbe(t *testing.T) {
 // or self-signed cert_pin endpoints, and explicit CarrierCronet rejects raw IPs.
 func TestCronetEligibilityAndHappyEyeballsGating(t *testing.T) {
 	// Eligibility predicate unit checks.
-	rawIP := DefaultConfig("2.26.137.58", "psk")
+	rawIP := DefaultConfig("203.0.113.10", "psk")
 	if IsCronetEligible(rawIP) {
 		t.Fatal("CODE-P0-06: raw IPv4 must NOT be Cronet-eligible")
 	}
@@ -1347,7 +1347,7 @@ func TestCronetEligibilityAndHappyEyeballsGating(t *testing.T) {
 	// Explicit CarrierCronet with raw IP MUST fail closed in Start().
 	eng := NewClientEngine()
 	defer eng.Stop()
-	rawCronet := DefaultConfig("2.26.137.58", "deadbeefcafebabe0123456789abcdef0123456789abcdef")
+	rawCronet := DefaultConfig("203.0.113.10", "deadbeefcafebabe0123456789abcdef0123456789abcdef")
 	rawCronet.Carrier = CarrierCronet
 	rawCronet.SocksAddr = "127.0.0.1:0"
 	rawCronet.HTTPAddr = "127.0.0.1:0"

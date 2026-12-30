@@ -608,11 +608,11 @@ func TestCronetBridgeHandshakeAndHTTPStatusCheck(t *testing.T) {
 	}
 
 	// 0. CODE-P0-06: Raw-IP Reality server and self-signed cert_pin MUST be rejected immediately!
-	rawIPCfg := core.DefaultConfig("2.26.137.58", psk)
+	rawIPCfg := core.DefaultConfig("203.0.113.10", psk)
 	rawIPCfg.TCPPort = 443
 	if badConn, err := bridge.DialLeg(context.Background(), rawIPCfg); err == nil {
 		_ = badConn.Close()
-		t.Fatalf("CODE-P0-06: expected Cronet DialLeg to reject raw IP 2.26.137.58")
+		t.Fatalf("CODE-P0-06: expected Cronet DialLeg to reject raw IP 203.0.113.10")
 	}
 	pinnedCfg := core.DefaultConfig("cdn.example.org", psk)
 	pinnedCfg.ServerCertPin = core.EncodeKey32(bytes.Repeat([]byte{0x11}, 32))

@@ -116,7 +116,7 @@ func TestSplitRouterRulesAndOverrides(t *testing.T) {
 }
 
 func TestConfigSplitTunnelURIRoundTrip(t *testing.T) {
-	cfg := DefaultConfig("2.26.137.58", "test-psk-1234567890")
+	cfg := DefaultConfig("203.0.113.10", "test-psk-1234567890")
 	cfg.SplitTunnel = true
 	cfg.DirectDomains = []string{"custom.test"}
 	cfg.ProxyDomains = []string{"override.ru"}

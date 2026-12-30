@@ -124,6 +124,7 @@ type Session struct {
 	unackedLen  atomic.Int32 // Lock-free mirror of unacked.len() for O(1) idle check
 	pendingP0   frameRing
 	pendingOut  frameRing
+	requeueGen  atomic.Uint64 // Monotonic generation incremented on requeueUnackedLocked so txPumpLoop drops stale pre-handover popped frames before cmdSYN
 	txCond      *sync.Cond
 	bulkWaiting atomic.Bool // M-05: true when txPumpLoop is waiting on BBRv3 bulk inflight/queue capacity
 	lastPeerAck atomic.Uint64

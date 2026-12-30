@@ -453,6 +453,7 @@ func (s *Session) txPumpLoop() {
 		isP0 := false
 		var bulkDepth int
 		nb := 0
+		var popGen uint64
 
 		for {
 			s.txMu.Lock()
@@ -466,6 +467,7 @@ func (s *Session) txPumpLoop() {
 			if s.pendingP0.len() > 0 {
 				bulkDepth = s.pendingOut.len()
 				f, _ = s.pendingP0.pop()
+				popGen = s.requeueGen.Load()
 				isP0 = true
 				s.txMu.Unlock()
 				break
@@ -483,6 +485,7 @@ func (s *Session) txPumpLoop() {
 					}
 				}
 				bulkDepth = s.pendingOut.len()
+				popGen = s.requeueGen.Load()
 				isP0 = false
 				s.txMu.Unlock()
 				break
@@ -502,6 +505,7 @@ func (s *Session) txPumpLoop() {
 				if s.pendingP0.len() > 0 {
 					bulkDepth = s.pendingOut.len()
 					f, _ = s.pendingP0.pop()
+					popGen = s.requeueGen.Load()
 					isP0 = true
 					s.txMu.Unlock()
 					break
@@ -524,6 +528,7 @@ func (s *Session) txPumpLoop() {
 						}
 					}
 					bulkDepth = s.pendingOut.len()
+					popGen = s.requeueGen.Load()
 					isP0 = false
 					s.txMu.Unlock()
 					break
@@ -573,6 +578,7 @@ func (s *Session) txPumpLoop() {
 				if canCoalesce {
 					var sameLeg *activeLeg
 					allSame := true
+					requeued := false
 					for i := 0; i < nb; i++ {
 						al := s.pickLegBLEST(bulkBatch[i])
 						if al == nil {
@@ -582,12 +588,23 @@ func (s *Session) txPumpLoop() {
 							}
 							return
 						}
+						if s.requeueGen.Load() != popGen {
+							for j := 0; j < nb; j++ {
+								bulkBatch[j].release()
+								bulkBatch[j] = muxFrame{}
+							}
+							requeued = true
+							break
+						}
 						if i == 0 {
 							sameLeg = al
 						} else if al != sameLeg {
 							allSame = false
 							break
 						}
+					}
+					if requeued {
+						continue
 					}
 					if allSame && sameLeg != nil {
 						var totPay int
@@ -597,6 +614,13 @@ func (s *Session) txPumpLoop() {
 							totWire += int64(muxHdrSize + len(bulkBatch[i].payload))
 						}
 						for {
+							if s.requeueGen.Load() != popGen {
+								for i := 0; i < nb; i++ {
+									bulkBatch[i].release()
+									bulkBatch[i] = muxFrame{}
+								}
+								break
+							}
 							s.markDispatchedBatch(bulkBatch[:nb], sameLeg)
 							if sameLeg.enqueueBatchBlocking(bulkBatch[:nb]) {
 								sameLeg.onBulkPaced(totWire, time.Now().UnixNano())
@@ -615,6 +639,13 @@ func (s *Session) txPumpLoop() {
 								}
 								return
 							}
+							if s.requeueGen.Load() != popGen {
+								for i := 0; i < nb; i++ {
+									bulkBatch[i].release()
+									bulkBatch[i] = muxFrame{}
+								}
+								break
+							}
 							sameLeg = s.pickLegBLEST(bulkBatch[0])
 							if sameLeg == nil {
 								for i := 0; i < nb; i++ {
@@ -631,9 +662,16 @@ func (s *Session) txPumpLoop() {
 
 			// General per-frame bulk dispatch (single frame, multipath split, SYN, or lossy RLNC carrier):
 			for idx := 0; idx < nb; idx++ {
+				if s.requeueGen.Load() != popGen {
+					for j := idx; j < nb; j++ {
+						bulkBatch[j].release()
+						bulkBatch[j] = muxFrame{}
+					}
+					break
+				}
 				bf := bulkBatch[idx]
 				bulkBatch[idx] = muxFrame{}
-				if !s.dispatchOnePumpFrame(bf, false, bulkDepth) {
+				if !s.dispatchOnePumpFrame(bf, false, bulkDepth, popGen) {
 					for j := idx + 1; j < nb; j++ {
 						bulkBatch[j].release()
 						bulkBatch[j] = muxFrame{}
@@ -645,13 +683,13 @@ func (s *Session) txPumpLoop() {
 		}
 
 		// P0 single-frame instant dispatch (strict preemption + STORM mirror):
-		if !s.dispatchOnePumpFrame(f, isP0, bulkDepth) {
+		if !s.dispatchOnePumpFrame(f, isP0, bulkDepth, popGen) {
 			return
 		}
 	}
 }
 
-func (s *Session) dispatchOnePumpFrame(f muxFrame, isP0 bool, bulkDepth int) bool {
+func (s *Session) dispatchOnePumpFrame(f muxFrame, isP0 bool, bulkDepth int, popGen uint64) bool {
 	payLen := len(f.payload)
 	frameSeq := f.seq
 	isNewStream := f.cmd == cmdSYN || f.cmd == cmdSYNData
@@ -685,6 +723,15 @@ func (s *Session) dispatchOnePumpFrame(f muxFrame, isP0 bool, bulkDepth int) boo
 				mirrorCopy.release()
 			}
 			return false
+		}
+		if s.requeueGen.Load() != popGen {
+			// A handover requeue rebuilt pendingP0/pendingOut in strict seq order (cmdSYN first);
+			// drop this stale pre-handover popped copy so cmdDATA can never overtake cmdSYN on the new leg.
+			f.release()
+			if wantMirror {
+				mirrorCopy.release()
+			}
+			return true
 		}
 		// Mark dispatched BEFORE enqueue so StallBreaker catches blocked-write stalls too!
 		s.markDispatched(frameSeq, al, payLen)

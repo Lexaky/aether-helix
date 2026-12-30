@@ -595,7 +595,7 @@ func TestBridgeUDPSplitTunnelDirectAndForceProxy(t *testing.T) {
 }
 
 func TestConfigUDPRelayAndDesyncModeURIRoundTrip(t *testing.T) {
-	cfg := DefaultConfig("2.26.137.58", "test-psk-v74-roundtrip")
+	cfg := DefaultConfig("203.0.113.10", "test-psk-v74-roundtrip")
 	if !cfg.UDPRelay {
 		t.Fatal("expected DefaultConfig UDPRelay=true")
 	}

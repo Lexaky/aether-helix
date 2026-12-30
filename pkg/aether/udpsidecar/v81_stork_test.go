@@ -9,7 +9,7 @@ import (
 // TestStorkMigrationOfferCodecAndExpiry verifies arXiv:2610.06179 MigrationOffer binary encoding,
 // strict length/version checks, and expiry rejection before attempting direct UDP migration.
 func TestStorkMigrationOfferCodecAndExpiry(t *testing.T) {
-	offer, err := NewMigrationOffer("2.26.137.58", 443, 60*time.Second)
+	offer, err := NewMigrationOffer("203.0.113.10", 443, 60*time.Second)
 	if err != nil {
 		t.Fatalf("NewMigrationOffer: %v", err)
 	}
@@ -21,7 +21,7 @@ func TestStorkMigrationOfferCodecAndExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UnmarshalMigrationOffer: %v", err)
 	}
-	if parsed.DirectAddr() != "2.26.137.58:443" || parsed.Nonce != offer.Nonce || parsed.ExpiresUnix != offer.ExpiresUnix {
+	if parsed.DirectAddr() != "203.0.113.10:443" || parsed.Nonce != offer.Nonce || parsed.ExpiresUnix != offer.ExpiresUnix {
 		t.Fatalf("roundtrip mismatch: got=%+v want=%+v", parsed, offer)
 	}
 

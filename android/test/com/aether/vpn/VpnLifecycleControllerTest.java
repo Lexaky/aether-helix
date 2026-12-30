@@ -36,16 +36,16 @@ public final class VpnLifecycleControllerTest {
         long gen2 = ctrl.beginDisconnect(false, "");
         check(gen2 > gen1, "disconnect bumps monotonic generation");
         check(ctrl.isStale(gen1), "gen1 becomes stale immediately on disconnect");
-        check(!ctrl.markConnected(gen1, "helix", "2.26.137.58"), "stale gen1 MUST NOT mark VPN running");
+        check(!ctrl.markConnected(gen1, "helix", "203.0.113.10"), "stale gen1 MUST NOT mark VPN running");
         check(!ctrl.isRunning(), "VPN stays stopped after stale connect completion");
         check(ctrl.finishDisconnect(gen2, false), "gen2 completes disconnect cleanly");
 
         // Fresh connect succeeds.
         long gen3 = ctrl.beginConnect();
-        check(ctrl.markConnected(gen3, "helix", "2.26.137.58"), "gen3 marks connected");
+        check(ctrl.markConnected(gen3, "helix", "203.0.113.10"), "gen3 marks connected");
         check(ctrl.isRunning(), "VPN running after gen3");
         checkEq("helix", ctrl.getActiveCarrier(), "carrier saved");
-        checkEq("2.26.137.58", ctrl.getActiveHost(), "host saved");
+        checkEq("203.0.113.10", ctrl.getActiveHost(), "host saved");
         passed++;
     }
 
@@ -74,7 +74,7 @@ public final class VpnLifecycleControllerTest {
         VpnLifecycleController ctrl = new VpnLifecycleController(clock::get);
 
         long gen = ctrl.beginConnect();
-        check(ctrl.markConnected(gen, "helix", "2.26.137.58"), "connected");
+        check(ctrl.markConnected(gen, "helix", "203.0.113.10"), "connected");
 
         // 1. Initial network callback right after VPN start must NOT fire spurious handover.
         check(ctrl.onNetworkAvailable(gen, 101L, "wifi") == null, "initial network suppressed");
@@ -123,8 +123,8 @@ public final class VpnLifecycleControllerTest {
 
     private static void testExtractAetherUriDeepLinkAndQr() {
         checkEq(
-                "aether://psk@2.26.137.58:443?sni=github.com",
-                VpnLifecycleController.extractAetherUri("aether://psk@2.26.137.58:443?sni=github.com"),
+                "aether://psk@203.0.113.10:443?sni=github.com",
+                VpnLifecycleController.extractAetherUri("aether://psk@203.0.113.10:443?sni=github.com"),
                 "direct aether URI"
         );
         checkEq(

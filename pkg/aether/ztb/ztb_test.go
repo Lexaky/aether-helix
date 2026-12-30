@@ -61,7 +61,10 @@ func TestZeroTrustDomesticBridgeEndToEndPQAndDecorrelation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("exit listen: %v", err)
 	}
-	exitRL := reality.NewListener(exitRawLn, exitCert, upstreamPSK, donorLn.Addr().String(), nil)
+	exitRL := reality.NewListenerWithOptions(exitRawLn, exitCert, upstreamPSK, donorLn.Addr().String(), nil, reality.ListenerOptions{
+		SkipInitialProbe:         true,
+		AllowPrivateDonorForTest: true,
+	})
 	defer exitRL.Close()
 	go func() { _ = exitHTTP.Serve(exitRL) }()
 	defer exitHTTP.Close()
@@ -77,8 +80,10 @@ func TestZeroTrustDomesticBridgeEndToEndPQAndDecorrelation(t *testing.T) {
 		UpstreamAddr:    exitRawLn.Addr().String(),
 		UpstreamSNI:     "nl-exit.example",
 		UpstreamPSK:     upstreamPSK,
-		UpstreamCertPin: exitRL.CertPinSHA256(),
-		MaxJitterMs:     4,
+		UpstreamCertPin:          exitRL.CertPinSHA256(),
+		MaxJitterMs:              4,
+		SkipInitialProbe:         true,
+		AllowPrivateDonorForTest: true,
 		OnInspectWire: func(b []byte) {
 			if bytes.Contains(b, []byte(secretMsg)) || bytes.Contains(b, []byte("instagram.com")) {
 				spyMu.Lock()

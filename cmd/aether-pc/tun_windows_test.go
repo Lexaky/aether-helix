@@ -41,7 +41,7 @@ func anyPrefixContains(prefixes []netip.Prefix, ip netip.Addr) bool {
 
 func TestBuildTunRouteExclusionsServerIPLiteralAndZeroLoop(t *testing.T) {
 	// 1. SplitTunnel enabled: server IP + LAN + loopback + custom direct CIDR must be excluded
-	cfg := core.DefaultConfig("2.26.137.58", "test-psk")
+	cfg := core.DefaultConfig("203.0.113.10", "test-psk")
 	cfg.SplitTunnel = true
 	cfg.DirectDomains = []string{"198.51.100.0/24", "149.154.167.50"} // Telegram IP must NOT be excluded!
 
@@ -49,7 +49,7 @@ func TestBuildTunRouteExclusionsServerIPLiteralAndZeroLoop(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildTunRouteExclusions: %v", err)
 	}
-	if len(excl.ServerAddrs) != 1 || excl.ServerAddrs[0] != netip.MustParseAddr("2.26.137.58") {
+	if len(excl.ServerAddrs) != 1 || excl.ServerAddrs[0] != netip.MustParseAddr("203.0.113.10") {
 		t.Fatalf("unexpected ServerAddrs: %v", excl.ServerAddrs)
 	}
 
@@ -67,7 +67,7 @@ func TestBuildTunRouteExclusionsServerIPLiteralAndZeroLoop(t *testing.T) {
 	}
 
 	mustExclude := []string{
-		"2.26.137.58",   // VPS server IP (CRITICAL: zero routing loop)
+		"203.0.113.10",   // VPS server IP (CRITICAL: zero routing loop)
 		"127.0.0.1",     // loopback (Web UI, SOCKS5, HTTP)
 		"169.254.10.20", // APIPA link-local
 		"224.0.0.251",   // mDNS multicast
@@ -104,7 +104,7 @@ func TestBuildTunRouteExclusionsServerIPLiteralAndZeroLoop(t *testing.T) {
 	}
 
 	// 2. SplitTunnel disabled: VPS IP & loopback still excluded, LAN routed through TUN
-	cfgNoSplit := core.DefaultConfig("2.26.137.58", "test-psk")
+	cfgNoSplit := core.DefaultConfig("203.0.113.10", "test-psk")
 	cfgNoSplit.SplitTunnel = false
 	exclNoSplit, err := buildTunRouteExclusions(context.Background(), cfgNoSplit, nil)
 	if err != nil {
@@ -119,7 +119,7 @@ func TestBuildTunRouteExclusionsServerIPLiteralAndZeroLoop(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildAutoRouteRanges (no split): %v", err)
 	}
-	if anyPrefixContains(rangesNoSplit, netip.MustParseAddr("2.26.137.58")) {
+	if anyPrefixContains(rangesNoSplit, netip.MustParseAddr("203.0.113.10")) {
 		t.Fatal("VPS IP leaked into TUN routes when SplitTunnel=false")
 	}
 	if anyPrefixContains(rangesNoSplit, netip.MustParseAddr("127.0.0.1")) {
@@ -243,7 +243,7 @@ func TestDecideFlowActionAndRoutingHelpers(t *testing.T) {
 	}
 
 	// TCP & UDP split-tunnel routing decisions
-	cfg := core.DefaultConfig("2.26.137.58", "psk")
+	cfg := core.DefaultConfig("203.0.113.10", "psk")
 	cfg.SplitTunnel = true
 	sr := core.NewSplitRouter(cfg)
 	directIPs := newDirectIPTable()
@@ -532,7 +532,7 @@ func TestWindowsTunNoAdminErrorAndWintunDLLLookup(t *testing.T) {
 		}
 	})
 	tm := newTunManager(eng)
-	cfg := core.DefaultConfig("2.26.137.58", "test-psk")
+	cfg := core.DefaultConfig("203.0.113.10", "test-psk")
 
 	err := tm.Start(cfg)
 	if err == nil {

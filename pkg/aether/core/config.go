@@ -1212,7 +1212,7 @@ func DecodeKey32(raw string) ([]byte, error) {
 
 // IsCronetEligible returns true ONLY when cfg targets a WebPKI domain/CDN endpoint
 // suitable for Android's system-CA Cronet (HttpEngine) carrier.
-// Raw IP literals (e.g. 2.26.137.58) and self-signed Reality servers (with cert_pin set in
+// Raw IP literals (e.g. 203.0.113.10) and self-signed Reality servers (with cert_pin set in
 // non-explicit modes) are strictly rejected so Cronet never leaks raw-IP SNI, triggers CA
 // errors, or wastes Happy Eyeballs slot 1 (CODE-P0-06).
 func IsCronetEligible(cfg Config) bool {

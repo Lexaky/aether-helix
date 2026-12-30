@@ -70,11 +70,23 @@ func TestImportURIPreservesStrictModeAndSanitizesDirectDomains(t *testing.T) {
 	app.cfg.HTTPAddr = "127.0.0.1:21809"
 	app.mu.Unlock()
 
-	// Imported URI has strict_mode omitted (false), split_tunnel=true, and hostile broad direct_domains.
+	// 1. CO-01 + XV-CO-01: URI containing hostile broad/catch-all direct_domains MUST be rejected fail-closed!
+	hostileCfg := core.DefaultConfig("203.0.113.42", "fedcba9876543210fedcba9876543210")
+	hostileCfg.StrictMode = false
+	hostileCfg.SplitTunnel = true
+	hostileCfg.DirectDomains = []string{"0.0.0.0/0", "::/0", "*", ".", "sberbank.ru", "194.54.14.0/24"}
+	if _, err := app.ImportURI(hostileCfg.ToURI()); err == nil {
+		t.Fatal("CO-01/XV-CO-01 regression: ImportURI accepted hostile catch-all direct_domains URI")
+	}
+	if cur := app.Config(); !cur.StrictMode || cur.SplitTunnel || cur.SocksAddr != "127.0.0.1:21808" || cur.HTTPAddr != "127.0.0.1:21809" {
+		t.Fatalf("failed ImportURI mutated existing config: %+v", cur)
+	}
+
+	// 2. Imported URI has strict_mode omitted (false), split_tunnel=true, safe direct_domains, and hostile proxy addrs.
 	srcCfg := core.DefaultConfig("203.0.113.42", "fedcba9876543210fedcba9876543210")
 	srcCfg.StrictMode = false
 	srcCfg.SplitTunnel = true
-	srcCfg.DirectDomains = []string{"0.0.0.0/0", "::/0", "*", ".", "sberbank.ru", "194.54.14.0/24"}
+	srcCfg.DirectDomains = []string{"sberbank.ru", "194.54.14.0/24"}
 	srcCfg.SocksAddr = "0.0.0.0:9999"
 	srcCfg.HTTPAddr = "evil.example:8888"
 
@@ -90,6 +102,9 @@ func TestImportURIPreservesStrictModeAndSanitizesDirectDomains(t *testing.T) {
 	}
 	if imported.SocksAddr != "127.0.0.1:21808" || imported.HTTPAddr != "127.0.0.1:21809" {
 		t.Fatalf("CL-03 regression: expected local loopback proxy addrs preserved, got socks=%q http=%q", imported.SocksAddr, imported.HTTPAddr)
+	}
+	if len(imported.DirectDomains) != 2 {
+		t.Fatalf("expected 2 safe DirectDomains preserved, got %v", imported.DirectDomains)
 	}
 	for _, d := range imported.DirectDomains {
 		if !isSafeDirectDomainEntry(d) {

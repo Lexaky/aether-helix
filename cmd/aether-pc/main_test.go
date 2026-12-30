@@ -82,7 +82,7 @@ func TestAppStateImportExportAndPersistence(t *testing.T) {
 }
 
 func TestMergeSubmittedConfigPreservesFields(t *testing.T) {
-	prev := core.DefaultConfig("2.26.137.58", "kept-psk")
+	prev := core.DefaultConfig("203.0.113.10", "kept-psk")
 	prev.AltSNIs = []string{"github.com", "www.yahoo.com"}
 	prev.DirectDomains = []string{"bank.local"}
 	prev.ProxyDomains = []string{"override.ru"}
@@ -90,7 +90,7 @@ func TestMergeSubmittedConfigPreservesFields(t *testing.T) {
 	prev.HTTPAddr = "127.0.0.1:20809"
 
 	incoming := core.Config{
-		ServerHost:     "2.26.137.58",
+		ServerHost:     "203.0.113.10",
 		StealthProfile: "daita-max",
 		DesyncMode:     "tlsrec_soft",
 		SplitTunnel:    true,

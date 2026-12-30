@@ -60,7 +60,7 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Run all 24 pre-auth, carrier & crypto fuzz smoke targets
+      - name: Run all 26 pre-auth, core, carrier & crypto fuzz smoke targets
         run: |
           # helix_crypto (7 targets)
           go test -run=^$ -fuzz=^FuzzHelixFrameDecode$ -fuzztime=5s ./pkg/aether/helix_crypto
@@ -92,6 +92,9 @@ jobs:
           go test -run=^$ -fuzz=^FuzzMailEnvelopeDecode$ -fuzztime=5s ./pkg/aether/mail_carrier
           go test -run=^$ -fuzz=^FuzzTelemetryTLSParser$ -fuzztime=5s ./pkg/aether/telemetry
           go test -run=^$ -fuzz=^FuzzRedactSecrets$ -fuzztime=5s ./pkg/aether/diag
+          # core URI & proxy parsers (2 targets)
+          go test -run=^$ -fuzz=^FuzzParseURI$ -fuzztime=5s ./pkg/aether/core
+          go test -run=^$ -fuzz=^FuzzProxyParsers$ -fuzztime=5s ./pkg/aether/core
 
   r8-parity:
     name: R8 TLSident Parity Matrix & Static JA4T Gate

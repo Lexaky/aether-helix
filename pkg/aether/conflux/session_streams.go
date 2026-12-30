@@ -672,14 +672,20 @@ func (s *Session) requeueUnackedLocked() {
 	if replayed == 0 {
 		return
 	}
+	s.pendingP0.clearRelease()
 	s.pendingOut.clearRelease()
 	for i := 0; i < s.unacked.len(); i++ {
 		e := s.unacked.at(i)
 		f := e.frame
 		f.avoidLegID = 0
 		f.retain()
-		s.pendingOut.push(f)
+		if s.cfg.EnableSTORM && isP0PriorityFrame(f) {
+			s.pendingP0.push(f)
+		} else {
+			s.pendingOut.push(f)
+		}
 	}
+	s.requeueGen.Add(1)
 	s.txCond.Broadcast()
 	s.FramesReplayed.Add(replayed)
 }

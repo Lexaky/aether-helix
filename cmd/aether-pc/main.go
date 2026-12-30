@@ -814,6 +814,23 @@ func redactDiagTarget(target string) string {
 	if _, port, err := net.SplitHostPort(t); err == nil && port != "" {
 		return "<redacted>:" + port
 	}
+	// CO-08 diag.Recorder.Record pre-hashes targets to "h:<12hex>:<port>" (two colons),
+	// which net.SplitHostPort rejects; preserve the numeric port while stripping the hash.
+	if strings.HasPrefix(t, "h:") {
+		if idx := strings.LastIndexByte(t, ':'); idx > 2 && idx+1 < len(t) {
+			port := t[idx+1:]
+			allDigits := true
+			for i := 0; i < len(port); i++ {
+				if port[i] < '0' || port[i] > '9' {
+					allDigits = false
+					break
+				}
+			}
+			if allDigits {
+				return "<redacted>:" + port
+			}
+		}
+	}
 	return "<redacted>"
 }
 

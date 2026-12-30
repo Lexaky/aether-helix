@@ -49,7 +49,7 @@ type Config struct {
 	BridgePSK             string                       // Hop-1 transport auth token (distinct from E2E Helix PQ PSK!)
 	BridgeStaticSeed      []byte                       // Optional 32B static X25519 seed for Hop-1 ECDH-bound Reality (ZTB v2)
 	BridgeUserLookup      func([8]byte) (string, bool) // Optional O(1) per-user auth on Hop-1 RU bridge
-	UpstreamAddr          string                       // e.g. "2.26.137.58:443"
+	UpstreamAddr          string                       // e.g. "203.0.113.10:443"
 	UpstreamSNI           string                       // e.g. "github.com" (Hop-2 outer SNI to foreign Exit server)
 	UpstreamPSK           string                       // Hop-2 outer Reality transport auth token (required when UpstreamAddr != "")
 	UpstreamStaticPub     []byte                       // 32B Exit server static X25519 pubkey for Hop-2 ECDH-bound Reality (ZTB v2)
@@ -61,8 +61,9 @@ type Config struct {
 	IdleTimeout           time.Duration                // Per-stream idle read/write deadline (default 5m)
 	AllowUnpinnedUpstream bool                         // Allow Hop-2 without UpstreamStaticPub/UpstreamCertPin (legacy testing only)
 	DisableLegacyAnyTLS   bool                         // Disable HTTP/2 /api/v1/stream AnyTLS path (Direct Reality only)
-	SkipInitialProbe      bool                         // Skip synchronous donor probe (fast unit tests / loopback donors)
-	OnInspectWire         func([]byte)                 // Optional test hook to verify 0 plaintext exposure inside Bridge
+	SkipInitialProbe         bool                         // Skip synchronous donor probe (fast unit tests / loopback donors)
+	AllowPrivateDonorForTest bool                         // ONLY for local loopback unit tests: disables RL-06 post-DNS SSRF filter on Hop-1 donor dials (default false)
+	OnInspectWire            func([]byte)                 // Optional test hook to verify 0 plaintext exposure inside Bridge
 }
 
 type bridgeUserCtxKey struct{}
@@ -219,9 +220,10 @@ func Start(cfg Config) (*Bridge, error) {
 		return nil, fmt.Errorf("ztb listen %s: %w", cfg.ListenAddr, err)
 	}
 	rln := reality.NewListenerWithOptions(rawLn, cert, cfg.BridgePSK, cfg.BridgeDonor, nil, reality.ListenerOptions{
-		ServerStaticSeed: cfg.BridgeStaticSeed,
-		UserLookup:       cfg.BridgeUserLookup,
-		SkipInitialProbe: cfg.SkipInitialProbe,
+		ServerStaticSeed:         cfg.BridgeStaticSeed,
+		UserLookup:               cfg.BridgeUserLookup,
+		SkipInitialProbe:         cfg.SkipInitialProbe,
+		AllowPrivateDonorForTest: cfg.AllowPrivateDonorForTest,
 	})
 
 	httpSrv := &http.Server{

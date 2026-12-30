@@ -452,7 +452,7 @@ func runServerMain(args []string, stdout io.Writer, sigCh, hupCh <-chan os.Signa
 	donorAuto := fs.Bool("donor-auto", false, "Auto-select nearby TLS 1.3+H2 Reality donor")
 	stealthProfile := fs.String("stealth-profile", core.StealthBalanced, "Anti-ML shaping profile: 'balanced' (<=15% BWO, 0ms) or 'daita-max' (experimental/deprecated)")
 	anytlsPadding := fs.String("anytls-padding", "", "Optional AnyTLS v2 server-pushed PaddingScheme override")
-	upstream := fs.String("upstream", "", "Bridge mode only: foreign Exit server host:port (e.g. 2.26.137.58:443)")
+	upstream := fs.String("upstream", "", "Bridge mode only: foreign Exit server host:port (e.g. 203.0.113.10:443)")
 	upstreamSNI := fs.String("upstream-sni", "github.com", "Bridge mode only: Hop-2 outer SNI to foreign Exit server")
 	upstreamPSK := fs.String("upstream-psk", os.Getenv("AETHER_UPSTREAM_PSK"), "Bridge mode only: Hop-2 outer transport PSK (or AETHER_UPSTREAM_PSK env; defaults to -psk when legacy PSK enabled)")
 	upstreamSpub := fs.String("upstream-spub", "", "Bridge mode only (ZTB v2): foreign Exit server 32B static pubkey (base64url/hex)")
