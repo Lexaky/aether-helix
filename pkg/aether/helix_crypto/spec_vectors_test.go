@@ -549,6 +549,7 @@ func TestSpecGoldenVectors(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read golden vectors %s (run with AETHER_UPDATE_VECTORS=1 to generate): %v", vecPath, err)
 	}
+	wantJSON = bytes.ReplaceAll(wantJSON, []byte("\r\n"), []byte("\n"))
 	if !bytes.Equal(bytes.TrimSpace(gotJSON), bytes.TrimSpace(wantJSON)) {
 		t.Fatalf("SPEC VECTOR DRIFT: implementation output no longer matches %s!", vecPath)
 	}

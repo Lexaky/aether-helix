@@ -246,6 +246,28 @@ func deriveXWingSessionKeys(
 	return master, c2sKey, s2cKey, resSecret, confirm, nil
 }
 
+// deriveHLXBSessionKeys derives (master, c2sKey, s2cKey, resSecret, confirm) for R4-wire
+// "HLXB" handshakes, explicitly mixing the ephemeral ML-KEM-768 anonymity secret ssPQAnon
+// into both the transcript hash and master key (CR-01 + PQLint ePrint 2026/3182).
+func deriveHLXBSessionKeys(
+	pskKey [32]byte,
+	ssPQAnon, ssPQ, ssEE, ssES, ctPQ, ekBytes, cliPubX, srvPubX, srvStaticPub, cb, cliMsg, srvHdr, maskedSrvBody []byte,
+) (master, c2sKey, s2cKey, resSecret, confirm [32]byte, err error) {
+	if isAllZeroConstantTime(ssPQAnon) || isAllZeroConstantTime(ssPQ) || isAllZeroConstantTime(ssEE) || isAllZeroConstantTime(ssES) {
+		return master, c2sKey, s2cKey, resSecret, confirm, ErrZeroSharedSecret
+	}
+	th := blake3KeyedLenPrefixed(pskKey[:], "helix-th-hlxb-v83", ssPQAnon, cliMsg, srvHdr, maskedSrvBody, cb)
+	master = blake3KeyedLenPrefixed(
+		pskKey[:], "helix-xwing-master-hlxb-v83",
+		ssPQAnon, ssPQ, ssEE, ssES, ctPQ, ekBytes, cliPubX, srvPubX, srvStaticPub, cb, th[:],
+	)
+	c2sKey = blake3KeyedLenPrefixed(master[:], "helix-c2s-hlxb-v83", th[:])
+	s2cKey = blake3KeyedLenPrefixed(master[:], "helix-s2c-hlxb-v83", th[:])
+	resSecret = blake3KeyedLenPrefixed(master[:], "helix-resume-hlxb-v83", th[:])
+	confirm = blake3KeyedLenPrefixed(master[:], "helix-srv-cmt4-hlxb-v83", c2sKey[:], s2cKey[:], th[:])
+	return master, c2sKey, s2cKey, resSecret, confirm, nil
+}
+
 // deriveCompactSessionKeys derives (master, c2sKey, s2cKey, resSecret, confirm) using the
 // canonical HLC9 length-prefixed combiner explicitly binding
 // (cb, ssEE, ssES, cliPubX, srvPubX, srvStaticPub, th).
@@ -553,7 +575,8 @@ func serverHandshakeV7XWing(
 	if rc != nil {
 		var rkey [16]byte
 		copy(rkey[:], cliNonce[:16])
-		if !rc.CheckAndAdd(rkey) {
+		tsSec := int64(binary.BigEndian.Uint64(prePlain[4:12]))
+		if !rc.CheckAndAddTimestamped(rkey, tsSec) {
 			return nil, [16]byte{}, false, errors.New("helix v7 replay rejected")
 		}
 	}
@@ -951,7 +974,8 @@ func serverHandshakeV7Compact(
 	if rc != nil {
 		var rkey [16]byte
 		copy(rkey[:], cliNonce[:16])
-		if !rc.CheckAndAdd(rkey) {
+		tsSec := int64(binary.BigEndian.Uint64(prePlain[4:12]))
+		if !rc.CheckAndAddTimestamped(rkey, tsSec) {
 			return nil, [16]byte{}, false, errors.New("helix v7.3 compact replay rejected")
 		}
 	}

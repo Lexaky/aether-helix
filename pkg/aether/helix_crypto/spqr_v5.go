@@ -204,27 +204,39 @@ func (ps *PrekeyStore) DecapsulatePeek(id [PrekeyIDSize]byte, ct []byte) ([]byte
 // DecapsulatePeekForSession decapsulates `ct` without deleting `id`, additionally checking
 // sessionID ownership if the prekey was minted with MintBatchForSession (AUD-09).
 func (ps *PrekeyStore) DecapsulatePeekForSession(sessionID [16]byte, id [PrekeyIDSize]byte, ct []byte) ([]byte, error) {
+	ss, _, err := ps.DecapsulatePeekForSessionWithEK(sessionID, id, ct)
+	return ss, err
+}
+
+// DecapsulatePeekForSessionWithEK decapsulates `ct` without deleting `id` and additionally
+// returns the 1184B ML-KEM-768 encapsulation key bytes so HLR7 can PQLint-bind ekPQ0 (CR-09).
+func (ps *PrekeyStore) DecapsulatePeekForSessionWithEK(sessionID [16]byte, id [PrekeyIDSize]byte, ct []byte) ([]byte, []byte, error) {
 	ps.mu.Lock()
 	rec, ok := ps.seeds[id]
 	var seed [PrekeySeedSize]byte
 	if ok && rec != nil {
 		if rec.hasSession && rec.sessionID != sessionID {
 			ps.mu.Unlock()
-			return nil, errors.New("helix N1 prekey session mismatch")
+			return nil, nil, errors.New("helix N1 prekey session mismatch")
 		}
 		seed = rec.seed
 	}
 	ps.mu.Unlock()
 	if !ok || rec == nil {
-		return nil, errors.New("helix N1 prekey unknown or already consumed (0-RTT replay/FS)")
+		return nil, nil, errors.New("helix N1 prekey unknown or already consumed (0-RTT replay/FS)")
 	}
 	defer wipe(seed[:])
 
 	dk, err := mlkem.NewDecapsulationKey768(seed[:])
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return dk.Decapsulate(ct)
+	ss, err := dk.Decapsulate(ct)
+	if err != nil {
+		return nil, nil, err
+	}
+	ekBytes := append([]byte(nil), dk.EncapsulationKey().Bytes()...)
+	return ss, ekBytes, nil
 }
 
 // Consume atomically deletes and zeroes the 64-byte seed for `id` (AUD-09 + AUD-24).
@@ -332,10 +344,13 @@ func SerializePrekeyEntry(e PrekeyEntry) []byte {
 	return b
 }
 
-// ParsePrekeyEntry decodes a serialized PrekeyEntry.
+// ParsePrekeyEntry decodes and strictly FIPS-203-validates a serialized PrekeyEntry (CR-09).
 func ParsePrekeyEntry(b []byte) (PrekeyEntry, error) {
 	if len(b) != PrekeyIDSize+mlkem.EncapsulationKeySize768 {
 		return PrekeyEntry{}, errors.New("invalid N1 prekey payload length")
+	}
+	if _, err := mlkem.NewEncapsulationKey768(b[PrekeyIDSize:]); err != nil {
+		return PrekeyEntry{}, fmt.Errorf("invalid N1 prekey ML-KEM-768 ek: %w", err)
 	}
 	var e PrekeyEntry
 	copy(e.ID[:], b[:PrekeyIDSize])
@@ -578,6 +593,7 @@ type SPQRBraid struct {
 	txActive     bool
 	epochOpen    bool      // True while current epoch awaits peer completion (survives txActive pause!)
 	epochStart   time.Time // M-20: timestamp when current outbound epoch started (for 20s PCS deadline)
+	lastPCSPush  time.Time // CR-02: cooldown timestamp throttling parity/repair push bursts
 	epochChain   [32]byte  // M-20: chained SPQR epoch-MAC key across epochs (seeded from SessionMaster)
 	lastEpochMAC [32]byte  // M-20: most recently computed epoch-MAC
 	hasEpochMAC  bool
@@ -641,7 +657,7 @@ func (b *SPQRBraid) InitEpochChain(sessionMaster [32]byte) {
 
 // NeedsPCSPush reports whether an outbound SPQR epoch is currently open and has remained
 // unfinished past the configured PCS deadline (default 20s), signaling Stream to emit
-// compact cover shards until the epoch completes (M-20 / OC-06 + v7.6 deadlock fix).
+// compact cover shards until the epoch completes (M-20 / OC-06 + CR-02 throttled repair).
 func (b *SPQRBraid) NeedsPCSPush(deadline time.Duration, now time.Time) bool {
 	if deadline <= 0 {
 		return false
@@ -657,36 +673,38 @@ func (b *SPQRBraid) NeedsPCSPush(deadline time.Duration, now time.Time) bool {
 	if now.Sub(b.epochStart) < deadline {
 		return false
 	}
-	// v7.6 (Signal SPQR CCS 2026 deadlock fix): If the initial K+3 burst paused while the
-	// epoch is still open (e.g., >=4 shards were dropped), automatically reactivate fresh
-	// Cauchy parity shards up to spqrMaxShardIdx (127), or restart the client epoch if all
-	// 128 shard indices were exhausted!
-	if !b.txActive && b.epochOpen {
-		if int(b.txIdx) <= int(spqrMaxShardIdx) {
-			nextCap := int(b.txIdx) + 4
-			if nextCap > int(spqrMaxShardIdx)+1 {
-				nextCap = int(spqrMaxShardIdx) + 1
-			}
-			b.txBurstLimit = nextCap
-			b.txActive = true
-			b.Recoveries++
-			return true
-		}
-		if b.isClient {
-			// Exhausted all 128 shard indices without reply: restart current epoch cleanly
-			// with a fresh keypair (keeping epoch number monotonic, avoiding permanent stall).
-			ep := b.txEpoch
-			if ep == 0 {
-				ep = b.epoch
-			}
-			b.startClientEpochLocked(ep)
-			b.Recoveries++
-			return b.txActive
-		}
-		b.epochOpen = false
+	cooldown := deadline / 4
+	if deadline >= 2*time.Second && cooldown < 2*time.Second {
+		cooldown = 2 * time.Second
+	}
+	if b.txActive {
+		// Record push time while driving an overdue active burst so once it completes
+		// we wait a full cooldown before emitting additional repair shards (CR-02).
+		b.lastPCSPush = now
+		return true
+	}
+	// CR-02: Throttle parity/repair shard reactivation so bulk writes cannot exhaust
+	// shard indices inside a single RTT, and NEVER regenerate dk/ek for the same epoch!
+	if !b.lastPCSPush.IsZero() && now.Sub(b.lastPCSPush) < cooldown {
 		return false
 	}
-	return b.txActive
+	b.lastPCSPush = now
+	if int(b.txIdx) > int(spqrMaxShardIdx) {
+		if (b.isClient && len(b.ekBytes) == 0) || (!b.isClient && len(b.ctBytes) == 0) {
+			b.epochOpen = false
+			return false
+		}
+		// Wrap shard index over the EXISTING immutable ekBytes/ctBytes (keeping dk intact!).
+		b.txIdx = 0
+	}
+	nextCap := int(b.txIdx) + 4
+	if nextCap > int(spqrMaxShardIdx)+1 {
+		nextCap = int(spqrMaxShardIdx) + 1
+	}
+	b.txBurstLimit = nextCap
+	b.txActive = true
+	b.Recoveries++
+	return true
 }
 
 func (b *SPQRBraid) setEpochStart(t time.Time) {
@@ -735,6 +753,7 @@ func (b *SPQRBraid) startClientEpochLocked(ep uint32) {
 	b.txActive = true
 	b.epochOpen = true
 	b.epochStart = time.Now()
+	b.lastPCSPush = time.Time{}
 	b.rxDec = NewSPQRDecoderWithParams(ep, spqrRoleCT, ctShards, prov.CTSize())
 }
 
@@ -755,6 +774,7 @@ func (b *SPQRBraid) Wipe() {
 	wipe(b.lastEpochMAC[:])
 	b.hasEpochMAC = false
 	b.epochStart = time.Time{}
+	b.lastPCSPush = time.Time{}
 	b.txEpoch = 0
 	b.rxEpoch = 0
 	b.txIdx = 0
@@ -895,6 +915,7 @@ func (b *SPQRBraid) OnInboundShardWithMAC(raw []byte) ([]byte, uint32, [32]byte,
 		b.txActive = true
 		b.epochOpen = true
 		b.epochStart = time.Now()
+		b.lastPCSPush = time.Time{}
 		b.CompletedCnt++
 		return ss, sh.Epoch, epochMAC, true
 	}

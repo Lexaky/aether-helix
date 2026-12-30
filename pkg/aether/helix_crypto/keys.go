@@ -160,6 +160,30 @@ func deriveRatchetResSecret(cur [32]byte, cliNonce []byte) [32]byte {
 	return blake3Keyed(cur[:], []byte("helix-0rtt-next-v5"), cliNonce)
 }
 
+// deriveRatchetResSecretV83 derives the next 0-RTT resumption secret for HLR7 by unambiguously
+// mixing legMaster, prior resSecret, ephemeral X25519 ssES0, one-time N1 ML-KEM-768 ssPQ0,
+// and cliNonce (CR-09: provides true FS and PQ-PCS healing across the 0-RTT resumption chain).
+func deriveRatchetResSecretV83(legMaster, cur [32]byte, ssES0, ssPQ0, cliNonce []byte) [32]byte {
+	return blake3KeyedLenPrefixed(legMaster[:], "helix-0rtt-next-v83", cur[:], ssES0, ssPQ0, cliNonce)
+}
+
+// checkTimestampSkew validates tsSec against nowSec within ±maxSkew seconds without signed
+// int64 subtraction overflow on extreme values such as math.MinInt64 or math.MaxInt64 (CR-09).
+func checkTimestampSkew(nowSec, tsSec, maxSkew int64) bool {
+	if nowSec <= 0 || tsSec <= 0 || maxSkew < 0 {
+		return false
+	}
+	diff := nowSec - tsSec
+	return diff >= -maxSkew && diff <= maxSkew
+}
+
+func resolvePrevServerStaticKey(opts Options) (*ecdh.PrivateKey, error) {
+	if len(opts.PrevServerStaticSeed) == 0 {
+		return nil, nil
+	}
+	return DeriveServerStaticKeyFromSeed(opts.PrevServerStaticSeed)
+}
+
 func selectPreferredCipher(opts Options) byte {
 	if opts.PreferAEGIS256 {
 		return cipherAEGIS256

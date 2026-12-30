@@ -151,3 +151,64 @@ func TestReplayCacheDefaultCapacityAndRotationTelemetry(t *testing.T) {
 		t.Fatalf("expected >=3 early capacity rotations under flood, got %d", got)
 	}
 }
+
+func TestCR08ReplayCacheTimestampedEvictionGuardAndPerScopeRateLimit(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	rc := NewReplayCacheWithConfig(32, 5*time.Minute)
+	rc.nowFn = func() time.Time { return now }
+	rc.rotatedAt = now
+	rc.curStartUnix = now.Unix()
+
+	// Honest user inserts nonce nA at T=0
+	nA := makeNonce(1)
+	if !rc.CheckAndAddTimestamped(nA, now.Unix()) {
+		t.Fatal("initial honest insert failed")
+	}
+
+	// Advance 10 seconds and flood 64 nonces to trigger 2 early capacity rotations (evicting nA!)
+	now = now.Add(10 * time.Second)
+	for i := uint64(10); i < 74; i++ {
+		if !rc.CheckAndAddTimestamped(makeNonce(i), now.Unix()) {
+			t.Fatalf("flood insert %d failed", i)
+		}
+	}
+	if rc.CapacityRotations() < 2 {
+		t.Fatalf("expected >=2 early capacity rotations, got %d", rc.CapacityRotations())
+	}
+	if rc.PrevStartUnix() < now.Unix() {
+		t.Fatalf("expected PrevStartUnix >= %d, got %d", now.Unix(), rc.PrevStartUnix())
+	}
+
+	// Replay attempt of honest nA with its original timestamp T=0 MUST FAIL CLOSED because T=0 < PrevStartUnix!
+	if rc.CheckAndAddTimestamped(nA, now.Add(-10*time.Second).Unix()) {
+		t.Fatal("CR-08 FAILURE: evicted nonce replayed after early capacity rotation!")
+	}
+	if rc.StaleRejects() == 0 {
+		t.Fatal("expected StaleRejects > 0")
+	}
+
+	// Fresh timestamp >= PrevStartUnix with unseen nonce still succeeds!
+	if !rc.CheckAndAddTimestamped(makeNonce(9999), now.Unix()) {
+		t.Fatal("fresh unseen nonce at current timestamp unexpectedly rejected")
+	}
+
+	// Per-scope rate limit prevents one noisy user from saturating the shared cache
+	rc2 := NewReplayCacheWithConfig(128, 5*time.Minute)
+	rc2.nowFn = func() time.Time { return now }
+	rc2.SetPerScopeLimit(10, time.Minute)
+	for i := uint64(1); i <= 10; i++ {
+		if !rc2.CheckAndAddScoped("attacker-user-b", makeNonce(i), now.Unix()) {
+			t.Fatalf("within-budget insert %d rejected", i)
+		}
+	}
+	if rc2.CheckAndAddScoped("attacker-user-b", makeNonce(11), now.Unix()) {
+		t.Fatal("CR-08 FAILURE: attacker exceeded per-scope rate limit")
+	}
+	if rc2.RateRejects() != 1 {
+		t.Fatalf("expected RateRejects=1, got %d", rc2.RateRejects())
+	}
+	// Honest user A still succeeds cleanly!
+	if !rc2.CheckAndAddScoped("honest-user-a", makeNonce(100), now.Unix()) {
+		t.Fatal("honest user A blocked by attacker B's rate limit")
+	}
+}

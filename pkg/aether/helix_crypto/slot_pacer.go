@@ -29,22 +29,26 @@ type streamSlotPacer struct {
 
 	active atomic.Bool
 
-	mu       sync.Mutex
-	buf      []byte
-	closed   bool
-	err      error
-	notFull  *sync.Cond
-	notEmpty *sync.Cond
-	drained  *sync.Cond
-	doneCh   chan struct{}
+	mu         sync.Mutex
+	buf        []byte
+	inFlight   bool
+	closed     bool
+	err        error
+	notFull    *sync.Cond
+	notEmpty   *sync.Cond
+	drained    *sync.Cond
+	bypassDone chan struct{}
+	bypassOnce sync.Once
+	doneCh     chan struct{}
 }
 
 func newStreamSlotPacer(s *Stream, cfg morph.ScheduleConfig) *streamSlotPacer {
 	p := &streamSlotPacer{
-		s:         s,
-		cfg:       cfg,
-		startedAt: time.Now(),
-		doneCh:    make(chan struct{}),
+		s:          s,
+		cfg:        cfg,
+		startedAt:  time.Now(),
+		bypassDone: make(chan struct{}),
+		doneCh:     make(chan struct{}),
 	}
 	p.notFull = sync.NewCond(&p.mu)
 	p.notEmpty = sync.NewCond(&p.mu)
@@ -52,6 +56,19 @@ func newStreamSlotPacer(s *Stream, cfg morph.ScheduleConfig) *streamSlotPacer {
 	p.active.Store(true)
 	go p.loop()
 	return p
+}
+
+func (p *streamSlotPacer) markBypassDone() {
+	p.bypassOnce.Do(func() {
+		close(p.bypassDone)
+	})
+}
+
+func (p *streamSlotPacer) Err() error {
+	p.mu.Lock()
+	err := p.err
+	p.mu.Unlock()
+	return err
 }
 
 func (p *streamSlotPacer) IsActive() bool {
@@ -78,14 +95,8 @@ func (p *streamSlotPacer) Enqueue(data []byte) (int, error) {
 			return written, io.ErrClosedPipe
 		}
 		if !p.active.Load() {
-			if written == 0 {
-				return 0, errPacerBypass
-			}
-			// Pacer switched to bypass after accepting partial bytes; wait until its residual
-			// buffer drains before returning so caller writes the remainder in order!
-			for len(p.buf) > 0 && !p.closed {
-				p.drained.Wait()
-			}
+			// CR-04: Return immediately so p.mu is released; caller waits on <-p.bypassDone
+			// BEFORE acquiring s.wMu, guaranteeing strict FIFO wire order with zero deadlock!
 			return written, errPacerBypass
 		}
 		avail := maxPacerQueueBytes - len(p.buf)
@@ -108,7 +119,7 @@ func (p *streamSlotPacer) Enqueue(data []byte) (int, error) {
 // Flush blocks until all currently queued application bytes have been emitted on the wire.
 func (p *streamSlotPacer) Flush() error {
 	p.mu.Lock()
-	for len(p.buf) > 0 && !p.closed && p.active.Load() {
+	for (len(p.buf) > 0 || p.inFlight) && !p.closed && p.active.Load() {
 		p.drained.Wait()
 	}
 	err := p.err
@@ -143,6 +154,7 @@ func (p *streamSlotPacer) failLocked(err error) {
 	if p.err == nil {
 		p.err = err
 	}
+	p.inFlight = false
 	p.closed = true
 	p.active.Store(false)
 	p.notFull.Broadcast()
@@ -152,6 +164,7 @@ func (p *streamSlotPacer) failLocked(err error) {
 
 func (p *streamSlotPacer) loop() {
 	defer close(p.doneCh)
+	defer p.markBypassDone()
 	slotsEmitted := 0
 	idleStreak := 0
 
@@ -238,11 +251,11 @@ func (p *streamSlotPacer) loop() {
 			rem := len(p.buf) - take
 			if rem == 0 {
 				p.buf = p.buf[:0]
-				p.drained.Broadcast()
 			} else {
 				copy(p.buf, p.buf[take:])
 				p.buf = p.buf[:rem]
 			}
+			p.inFlight = true
 			p.notFull.Broadcast()
 		}
 		p.mu.Unlock()
@@ -291,6 +304,14 @@ func (p *streamSlotPacer) loop() {
 				}
 			}
 		}
+		if len(chunk) > 0 {
+			p.mu.Lock()
+			p.inFlight = false
+			if len(p.buf) == 0 {
+				p.drained.Broadcast()
+			}
+			p.mu.Unlock()
+		}
 		p.s.wMu.Unlock()
 
 		if emitErr != nil {
@@ -303,29 +324,47 @@ func (p *streamSlotPacer) loop() {
 }
 
 func (p *streamSlotPacer) drainBypass() {
-	// Mark bypass first so no new callers enqueue behind us while we flush residual bytes in order.
-	p.active.Store(false)
-	for {
-		p.mu.Lock()
-		if len(p.buf) == 0 || p.closed {
-			p.drained.Broadcast()
-			p.notFull.Broadcast()
-			p.mu.Unlock()
-			return
-		}
-		chunk := make([]byte, len(p.buf))
-		copy(chunk, p.buf)
-		p.buf = p.buf[:0]
-		p.mu.Unlock()
+	// CR-04 CRITICAL LOCK ORDER:
+	//   1. Defer p.markBypassDone() FIRST so it closes AFTER p.s.wMu.Unlock() (LIFO).
+	//   2. Acquire p.s.wMu BEFORE p.mu (matching loop() lock hierarchy s.wMu -> p.mu).
+	//   3. Set p.active=false and pop residual bytes while holding BOTH s.wMu and p.mu.
+	//   4. Release p.mu, flush rem under s.wMu, release s.wMu, then close p.bypassDone.
+	// Callers in stream_io.go wait <-p.bypassDone BEFORE acquiring s.wMu -> zero reordering & zero deadlock!
+	defer p.markBypassDone()
 
-		p.s.wMu.Lock()
-		_, err := p.s.writeModeLocked(chunk, true, false)
-		p.s.wMu.Unlock()
-		if err != nil {
+	p.s.wMu.Lock()
+	defer p.s.wMu.Unlock()
+
+	p.mu.Lock()
+	p.active.Store(false)
+	if p.closed || p.s.closed.Load() {
+		p.inFlight = false
+		p.drained.Broadcast()
+		p.notFull.Broadcast()
+		p.mu.Unlock()
+		return
+	}
+	var rem []byte
+	if len(p.buf) > 0 {
+		rem = make([]byte, len(p.buf))
+		copy(rem, p.buf)
+		p.buf = p.buf[:0]
+		p.inFlight = true
+	}
+	p.notFull.Broadcast()
+	p.mu.Unlock()
+
+	if len(rem) > 0 {
+		if _, err := p.s.writeModeLocked(rem, true, false); err != nil {
 			p.mu.Lock()
 			p.failLocked(err)
 			p.mu.Unlock()
 			return
 		}
 	}
+
+	p.mu.Lock()
+	p.inFlight = false
+	p.drained.Broadcast()
+	p.mu.Unlock()
 }

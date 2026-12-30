@@ -76,19 +76,6 @@ func KemeleonEncodeEK768Checked(ek []byte) ([]byte, error) {
 	return out, nil
 }
 
-// KemeleonEncodeEK768 transforms a 1184-byte FIPS 203 ML-KEM-768 encapsulation key
-// into 1184 cryptographically uniform bytes (+0B expansion, PSK-free).
-func KemeleonEncodeEK768(ek []byte) []byte {
-	out, err := KemeleonEncodeEK768Checked(ek)
-	if err != nil {
-		if len(ek) != 1184 {
-			return append([]byte(nil), ek...)
-		}
-		panic(err)
-	}
-	return out
-}
-
 // KemeleonDecodeEK768 losslessly recovers the exact 1184-byte FIPS 203 ML-KEM-768 encapsulation key.
 func KemeleonDecodeEK768(wire []byte) []byte {
 	if len(wire) != 1184 {

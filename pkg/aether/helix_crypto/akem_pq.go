@@ -2,11 +2,25 @@ package helix_crypto
 
 import (
 	"crypto/mlkem"
+	"crypto/rand"
 	"crypto/subtle"
 	"encoding/binary"
 	"errors"
 	"sync"
 )
+
+// akemDummySecret is a per-process random 32-byte secret used on unknown-UserID lookups
+// so OpenAnonymousAKEMIdentityPQ / OpenAnonymousAKEMIdentity perform identical BLAKE3
+// derivation and constant-time MAC verification work on both known and unknown UIDs (CR-07).
+var akemDummySecret [32]byte
+
+func init() {
+	if _, err := rand.Read(akemDummySecret[:]); err != nil {
+		for i := range akemDummySecret {
+			akemDummySecret[i] = byte(0xA5 ^ (i * 17))
+		}
+	}
+}
 
 // =============================================================================
 // R4: Post-Quantum Forward-Secret Anonymous AKEM Masked-UserID
@@ -83,11 +97,15 @@ func (r *AnonPQKeyRing) Rotate() (epoch uint64, ekBytes []byte, err error) {
 		seed:  seed,
 	})
 	for len(r.slots) > r.maxKeep {
-		old := r.slots[0]
-		wipe(old.seed)
-		old.dk = nil
-		old.ekRaw = nil
-		r.slots = r.slots[1:]
+		// CR-10: Zero evicted slot in-place, shift active slots left, zero trailing slot,
+		// and shrink slice so evicted *mlkem.DecapsulationKey768 is never retained in the backing array!
+		wipe(r.slots[0].seed)
+		r.slots[0].dk = nil
+		r.slots[0].ekRaw = nil
+		r.slots[0] = anonPQSlot{}
+		copy(r.slots, r.slots[1:])
+		r.slots[len(r.slots)-1] = anonPQSlot{}
+		r.slots = r.slots[:len(r.slots)-1]
 	}
 	return ep, append([]byte(nil), ek...), nil
 }
@@ -146,6 +164,7 @@ func (r *AnonPQKeyRing) Close() {
 		wipe(r.slots[i].seed)
 		r.slots[i].dk = nil
 		r.slots[i].ekRaw = nil
+		r.slots[i] = anonPQSlot{}
 	}
 	r.slots = nil
 }
@@ -171,22 +190,49 @@ func SealAnonymousAKEMIdentityPQ(
 	anonPQEK []byte,
 	clientNonce []byte,
 ) (PQMaskedIdentity, error) {
+	id, ssPQ, err := SealAnonymousAKEMIdentityPQWithSS(
+		userID, userSecret, ephemSS, ephemPub, srvStaticPub, anonPQEpoch, anonPQEK, clientNonce,
+	)
+	if len(ssPQ) > 0 {
+		wipe(ssPQ)
+	}
+	return id, err
+}
+
+// SealAnonymousAKEMIdentityPQWithSS performs SealAnonymousAKEMIdentityPQ and additionally
+// returns the ephemeral ML-KEM-768 anonymity shared secret ssPQ (CR-01) so callers such as
+// HLXB can mix ssPQ into flight masks, client/server authenticators, and session keys.
+// Callers MUST wipe ssPQ via defer wipe(ssPQ) once key derivation completes.
+func SealAnonymousAKEMIdentityPQWithSS(
+	userID [8]byte,
+	userSecret []byte,
+	ephemSS []byte,
+	ephemPub []byte,
+	srvStaticPub []byte,
+	anonPQEpoch uint64,
+	anonPQEK []byte,
+	clientNonce []byte,
+) (PQMaskedIdentity, []byte, error) {
 	var out PQMaskedIdentity
 	if anonPQEpoch == 0 || len(anonPQEK) != mlkem.EncapsulationKeySize768 {
-		return out, ErrAnonPQInvalidEK
+		return out, nil, ErrAnonPQInvalidEK
 	}
 	if isAllZeroConstantTime(ephemSS) || len(userSecret) == 0 || len(ephemPub) < 32 || len(srvStaticPub) < 32 || len(clientNonce) == 0 {
-		return out, ErrZeroSharedSecret
+		return out, nil, ErrZeroSharedSecret
 	}
 	ek, err := mlkem.NewEncapsulationKey768(anonPQEK)
 	if err != nil {
-		return out, ErrAnonPQInvalidEK
+		return out, nil, ErrAnonPQInvalidEK
 	}
 	ssPQ, ctPQ := ek.Encapsulate()
-	defer wipe(ssPQ)
-	return sealAnonymousAKEMIdentityPQWithKEM(
+	id, err := sealAnonymousAKEMIdentityPQWithKEM(
 		userID, userSecret, ssPQ, ctPQ, ephemSS, ephemPub, srvStaticPub, anonPQEpoch, anonPQEK, clientNonce,
 	)
+	if err != nil {
+		wipe(ssPQ)
+		return out, nil, err
+	}
+	return id, ssPQ, nil
 }
 
 // sealAnonymousAKEMIdentityPQWithKEM executes the deterministic PQLint-compliant hybrid
@@ -254,16 +300,39 @@ func OpenAnonymousAKEMIdentityPQ(
 	clientNonce []byte,
 	lookup func(uid [8]byte) ([]byte, bool),
 ) ([8]byte, bool) {
+	uid, ssPQ, ok := OpenAnonymousAKEMIdentityPQWithSS(id, ring, ephemSS, ephemPub, srvStaticPub, clientNonce, lookup)
+	if len(ssPQ) > 0 {
+		wipe(ssPQ)
+	}
+	return uid, ok
+}
+
+// OpenAnonymousAKEMIdentityPQWithSS performs OpenAnonymousAKEMIdentityPQ and additionally
+// returns the decapsulated ML-KEM-768 anonymity shared secret ssPQ on success (CR-01).
+// On failure ssPQ is wiped and nil is returned. Callers MUST wipe ssPQ after deriving keys.
+func OpenAnonymousAKEMIdentityPQWithSS(
+	id PQMaskedIdentity,
+	ring *AnonPQKeyRing,
+	ephemSS []byte,
+	ephemPub []byte,
+	srvStaticPub []byte,
+	clientNonce []byte,
+	lookup func(uid [8]byte) ([]byte, bool),
+) ([8]byte, []byte, bool) {
 	var zero [8]byte
 	if lookup == nil || ring == nil || isAllZeroConstantTime(ephemSS) || len(ephemPub) < 32 || len(srvStaticPub) < 32 || len(clientNonce) == 0 {
-		return zero, false
+		return zero, nil, false
 	}
 	ssPQ, ekRaw, err := ring.Decapsulate(id.Epoch, id.CTPQ)
 	if err != nil {
-		return zero, false
+		return zero, nil, false
 	}
-	defer wipe(ssPQ)
-	return openAnonymousAKEMIdentityPQWithSS(id, ssPQ, ekRaw, ephemSS, ephemPub, srvStaticPub, clientNonce, lookup)
+	uid, ok := openAnonymousAKEMIdentityPQWithSS(id, ssPQ, ekRaw, ephemSS, ephemPub, srvStaticPub, clientNonce, lookup)
+	if !ok {
+		wipe(ssPQ)
+		return zero, nil, false
+	}
+	return uid, ssPQ, true
 }
 
 func openAnonymousAKEMIdentityPQWithSS(
@@ -292,9 +361,14 @@ func openAnonymousAKEMIdentityPQWithSS(
 		uid[i] = id.MaskedUID[i] ^ maskFull[i]
 	}
 
+	// CR-07: On unknown/empty user lookup, substitute a per-process random dummy secret
+	// and still execute both BLAKE3-LP derivations + ConstantTimeCompare so active vs
+	// unknown/revoked UserID probes exhibit uniform timing work.
 	sec, found := lookup(uid)
+	validLookup := 1
 	if !found || len(sec) == 0 {
-		return [8]byte{}, false
+		sec = akemDummySecret[:]
+		validLookup = 0
 	}
 	tagKey := blake3KeyedLenPrefixed(
 		sec, "helix-akem-tag-key-pq-v82",
@@ -306,7 +380,8 @@ func openAnonymousAKEMIdentityPQWithSS(
 		id.MaskedUID[:], epBuf[:], id.CTPQ, anonPQEK, ephemPub, srvStaticPub, clientNonce,
 	)
 	defer wipe(tagFull[:])
-	if subtle.ConstantTimeCompare(id.AuthTag[:], tagFull[:16]) != 1 {
+	macOK := subtle.ConstantTimeCompare(id.AuthTag[:], tagFull[:16])
+	if (macOK & validLookup) != 1 {
 		return [8]byte{}, false
 	}
 	return uid, true

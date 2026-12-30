@@ -82,6 +82,11 @@ type TranscriptBoundCombinerInput struct {
 //   - Rejects any chosenSuite not permitted by offeredMask (fail-closed!).
 //   - Binds [offeredMask(4B) || chosenSuite(1B) || modeFlags(2B)] explicitly into
 //     length-prefixed BLAKE3-256 alongside (ssPQ, ssEE, ssES, ctPQ, ekPQ, cliPubX, srvPubX, srvStaticPub, cb, th).
+//
+// Scope note (CR-13): This is a standalone v9.0 multi-KEM-negotiation primitive verified by
+// unit tests and docs/formal/helix_v81_akem_manifest.vp. Production v8.x wire handshakes
+// (HLX9/HLC9/HLXA/HLXB) negotiate fixed ML-KEM-768 via deriveXWingSessionKeys /
+// deriveHLXBSessionKeys / deriveCompactSessionKeys without KEM policy negotiation.
 func CombineTranscriptBoundXWing(in TranscriptBoundCombinerInput) (master, c2sKey, s2cKey, confirm [32]byte, err error) {
 	if isAllZeroConstantTime(in.SSPQ) || isAllZeroConstantTime(in.SSEE) || isAllZeroConstantTime(in.SSES) {
 		return master, c2sKey, s2cKey, confirm, ErrZeroSharedSecret
@@ -160,15 +165,19 @@ func OpenAnonymousAKEMIdentity(
 	for i := 0; i < 8; i++ {
 		userID[i] = maskedUID[i] ^ maskFull[i]
 	}
+	// CR-07: Execute identical BLAKE3-LP + constant-time compare work on unknown/empty lookup.
 	sec, found := lookup(userID)
+	validLookup := 1
 	if !found || len(sec) == 0 {
-		return [8]byte{}, false
+		sec = akemDummySecret[:]
+		validLookup = 0
 	}
 	tagKey := blake3KeyedLenPrefixed(sec, "helix-akem-tag-key-v81", ephemSS, userID[:], clientNonce)
 	defer wipe(tagKey[:])
 	tagFull := blake3KeyedLenPrefixed(tagKey[:], "helix-akem-tag-v81", maskedUID[:], ephemPub, srvStaticPub, clientNonce)
 	defer wipe(tagFull[:])
-	if subtle.ConstantTimeCompare(authTag[:], tagFull[:16]) != 1 {
+	macOK := subtle.ConstantTimeCompare(authTag[:], tagFull[:16])
+	if (macOK & validLookup) != 1 {
 		return [8]byte{}, false
 	}
 	return userID, true

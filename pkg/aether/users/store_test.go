@@ -1,6 +1,7 @@
 package users
 
 import (
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -192,4 +193,276 @@ func formatHex8(b [8]byte) string {
 		out[i*2+1] = hexDigits[v&0x0f]
 	}
 	return string(out[:])
+}
+
+// TestCR03ExpiredUserRevokeReloadDeleteAddUserAndReaper verifies:
+//   1. Expired users with active sessions fire OnRevoke on disable, delete, reload, and secret change.
+//   2. AddUser fires OnRevoke strictly outside s.mu (no deadlock when callback queries store).
+//   3. Periodic expiry/quota reaper kicks expired & over-quota users and stops cleanly on StopWatch()/Close().
+func TestCR03ExpiredUserRevokeReloadDeleteAddUserAndReaper(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "users.json")
+
+	st, err := NewStore(path)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer st.Close()
+
+	// Register user that expires in 1 second
+	expAt := time.Now().Add(1 * time.Second).Unix()
+	alice, err := st.AddUser("alice-exp", expAt, 2)
+	if err != nil {
+		t.Fatalf("AddUser: %v", err)
+	}
+	aliceID, _ := ParseUserID(alice.ID)
+	if !st.TryAcquireSession(aliceID) {
+		t.Fatal("expected initial session acquire before expiry")
+	}
+
+	var mu sync.Mutex
+	var revokedIDs [][8]byte
+	st.OnRevoke(func(uid [8]byte) {
+		// Verify OnRevoke is fired outside s.mu by reading store state inside callback!
+		_ = st.Count()
+		mu.Lock()
+		revokedIDs = append(revokedIDs, uid)
+		mu.Unlock()
+	})
+	st.StartExpiryReaper(25 * time.Millisecond)
+
+	// Wait for expiry + periodic reaper tick to fire OnRevoke!
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(revokedIDs)
+		mu.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	mu.Lock()
+	gotReaped := len(revokedIDs)
+	mu.Unlock()
+	if gotReaped == 0 {
+		t.Fatal("CR-03 FAILURE: periodic reaper did not fire OnRevoke for expired active user")
+	}
+
+	// Even when already expired, explicit SetEnabled(false) MUST still fire OnRevoke while ActiveSessions > 0!
+	mu.Lock()
+	revokedIDs = nil
+	mu.Unlock()
+	if _, err := st.SetEnabled("alice-exp", false); err != nil {
+		t.Fatalf("SetEnabled(false) on expired user: %v", err)
+	}
+	mu.Lock()
+	gotAfterDisable := len(revokedIDs)
+	mu.Unlock()
+	if gotAfterDisable == 0 {
+		t.Fatal("CR-03 FAILURE: SetEnabled(false) skipped OnRevoke for expired user with active session")
+	}
+
+	// Explicit DeleteUser on expired disabled user with active session MUST fire OnRevoke!
+	mu.Lock()
+	revokedIDs = nil
+	mu.Unlock()
+	if _, err := st.DeleteUser("alice-exp"); err != nil {
+		t.Fatalf("DeleteUser on expired user: %v", err)
+	}
+	mu.Lock()
+	gotAfterDelete := len(revokedIDs)
+	mu.Unlock()
+	if gotAfterDelete == 0 {
+		t.Fatal("CR-03 FAILURE: DeleteUser skipped OnRevoke for expired user with active session")
+	}
+
+	// TrafficLimit quota breach triggers OnRevoke via ReapExpired()
+	bobID, _ := GenerateUserID()
+	bobSec, _ := GenerateUserSecret()
+	if err := st.ReplaceRecords([]Record{{
+		ID:           formatHex8(bobID),
+		Secret:       bobSec,
+		Label:        "bob-quota",
+		Enabled:      true,
+		CreatedAt:    time.Now().Unix(),
+		TrafficLimit: 1000,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if !st.TryAcquireSession(bobID) {
+		t.Fatal("bob acquire failed")
+	}
+	mu.Lock()
+	revokedIDs = nil
+	mu.Unlock()
+	st.RecordTraffic(bobID, 600, 500) // 1100 >= 1000 quota!
+	if _, ok := st.LookupSecret(bobID); ok {
+		t.Fatal("over-quota bob should fail LookupSecret")
+	}
+	st.ReapExpired()
+	mu.Lock()
+	gotQuotaRevoke := len(revokedIDs)
+	mu.Unlock()
+	if gotQuotaRevoke == 0 {
+		t.Fatal("CR-03 FAILURE: over-quota user did not trigger OnRevoke on ReapExpired")
+	}
+
+	// StopWatch() cleanly halts reaper & watcher without hanging
+	if err := st.StopWatch(); err != nil {
+		t.Fatalf("StopWatch: %v", err)
+	}
+}
+
+// TestCR06SharedCountersSurviveConcurrentSnapshotReloads verifies heap-allocated *userCounters
+// never drop TryAcquireSession/ReleaseSession/RecordTraffic deltas across concurrent reloads.
+func TestCR06SharedCountersSurviveConcurrentSnapshotReloads(t *testing.T) {
+	uid, _ := GenerateUserID()
+	sec, _ := GenerateUserSecret()
+	rec := Record{
+		ID:        formatHex8(uid),
+		Secret:    sec,
+		Label:     "alice-race",
+		Enabled:   true,
+		CreatedAt: time.Now().Unix(),
+		MaxConns:  1000,
+	}
+	st, err := NewMemoryStore([]Record{rec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	const workers = 4
+	const iters = 200
+	var wg sync.WaitGroup
+	// Background hot-reloader continuously swapping snapshots!
+	stopReload := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stopReload:
+				return
+			default:
+				_ = st.ReplaceRecords([]Record{rec})
+			}
+		}
+	}()
+
+	var workerWG sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		workerWG.Add(1)
+		go func() {
+			defer workerWG.Done()
+			for i := 0; i < iters; i++ {
+				if !st.TryAcquireSession(uid) {
+					t.Errorf("TryAcquireSession unexpectedly failed")
+					return
+				}
+				st.RecordTraffic(uid, 10, 20)
+				st.ReleaseSession(uid)
+			}
+		}()
+	}
+	workerWG.Wait()
+	close(stopReload)
+	wg.Wait()
+
+	stats := st.ListStats()
+	if len(stats) != 1 {
+		t.Fatalf("expected 1 stat entry, got %d", len(stats))
+	}
+	if stats[0].ActiveSessions != 0 {
+		t.Fatalf("CR-06 FAILURE: ActiveSessions drifted to %d across snapshot swaps (want 0)", stats[0].ActiveSessions)
+	}
+	wantTx := int64(workers * iters * 10)
+	wantRx := int64(workers * iters * 20)
+	if stats[0].TxBytes != wantTx || stats[0].RxBytes != wantRx {
+		t.Fatalf("CR-06 FAILURE: lost traffic deltas across snapshot swaps: got tx=%d rx=%d, want tx=%d rx=%d",
+			stats[0].TxBytes, stats[0].RxBytes, wantTx, wantRx)
+	}
+}
+
+// TestCR07LookupSecretDoesNotMutateLastSeenUntilTouchLastSeen verifies pre-auth LookupSecret
+// never mutates LastSeenUnix, while post-auth TouchLastSeen updates it cleanly.
+func TestCR07LookupSecretDoesNotMutateLastSeenUntilTouchLastSeen(t *testing.T) {
+	uid, _ := GenerateUserID()
+	sec, _ := GenerateUserSecret()
+	st, err := NewMemoryStore([]Record{{
+		ID:        formatHex8(uid),
+		Secret:    sec,
+		Label:     "alice-ct",
+		Enabled:   true,
+		CreatedAt: time.Now().Unix(),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if gotSec, ok := st.LookupSecret(uid); !ok || gotSec != sec {
+		t.Fatalf("LookupSecret failed")
+	}
+	if st.ListStats()[0].LastSeenUnix != 0 {
+		t.Fatalf("CR-07 FAILURE: pre-auth LookupSecret mutated LastSeenUnix=%d", st.ListStats()[0].LastSeenUnix)
+	}
+	st.TouchLastSeen(uid)
+	if st.ListStats()[0].LastSeenUnix == 0 {
+		t.Fatal("CR-07 FAILURE: post-auth TouchLastSeen did not update LastSeenUnix")
+	}
+}
+
+// TestCR16MalformedJSONAndAddUserExternalRevoke verifies:
+//   1. Corrupted users.json returns a parse error on AddUser instead of silently overwriting operator data.
+//   2. AddUser fires OnRevoke strictly outside s.mu when an external edit removed/disabled an existing user.
+func TestCR16MalformedJSONAndAddUserExternalRevoke(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "users.json")
+
+	st, err := NewStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	alice, err := st.AddUser("alice", 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceID, _ := ParseUserID(alice.ID)
+
+	var revokedAlice atomic.Bool
+	st.OnRevoke(func(uid [8]byte) {
+		// Calling Count() / Lookup inside callback proves s.mu is NOT held!
+		_ = st.Count()
+		if uid == aliceID {
+			revokedAlice.Store(true)
+		}
+	})
+
+	// Externally overwrite users.json removing alice, then call AddUser("bob") -> must fire OnRevoke(alice)!
+	if err := os.WriteFile(path, []byte(`{"version":1,"users":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AddUser("bob", 0, 0); err != nil {
+		t.Fatalf("AddUser bob: %v", err)
+	}
+	if !revokedAlice.Load() {
+		t.Fatal("CR-03 FAILURE: AddUser dropped OnRevoke for externally removed user alice")
+	}
+
+	// Now corrupt users.json -> AddUser MUST return parse error and preserve corrupted file untouched!
+	corrupt := []byte(`{"version":1, "users": [ BROKEN JSON`)
+	if err := os.WriteFile(path, corrupt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AddUser("charlie", 0, 0); err == nil {
+		t.Fatal("CR-16 FAILURE: AddUser silently overwrote corrupted users.json!")
+	}
+	afterRaw, err := os.ReadFile(path)
+	if err != nil || string(afterRaw) != string(corrupt) {
+		t.Fatalf("CR-16 FAILURE: corrupted users.json was modified on parse failure")
+	}
 }

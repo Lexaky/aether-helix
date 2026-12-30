@@ -39,7 +39,8 @@ import (
 // =============================================================================
 
 const (
-	magicV82AnonPQ = "HLXA"
+	magicV82AnonPQ = "HLXA" // Legacy R4-wire grace (accepted by server unless DisableLegacyHLXAGrace)
+	magicV83AnonPQ = "HLXB" // Canonical v8.3 R4-wire mixing ssPQ_anon into all masks, cliAuth & session keys (CR-01)
 
 	// PQMaskedIdentityWireLen is the exact wire size of a serialized PQMaskedIdentity (1120B).
 	PQMaskedIdentityWireLen = 8 + mlkem.CiphertextSize768 + 8 + 16
@@ -47,6 +48,15 @@ const (
 	// PQMaskedIdentityWithPubWireLen is the exact wire size including a 32B X25519 ephemeral pubkey (1152B).
 	PQMaskedIdentityWithPubWireLen = 8 + 32 + mlkem.CiphertextSize768 + 8 + 16
 )
+
+// deriveHLXBWrapKey binds the ephemeral ML-KEM-768 anonymity secret ssPQAnon and X25519 ssES
+// with userPSKKey to key all Flight-1/2 masks and cliAuth under HLXB (CR-01).
+func deriveHLXBWrapKey(userPSKKey [32]byte, ssPQAnon, ssES, cliNonce, pqAuthTag []byte) [32]byte {
+	return blake3KeyedLenPrefixed(
+		userPSKKey[:], "helix-hlxb-wrap-v83",
+		ssPQAnon, ssES, cliNonce, pqAuthTag,
+	)
+}
 
 var (
 	// ErrInvalidPQIdentityWire is returned when a wire-encoded R4 PQMaskedIdentity has invalid framing.
@@ -172,16 +182,23 @@ func clientHandshakeV82AnonPQ(raw io.ReadWriteCloser, userSecret string, opts Op
 		return nil, err
 	}
 
-	pqID, err := SealAnonymousAKEMIdentityPQ(
+	pqID, ssPQAnon, err := SealAnonymousAKEMIdentityPQWithSS(
 		opts.AnonPQUserID, []byte(userSecret), ssES, cliPubXBytes, srvStaticPubBytes,
 		opts.AnonPQEpoch, opts.AnonPQEK, cliNonce[:],
 	)
 	if err != nil {
-		return nil, fmt.Errorf("helix hlxa seal pq identity: %w", err)
+		return nil, fmt.Errorf("helix hlxb seal pq identity: %w", err)
 	}
+	defer wipe(ssPQAnon)
 	pqIDWire, err := MarshalPQMaskedIdentity(pqID)
 	if err != nil {
 		return nil, err
+	}
+
+	useHLXB := !opts.PreferLegacyHLXA
+	wireMagic := magicV83AnonPQ
+	if !useHLXB {
+		wireMagic = magicV82AnonPQ
 	}
 
 	cipherID := selectPreferredCipher(opts)
@@ -204,7 +221,7 @@ func clientHandshakeV82AnonPQ(raw io.ReadWriteCloser, userSecret string, opts Op
 	plainLen := 15 + len(ekWire) + hsPad
 	plainBody := make([]byte, plainLen)
 	defer wipe(plainBody)
-	copy(plainBody[0:4], magicV82AnonPQ)
+	copy(plainBody[0:4], wireMagic)
 	binary.BigEndian.PutUint64(plainBody[4:12], uint64(time.Now().Unix()))
 	binary.BigEndian.PutUint16(plainBody[12:14], uint16(hsPad))
 	plainBody[14] = cipherID
@@ -226,12 +243,26 @@ func clientHandshakeV82AnonPQ(raw io.ReadWriteCloser, userSecret string, opts Op
 	pubXMask := blake3XOF(srvStaticPubBytes, 32, []byte("helix-hlxa-pubx-v82"), cliNonce[:])
 	pqIDMask := blake3XOF(ssES, PQMaskedIdentityWireLen, []byte("helix-hlxa-id-v82"), cliNonce[:], cliPubXBytes, srvStaticPubBytes)
 	defer wipe(pqIDMask)
-	c2sMask := blake3XOF(userPSKKey[:], plainLen, []byte("helix-hlxa-c2s-v82"), cliNonce[:], pqID.AuthTag[:])
+
+	var hlxbWrapKey [32]byte
+	var c2sMask []byte
+	var authTag [32]byte
+	if useHLXB {
+		hlxbWrapKey = deriveHLXBWrapKey(userPSKKey, ssPQAnon, ssES, cliNonce[:], pqID.AuthTag[:])
+		defer wipe(hlxbWrapKey[:])
+		c2sMask = blake3XOF(hlxbWrapKey[:], plainLen, []byte("helix-hlxb-c2s-v83"), cliNonce[:], pqID.AuthTag[:])
+		authTag = blake3KeyedLenPrefixed(
+			hlxbWrapKey[:], "helix-cli-auth-hlxb",
+			ssPQAnon, ssES, cliPubXBytes, srvStaticPubBytes, pqIDWire, ekWire, plainBody, cliNonce[:], cb,
+		)
+	} else {
+		c2sMask = blake3XOF(userPSKKey[:], plainLen, []byte("helix-hlxa-c2s-v82"), cliNonce[:], pqID.AuthTag[:])
+		authTag = blake3KeyedLenPrefixed(
+			userPSKKey[:], "helix-cli-auth-hlxa",
+			ssES, cliPubXBytes, srvStaticPubBytes, pqIDWire, ekWire, plainBody, cliNonce[:], cb,
+		)
+	}
 	defer wipe(c2sMask)
-	authTag := blake3KeyedLenPrefixed(
-		userPSKKey[:], "helix-cli-auth-hlxa",
-		ssES, cliPubXBytes, srvStaticPubBytes, pqIDWire, ekWire, plainBody, cliNonce[:], cb,
-	)
 
 	cliMsg := make([]byte, 32+32+PQMaskedIdentityWireLen+plainLen+32)
 	copy(cliMsg[0:32], cliNonce[:])
@@ -242,31 +273,41 @@ func clientHandshakeV82AnonPQ(raw io.ReadWriteCloser, userSecret string, opts Op
 	copy(cliMsg[bodyStart+plainLen:], authTag[:])
 
 	if err := writeFragmentedSplits(raw, cliMsg, cliSplits); err != nil {
-		return nil, fmt.Errorf("helix hlxa client write hello: %w", err)
+		return nil, fmt.Errorf("helix hlxb client write hello: %w", err)
 	}
 
 	var srvHdr [34]byte
 	if _, err := io.ReadFull(raw, srvHdr[:]); err != nil {
-		return nil, fmt.Errorf("helix hlxa read server prefix: %w", err)
+		return nil, fmt.Errorf("helix hlxb read server prefix: %w", err)
 	}
 	srvNonce := srvHdr[:32]
-	padLenMask := blake3XOF(userPSKKey[:], 2, []byte("helix-obfukem-s2c-padlen-v5"), cliNonce[:], srvNonce)
+	var padLenMask []byte
+	if useHLXB {
+		padLenMask = blake3XOF(hlxbWrapKey[:], 2, []byte("helix-hlxb-s2c-padlen-v83"), cliNonce[:], srvNonce)
+	} else {
+		padLenMask = blake3XOF(userPSKKey[:], 2, []byte("helix-obfukem-s2c-padlen-v5"), cliNonce[:], srvNonce)
+	}
 	var unmaskedPad [2]byte
 	xorBytes(unmaskedPad[:], srvHdr[32:34], padLenMask)
 	srvPad := int(binary.BigEndian.Uint16(unmaskedPad[:]))
 	if srvPad > 8192 {
-		return nil, fmt.Errorf("helix hlxa invalid server pad %d", srvPad)
+		return nil, fmt.Errorf("helix hlxb invalid server pad %d", srvPad)
 	}
 
 	srvPlainLen := 32 + mlkem.CiphertextSize768 + srvPad
 	srvRest := make([]byte, srvPlainLen+32)
 	if _, err := io.ReadFull(raw, srvRest); err != nil {
-		return nil, fmt.Errorf("helix hlxa read server hello: %w", err)
+		return nil, fmt.Errorf("helix hlxb read server hello: %w", err)
 	}
 	maskedSrvBody := srvRest[:srvPlainLen]
 	srvConfirm := srvRest[srvPlainLen:]
 
-	s2cMask := blake3XOF(userPSKKey[:], srvPlainLen, []byte("helix-obfukem-s2c-v5"), cliNonce[:], srvNonce)
+	var s2cMask []byte
+	if useHLXB {
+		s2cMask = blake3XOF(hlxbWrapKey[:], srvPlainLen, []byte("helix-hlxb-s2c-v83"), cliNonce[:], srvNonce)
+	} else {
+		s2cMask = blake3XOF(userPSKKey[:], srvPlainLen, []byte("helix-obfukem-s2c-v5"), cliNonce[:], srvNonce)
+	}
 	defer wipe(s2cMask)
 	srvBody := make([]byte, srvPlainLen)
 	defer wipe(srvBody)
@@ -274,25 +315,34 @@ func clientHandshakeV82AnonPQ(raw io.ReadWriteCloser, userSecret string, opts Op
 
 	srvPubX, err := ecdh.X25519().NewPublicKey(srvBody[:32])
 	if err != nil {
-		return nil, fmt.Errorf("helix hlxa invalid server x25519: %w", err)
+		return nil, fmt.Errorf("helix hlxb invalid server x25519: %w", err)
 	}
 	ctPQ := srvBody[32 : 32+mlkem.CiphertextSize768]
 	ssEE, err := cliX.ECDH(srvPubX)
 	if err != nil {
-		return nil, fmt.Errorf("helix hlxa x25519 ecdh: %w", err)
+		return nil, fmt.Errorf("helix hlxb x25519 ecdh: %w", err)
 	}
 	ssPQ, err := cliPQ.Decapsulate(ctPQ)
 	if err != nil {
 		wipe(ssEE)
-		return nil, fmt.Errorf("helix hlxa mlkem768 decaps: %w", err)
+		return nil, fmt.Errorf("helix hlxb mlkem768 decaps: %w", err)
 	}
 	defer wipe(ssEE)
 	defer wipe(ssPQ)
 
-	master, c2sKey, s2cKey, resSecret, wantConfirm, kerr := deriveXWingSessionKeys(
-		true, userPSKKey, ssPQ, ssEE, ssES, ctPQ, ekRawBytes,
-		cliPubXBytes, srvPubX.Bytes(), srvStaticPubBytes, cb, cliMsg, srvHdr[:], maskedSrvBody,
-	)
+	var master, c2sKey, s2cKey, resSecret, wantConfirm [32]byte
+	var kerr error
+	if useHLXB {
+		master, c2sKey, s2cKey, resSecret, wantConfirm, kerr = deriveHLXBSessionKeys(
+			userPSKKey, ssPQAnon, ssPQ, ssEE, ssES, ctPQ, ekRawBytes,
+			cliPubXBytes, srvPubX.Bytes(), srvStaticPubBytes, cb, cliMsg, srvHdr[:], maskedSrvBody,
+		)
+	} else {
+		master, c2sKey, s2cKey, resSecret, wantConfirm, kerr = deriveXWingSessionKeys(
+			true, userPSKKey, ssPQ, ssEE, ssES, ctPQ, ekRawBytes,
+			cliPubXBytes, srvPubX.Bytes(), srvStaticPubBytes, cb, cliMsg, srvHdr[:], maskedSrvBody,
+		)
+	}
 	if kerr != nil {
 		return nil, kerr
 	}
@@ -301,7 +351,7 @@ func clientHandshakeV82AnonPQ(raw io.ReadWriteCloser, userSecret string, opts Op
 		wipe(c2sKey[:])
 		wipe(s2cKey[:])
 		wipe(resSecret[:])
-		return nil, errors.New("helix hlxa server confirm/CMT-4 mismatch (possible MITM!)")
+		return nil, errors.New("helix hlxb server confirm/CMT-4 mismatch (possible MITM!)")
 	}
 
 	var peerPayload []byte
@@ -311,7 +361,7 @@ func clientHandshakeV82AnonPQ(raw io.ReadWriteCloser, userSecret string, opts Op
 			wipe(c2sKey[:])
 			wipe(s2cKey[:])
 			wipe(resSecret[:])
-			return nil, errors.New("helix hlxa truncated server handshake payload")
+			return nil, errors.New("helix hlxb truncated server handshake payload")
 		}
 		srvPadBuf := srvBody[32+mlkem.CiphertextSize768:]
 		appLen := int(binary.BigEndian.Uint16(srvPadBuf[:2]))
@@ -320,7 +370,7 @@ func clientHandshakeV82AnonPQ(raw io.ReadWriteCloser, userSecret string, opts Op
 			wipe(c2sKey[:])
 			wipe(s2cKey[:])
 			wipe(resSecret[:])
-			return nil, fmt.Errorf("helix hlxa invalid server handshake payload len %d", appLen)
+			return nil, fmt.Errorf("helix hlxb invalid server handshake payload len %d", appLen)
 		}
 		if appLen > 0 {
 			peerPayload = append([]byte(nil), srvPadBuf[2:2+appLen]...)
@@ -330,9 +380,13 @@ func clientHandshakeV82AnonPQ(raw io.ReadWriteCloser, userSecret string, opts Op
 	if !opts.DisableCellQuantize && morpher != nil {
 		opts.initialMorpher = morpher
 	}
+	pqAlgo := "Helix-v8.3(HLXB/R4-PQAnonFS+X-Wing:X25519+Kemeleon-ML-KEM-768)"
+	if !useHLXB {
+		pqAlgo = "Helix-v8.2(HLXA/R4-PQAnonFS+X-Wing:X25519+Kemeleon-ML-KEM-768)"
+	}
 	st, err := newStream(raw, true, cipherID, c2sKey, s2cKey, resSecret, opts, HandshakeInfo{
 		CipherSuite:    "H14-ZeroAlloc-InPlace-AESHP-" + cipherName(cipherID) + "+CMT4+SPQR",
-		PQAlgo:         "Helix-v8.2(HLXA/R4-PQAnonFS+X-Wing:X25519+Kemeleon-ML-KEM-768)",
+		PQAlgo:         pqAlgo,
 		PQAnonFS:       true,
 		HandshakeMs:    time.Since(t0).Milliseconds(),
 		ChannelBound:   len(cb) > 0,
@@ -366,13 +420,12 @@ func serverHandshakeV82AnonPQ(
 	}
 
 	cliNonce := prefix[:32]
-	srvStaticPubBytes := srvStaticKey.PublicKey().Bytes()
 
 	// Read remaining 17B of maskedCliPubX + 1120B of maskedPQID + 15B of masked inner header
 	const headTailLen = 17 + PQMaskedIdentityWireLen + 15
 	headTail := make([]byte, headTailLen)
 	if _, err := io.ReadFull(raw, headTail); err != nil {
-		return nil, [16]byte{}, false, fmt.Errorf("helix hlxa server read identity envelope: %w", err)
+		return nil, [16]byte{}, false, fmt.Errorf("helix hlxb server read identity envelope: %w", err)
 	}
 
 	var maskedCliPubX [32]byte
@@ -381,72 +434,123 @@ func serverHandshakeV82AnonPQ(
 	maskedPQID := headTail[17 : 17+PQMaskedIdentityWireLen]
 	maskedInnerHdr := headTail[17+PQMaskedIdentityWireLen : headTailLen]
 
-	pubXMask := blake3XOF(srvStaticPubBytes, 32, []byte("helix-hlxa-pubx-v82"), cliNonce)
-	var cliPubXBytes [32]byte
-	xorBytes(cliPubXBytes[:], maskedCliPubX[:], pubXMask)
-
-	cliPubX, err := ecdh.X25519().NewPublicKey(cliPubXBytes[:])
-	if err != nil {
-		return nil, [16]byte{}, false, fmt.Errorf("helix hlxa invalid client x25519: %w", err)
+	// CR-11: Support §7.6 PrevServerStaticSeed dual-key rotation grace window on HLXB/HLXA!
+	staticKeys := []*ecdh.PrivateKey{srvStaticKey}
+	if prevKey, perr := resolvePrevServerStaticKey(opts); perr != nil {
+		return nil, [16]byte{}, false, perr
+	} else if prevKey != nil {
+		staticKeys = append(staticKeys, prevKey)
 	}
-	ssES, err := srvStaticKey.ECDH(cliPubX)
-	if err != nil {
-		return nil, [16]byte{}, false, err
+
+	var (
+		cliPubX           *ecdh.PublicKey
+		cliPubXBytes      [32]byte
+		srvStaticPubBytes []byte
+		ssES              []byte
+		pqIDWire          []byte
+		pqID              PQMaskedIdentity
+		uid               [8]byte
+		resolvedSecret    string
+		ssPQAnon          []byte
+		opened            bool
+	)
+	for _, sk := range staticKeys {
+		candPub := sk.PublicKey().Bytes()
+		pubXMask := blake3XOF(candPub, 32, []byte("helix-hlxa-pubx-v82"), cliNonce)
+		var candCliPubBytes [32]byte
+		xorBytes(candCliPubBytes[:], maskedCliPubX[:], pubXMask)
+		candCliPub, perr := ecdh.X25519().NewPublicKey(candCliPubBytes[:])
+		if perr != nil {
+			continue
+		}
+		candSSES, eerr := sk.ECDH(candCliPub)
+		if eerr != nil || isAllZeroConstantTime(candSSES) {
+			wipe(candSSES)
+			continue
+		}
+		pqIDMask := blake3XOF(candSSES, PQMaskedIdentityWireLen, []byte("helix-hlxa-id-v82"), cliNonce, candCliPubBytes[:], candPub)
+		candPQIDWire := make([]byte, PQMaskedIdentityWireLen)
+		xorBytes(candPQIDWire, maskedPQID, pqIDMask)
+		wipe(pqIDMask)
+		candPQID, uerr := UnmarshalPQMaskedIdentity(candPQIDWire)
+		if uerr != nil {
+			wipe(candSSES)
+			wipe(candPQIDWire)
+			continue
+		}
+		var candSec string
+		candUID, candSSPQ, ok := OpenAnonymousAKEMIdentityPQWithSS(
+			candPQID, opts.AnonPQRing, candSSES, candCliPubBytes[:], candPub, cliNonce,
+			func(cand [8]byte) ([]byte, bool) {
+				sec, found := opts.AnonUserLookup(cand)
+				if !found || sec == "" {
+					return nil, false
+				}
+				candSec = sec
+				return []byte(sec), true
+			},
+		)
+		if ok && candSec != "" {
+			cliPubX = candCliPub
+			cliPubXBytes = candCliPubBytes
+			srvStaticPubBytes = candPub
+			ssES = candSSES
+			pqIDWire = candPQIDWire
+			pqID = candPQID
+			uid = candUID
+			resolvedSecret = candSec
+			ssPQAnon = candSSPQ
+			opened = true
+			break
+		}
+		wipe(candSSES)
+		wipe(candPQIDWire)
+		wipe(candSSPQ)
+	}
+	if !opened {
+		return nil, [16]byte{}, false, errors.New("helix hlxb anonymous PQ user auth failed")
 	}
 	defer wipe(ssES)
-	if isAllZeroConstantTime(ssES) {
-		return nil, [16]byte{}, false, ErrZeroSharedSecret
-	}
-
-	pqIDMask := blake3XOF(ssES, PQMaskedIdentityWireLen, []byte("helix-hlxa-id-v82"), cliNonce, cliPubXBytes[:], srvStaticPubBytes)
-	defer wipe(pqIDMask)
-	pqIDWire := make([]byte, PQMaskedIdentityWireLen)
 	defer wipe(pqIDWire)
-	xorBytes(pqIDWire, maskedPQID, pqIDMask)
-
-	pqID, err := UnmarshalPQMaskedIdentity(pqIDWire)
-	if err != nil {
-		return nil, [16]byte{}, false, err
-	}
-
-	var resolvedSecret string
-	uid, ok := OpenAnonymousAKEMIdentityPQ(
-		pqID, opts.AnonPQRing, ssES, cliPubXBytes[:], srvStaticPubBytes, cliNonce,
-		func(cand [8]byte) ([]byte, bool) {
-			sec, found := opts.AnonUserLookup(cand)
-			if !found || sec == "" {
-				return nil, false
-			}
-			resolvedSecret = sec
-			return []byte(sec), true
-		},
-	)
-	if !ok || resolvedSecret == "" {
-		return nil, [16]byte{}, false, errors.New("helix hlxa anonymous PQ user auth failed")
-	}
+	defer wipe(ssPQAnon)
 
 	userPSKKey := derivePSKKey(resolvedSecret)
 	defer wipe(userPSKKey[:])
+	hlxbWrapKey := deriveHLXBWrapKey(userPSKKey, ssPQAnon, ssES, cliNonce, pqID.AuthTag[:])
+	defer wipe(hlxbWrapKey[:])
 
-	hdrMask := blake3XOF(userPSKKey[:], 15, []byte("helix-hlxa-c2s-v82"), cliNonce, pqID.AuthTag[:])
+	// CR-01: Prefer canonical HLXB (ssPQ_anon-bound wrap key) and accept legacy HLXA during grace period.
 	var innerHdr [15]byte
-	xorBytes(innerHdr[:], maskedInnerHdr, hdrMask)
-	if string(innerHdr[0:4]) != magicV82AnonPQ {
-		return nil, [16]byte{}, false, errors.New("helix hlxa invalid inner magic")
+	isHLXB := false
+	hdrMaskB := blake3XOF(hlxbWrapKey[:], 15, []byte("helix-hlxb-c2s-v83"), cliNonce, pqID.AuthTag[:])
+	xorBytes(innerHdr[:], maskedInnerHdr, hdrMaskB)
+	wipe(hdrMaskB)
+	if string(innerHdr[0:4]) == magicV83AnonPQ {
+		isHLXB = true
+	} else if !opts.DisableLegacyHLXAGrace {
+		hdrMaskA := blake3XOF(userPSKKey[:], 15, []byte("helix-hlxa-c2s-v82"), cliNonce, pqID.AuthTag[:])
+		xorBytes(innerHdr[:], maskedInnerHdr, hdrMaskA)
+		wipe(hdrMaskA)
+		if string(innerHdr[0:4]) != magicV82AnonPQ {
+			return nil, [16]byte{}, false, errors.New("helix hlxb/hlxa invalid inner magic")
+		}
+	} else {
+		return nil, [16]byte{}, false, errors.New("helix hlxb invalid inner magic (legacy HLXA grace disabled)")
 	}
+
 	tsSec := int64(binary.BigEndian.Uint64(innerHdr[4:12]))
 	hsPad := int(binary.BigEndian.Uint16(innerHdr[12:14]))
 	if hsPad > 2048 {
-		return nil, [16]byte{}, false, fmt.Errorf("helix hlxa bad hsPad %d", hsPad)
+		return nil, [16]byte{}, false, fmt.Errorf("helix hlxb bad hsPad %d", hsPad)
 	}
 	nowSec := time.Now().Unix()
-	if nowSec-tsSec > maxClockSkewSec || tsSec-nowSec > maxClockSkewSec {
-		return nil, [16]byte{}, false, fmt.Errorf("helix hlxa timestamp skew rejected (%ds)", nowSec-tsSec)
+	if !checkTimestampSkew(nowSec, tsSec, maxClockSkewSec) {
+		return nil, [16]byte{}, false, fmt.Errorf("helix hlxb timestamp skew rejected (%ds)", nowSec-tsSec)
 	}
 	hasAppData := (innerHdr[14] & flagHSAppData) != 0
 	cipherID := innerHdr[14] & cipherIDMask
 	if cipherID != cipherAES256GCM && cipherID != cipherChaCha20Poly1305 && cipherID != cipherXChaCha20 {
-		return nil, [16]byte{}, false, fmt.Errorf("helix hlxa invalid cipherID 0x%x", cipherID)
+		return nil, [16]byte{}, false, fmt.Errorf("helix hlxb invalid cipherID 0x%x", cipherID)
 	}
 
 	plainLen := 15 + mlkem.EncapsulationKeySize768 + hsPad
@@ -455,10 +559,15 @@ func serverHandshakeV82AnonPQ(
 	copy(cliMsg[0:47], prefix[:])
 	copy(cliMsg[47:47+headTailLen], headTail)
 	if _, err := io.ReadFull(raw, cliMsg[47+headTailLen:]); err != nil {
-		return nil, [16]byte{}, false, fmt.Errorf("helix hlxa server read body: %w", err)
+		return nil, [16]byte{}, false, fmt.Errorf("helix hlxb server read body: %w", err)
 	}
 
-	c2sMask := blake3XOF(userPSKKey[:], plainLen, []byte("helix-hlxa-c2s-v82"), cliNonce, pqID.AuthTag[:])
+	var c2sMask []byte
+	if isHLXB {
+		c2sMask = blake3XOF(hlxbWrapKey[:], plainLen, []byte("helix-hlxb-c2s-v83"), cliNonce, pqID.AuthTag[:])
+	} else {
+		c2sMask = blake3XOF(userPSKKey[:], plainLen, []byte("helix-hlxa-c2s-v82"), cliNonce, pqID.AuthTag[:])
+	}
 	defer wipe(c2sMask)
 	plainBody := make([]byte, plainLen)
 	defer wipe(plainBody)
@@ -466,20 +575,28 @@ func serverHandshakeV82AnonPQ(
 
 	ekWire := plainBody[15 : 15+mlkem.EncapsulationKeySize768]
 	cliAuth := cliMsg[bodyStart+plainLen:]
-	wantAuth := blake3KeyedLenPrefixed(
-		userPSKKey[:], "helix-cli-auth-hlxa",
-		ssES, cliPubXBytes[:], srvStaticPubBytes, pqIDWire, ekWire, plainBody, cliNonce, cb,
-	)
+	var wantAuth [32]byte
+	if isHLXB {
+		wantAuth = blake3KeyedLenPrefixed(
+			hlxbWrapKey[:], "helix-cli-auth-hlxb",
+			ssPQAnon, ssES, cliPubXBytes[:], srvStaticPubBytes, pqIDWire, ekWire, plainBody, cliNonce, cb,
+		)
+	} else {
+		wantAuth = blake3KeyedLenPrefixed(
+			userPSKKey[:], "helix-cli-auth-hlxa",
+			ssES, cliPubXBytes[:], srvStaticPubBytes, pqIDWire, ekWire, plainBody, cliNonce, cb,
+		)
+	}
 	if subtle.ConstantTimeCompare(cliAuth, wantAuth[:]) != 1 {
-		return nil, [16]byte{}, false, errors.New("helix hlxa client auth tag mismatch")
+		return nil, [16]byte{}, false, errors.New("helix hlxb client auth tag mismatch")
 	}
 
-	// AUD-04: Record cliNonce in ReplayCache strictly AFTER both PQ-AKEM and full cliAuth succeed!
+	// AUD-04 + CR-08: Record cliNonce in ReplayCache with timestamp strictly AFTER both PQ-AKEM and full cliAuth succeed!
 	if rc != nil {
 		var rkey [16]byte
 		copy(rkey[:], cliNonce[:16])
-		if !rc.CheckAndAdd(rkey) {
-			return nil, [16]byte{}, false, errors.New("helix hlxa replay rejected")
+		if !rc.CheckAndAddTimestamped(rkey, tsSec) {
+			return nil, [16]byte{}, false, errors.New("helix hlxb replay rejected")
 		}
 	}
 
@@ -493,12 +610,12 @@ func serverHandshakeV82AnonPQ(
 	var srvAppPayload []byte
 	if hasAppData {
 		if hsPad < 2 {
-			return nil, [16]byte{}, false, errors.New("helix hlxa truncated client handshake payload")
+			return nil, [16]byte{}, false, errors.New("helix hlxb truncated client handshake payload")
 		}
 		padBuf := plainBody[15+mlkem.EncapsulationKeySize768:]
 		appLen := int(binary.BigEndian.Uint16(padBuf[:2]))
 		if appLen > hsPad-2 || appLen > maxHandshakePayload {
-			return nil, [16]byte{}, false, fmt.Errorf("helix hlxa invalid client handshake payload len %d", appLen)
+			return nil, [16]byte{}, false, fmt.Errorf("helix hlxb invalid client handshake payload len %d", appLen)
 		}
 		if appLen > 0 {
 			cliPayload = append([]byte(nil), padBuf[2:2+appLen]...)
@@ -510,7 +627,7 @@ func serverHandshakeV82AnonPQ(
 				return nil, [16]byte{}, false, herr
 			}
 			if len(srvAppPayload) > maxHandshakePayload {
-				return nil, [16]byte{}, false, fmt.Errorf("helix hlxa server handshake payload %d exceeds max %d", len(srvAppPayload), maxHandshakePayload)
+				return nil, [16]byte{}, false, fmt.Errorf("helix hlxb server handshake payload %d exceeds max %d", len(srvAppPayload), maxHandshakePayload)
 			}
 		}
 	}
@@ -518,7 +635,7 @@ func serverHandshakeV82AnonPQ(
 	ekBytes := KemeleonDecodeEK768(ekWire)
 	ek, err := mlkem.NewEncapsulationKey768(ekBytes)
 	if err != nil {
-		return nil, [16]byte{}, false, fmt.Errorf("helix hlxa invalid mlkem768 ek: %w", err)
+		return nil, [16]byte{}, false, fmt.Errorf("helix hlxb invalid mlkem768 ek: %w", err)
 	}
 	srvX, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
@@ -555,7 +672,12 @@ func serverHandshakeV82AnonPQ(
 	copy(srvHdr[:32], srvNonce[:])
 	var rawPadLen [2]byte
 	binary.BigEndian.PutUint16(rawPadLen[:], uint16(srvPad))
-	padLenMask := blake3XOF(userPSKKey[:], 2, []byte("helix-obfukem-s2c-padlen-v5"), cliNonce, srvNonce[:])
+	var padLenMask []byte
+	if isHLXB {
+		padLenMask = blake3XOF(hlxbWrapKey[:], 2, []byte("helix-hlxb-s2c-padlen-v83"), cliNonce, srvNonce[:])
+	} else {
+		padLenMask = blake3XOF(userPSKKey[:], 2, []byte("helix-obfukem-s2c-padlen-v5"), cliNonce, srvNonce[:])
+	}
 	xorBytes(srvHdr[32:34], rawPadLen[:], padLenMask)
 
 	srvPlain := make([]byte, 32+len(ctPQ)+srvPad)
@@ -575,15 +697,29 @@ func serverHandshakeV82AnonPQ(
 	} else if srvPad > 0 {
 		_, _ = rand.Read(srvPlain[srvPadOff:])
 	}
-	s2cMask := blake3XOF(userPSKKey[:], len(srvPlain), []byte("helix-obfukem-s2c-v5"), cliNonce, srvNonce[:])
+	var s2cMask []byte
+	if isHLXB {
+		s2cMask = blake3XOF(hlxbWrapKey[:], len(srvPlain), []byte("helix-hlxb-s2c-v83"), cliNonce, srvNonce[:])
+	} else {
+		s2cMask = blake3XOF(userPSKKey[:], len(srvPlain), []byte("helix-obfukem-s2c-v5"), cliNonce, srvNonce[:])
+	}
 	defer wipe(s2cMask)
 	maskedSrvBody := make([]byte, len(srvPlain))
 	xorBytes(maskedSrvBody, srvPlain, s2cMask)
 
-	master, c2sKey, s2cKey, resSecret, confirm, kerr := deriveXWingSessionKeys(
-		true, userPSKKey, ssPQ, ssEE, ssES, ctPQ, ekBytes,
-		cliPubXBytes[:], srvPubXBytes, srvStaticPubBytes, cb, cliMsg, srvHdr[:], maskedSrvBody,
-	)
+	var master, c2sKey, s2cKey, resSecret, confirm [32]byte
+	var kerr error
+	if isHLXB {
+		master, c2sKey, s2cKey, resSecret, confirm, kerr = deriveHLXBSessionKeys(
+			userPSKKey, ssPQAnon, ssPQ, ssEE, ssES, ctPQ, ekBytes,
+			cliPubXBytes[:], srvPubXBytes, srvStaticPubBytes, cb, cliMsg, srvHdr[:], maskedSrvBody,
+		)
+	} else {
+		master, c2sKey, s2cKey, resSecret, confirm, kerr = deriveXWingSessionKeys(
+			true, userPSKKey, ssPQ, ssEE, ssES, ctPQ, ekBytes,
+			cliPubXBytes[:], srvPubXBytes, srvStaticPubBytes, cb, cliMsg, srvHdr[:], maskedSrvBody,
+		)
+	}
 	if kerr != nil {
 		return nil, [16]byte{}, false, kerr
 	}
@@ -598,15 +734,19 @@ func serverHandshakeV82AnonPQ(
 		wipe(c2sKey[:])
 		wipe(s2cKey[:])
 		wipe(resSecret[:])
-		return nil, [16]byte{}, false, fmt.Errorf("helix hlxa server write hello: %w", err)
+		return nil, [16]byte{}, false, fmt.Errorf("helix hlxb server write hello: %w", err)
 	}
 
 	if !opts.DisableCellQuantize && morpher != nil {
 		opts.initialMorpher = morpher
 	}
+	pqAlgo := "Helix-v8.3(HLXB/R4-PQAnonFS+X-Wing:X25519+Kemeleon-ML-KEM-768)"
+	if !isHLXB {
+		pqAlgo = "Helix-v8.2(HLXA/R4-PQAnonFS+X-Wing:X25519+Kemeleon-ML-KEM-768)"
+	}
 	st, err := newStream(raw, false, cipherID, s2cKey, c2sKey, resSecret, opts, HandshakeInfo{
 		CipherSuite:    "H14-ZeroAlloc-InPlace-AESHP-" + cipherName(cipherID) + "+CMT4+SPQR",
-		PQAlgo:         "Helix-v8.2(HLXA/R4-PQAnonFS+X-Wing:X25519+Kemeleon-ML-KEM-768)",
+		PQAlgo:         pqAlgo,
 		PQAnonFS:       true,
 		HandshakeMs:    time.Since(t0).Milliseconds(),
 		ChannelBound:   len(cb) > 0,
