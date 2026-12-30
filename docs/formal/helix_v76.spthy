@@ -47,7 +47,7 @@ restriction Once:
 /* ---- 1. Identity & Corruption Oracles ---- */
 rule Setup_Identity:
     [ Fr(~psk), Fr(~skS), Fr(~shortId) ]
-  --[ SetupDone(~psk, ~skS, 'g'^~skS), Once('identity_setup') ]->
+  --[ SetupDone(~psk, ~skS, 'g'^~skS), ShortIDSetup(~shortId), Once('identity_setup') ]->
     [ !PSK(~psk),
       !SrvStaticKey(~skS, 'g'^~skS),
       !ShortID(~shortId),
@@ -293,7 +293,7 @@ rule SPQR_Epoch_Heal_Client_Ratchet:
     [ ClientSPQRWait(~legC, ~dk_ep1, k_c2s, k_s2c, master, resSec, chain0),
       In(ct1) ]
   --[ SPQREpoch2Healed(~legC, ct1, k_c2s_2, master_2, resSec_2) ]->
-    [ ClientLegState(~legC, 'ep2', k_c2s_2, k_s2c, master_2, resSec_2, chain1),
+    [ ClientLegHealed(~legC, 'ep2', k_c2s_2, k_s2c, master_2, resSec_2, chain1),
       Out(<'flagRatchet', 'ep1', epMac1>) ]
 
 rule SPQR_Epoch_Heal_Server_Ratchet:
@@ -305,12 +305,13 @@ rule SPQR_Epoch_Heal_Server_Ratchet:
     [ ServerSPQRPending(~legS, k_c2s, k_s2c, master, resSec, ss1, epMac1, chain1),
       In(<'flagRatchet', 'ep1', epMac1>) ]
   --[ SPQRServerHealed(~legS, k_c2s_2, master_2, resSec_2) ]->
-    [ ServerLegState(~legS, 'ep2', k_c2s_2, k_s2c, master_2, resSec_2, chain1) ]
+    [ ServerLegHealed(~legS, 'ep2', k_c2s_2, k_s2c, master_2, resSec_2, chain1) ]
 
 /* ---- 7. Reuse Helper Lemmas (accelerate Tamarin backward search) + Mandatory 7 Security Lemmas ---- */
 lemma Helper_LongTerm_Secrecy [reuse]:
     "(All psk skS spub #i #j. SetupDone(psk, skS, spub) @ i & K(psk) @ j ==> Ex #r. RevealPSK() @ r & #r < #j)
    & (All psk skS spub #i #j. SetupDone(psk, skS, spub) @ i & K(skS) @ j ==> Ex #r. RevealSkS() @ r & #r < #j)
+   & (All sid #i #j. ShortIDSetup(sid) @ i & K(sid) @ j ==> F)
    & (All conn cb #i #j. OuterTLSCreated(conn, cb, '1') @ i & K(cb) @ j ==> F)
    & (All conn cb #i #j. OuterTLSCreated(conn, cb, '0') @ i & K(cb) @ j ==> Ex #q. QuantumBreak(conn) @ q & #q < #j)"
 lemma Sanity_Executable_HLC9_And_HLX9:
