@@ -120,11 +120,12 @@ public class AetherTileService extends TileService {
     }
 
     private void openMainActivity(boolean autoConnect) {
-        Intent intent = new Intent(this, MainActivity.class);
+        // CL-01: Never pass auto-connect triggers to exported MainActivity; route Quick Tile
+        // auto-connect strictly through internal non-exported TileConnectActivity.
+        Intent intent = autoConnect
+                ? new Intent(this, TileConnectActivity.class)
+                : new Intent(this, MainActivity.class);
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-        if (autoConnect) {
-            intent.putExtra(MainActivity.EXTRA_AUTO_CONNECT, true);
-        }
         try {
             if (Build.VERSION.SDK_INT >= 34) {
                 Api34TileActivityHelper.startActivityAndCollapseCompat(this, intent, autoConnect ? 78 : 77);

@@ -896,14 +896,17 @@ func TestControlAPITelemetryAndNetType(t *testing.T) {
 }
 
 type fakeMailTunController struct {
-	mailMode atomic.Bool
+	mailMode     atomic.Bool
+	ipv6Disabled atomic.Bool
+	stopCalls    atomic.Int32
 }
 
-func (f *fakeMailTunController) Active() bool           { return false }
-func (f *fakeMailTunController) ResetDNSConn()          {}
-func (f *fakeMailTunController) SetMailMode(en bool)    { f.mailMode.Store(en) }
-func (f *fakeMailTunController) ResetNetwork()          {}
-func (f *fakeMailTunController) StopTun()               {}
+func (f *fakeMailTunController) Active() bool              { return false }
+func (f *fakeMailTunController) ResetDNSConn()             {}
+func (f *fakeMailTunController) SetMailMode(en bool)       { f.mailMode.Store(en) }
+func (f *fakeMailTunController) SetIPv6Disabled(dis bool)  { f.ipv6Disabled.Store(dis) }
+func (f *fakeMailTunController) ResetNetwork()             {}
+func (f *fakeMailTunController) StopTun()                  { f.stopCalls.Add(1) }
 
 func TestAndroidMailCarrierDNSTimeoutOuterDialerAndProbe(t *testing.T) {
 	// 1. Verify persistentDNSTunnel.SetTimeout dynamically switches to 18s mail budget.

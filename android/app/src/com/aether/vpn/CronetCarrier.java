@@ -201,7 +201,16 @@ public final class CronetCarrier {
             String nonce = req.optString("nonce", "");
             String host = req.optString("host", "").trim();
             String sni = req.optString("sni", "").trim();
+            String certPin = req.optString("cert_pin", "").trim();
             long ts = req.optLong("ts", 0L);
+
+            // CL-09: Fail closed whenever an explicit cert_pin is configured because Cronet HttpEngine
+            // bridge does not enforce arbitrary Reality SPKI pins.
+            if (!certPin.isEmpty()) {
+                sendBridgeErr(out, "cronet bridge does not support cert_pin (fail closed)");
+                client.close();
+                return;
+            }
 
             if (!url.startsWith("https://") || auth.isEmpty() || nonce.length() != 32 || ts <= 0) {
                 sendBridgeErr(out, "invalid cronet request parameters");
@@ -341,7 +350,14 @@ public final class CronetCarrier {
         final String[] failReason = new String[]{""};
         final Object unixOutLock = new Object();
         final Object writeLock = new Object();
+        final int writeBufSize = 16 * 1024;
+        final int writePoolSize = 10;
         final ArrayDeque<ByteBuffer> writeQueue = new ArrayDeque<>();
+        // CL-14: Pre-allocated reusable DirectByteBuffer pool eliminates per-packet off-heap allocation churn.
+        final ArrayDeque<ByteBuffer> bufferPool = new ArrayDeque<>(writePoolSize);
+        for (int i = 0; i < writePoolSize; i++) {
+            bufferPool.addLast(ByteBuffer.allocateDirect(writeBufSize));
+        }
         final boolean[] writeInFlight = new boolean[]{false};
         final boolean[] streamReady = new boolean[]{false};
         final BidirectionalStream[] streamHolder = new BidirectionalStream[1];
@@ -351,6 +367,7 @@ public final class CronetCarrier {
             headersLatch.countDown();
             synchronized (writeLock) {
                 writeQueue.clear();
+                bufferPool.clear();
                 writeLock.notifyAll();
             }
             BidirectionalStream s = streamHolder[0];
@@ -441,6 +458,10 @@ public final class CronetCarrier {
                 synchronized (writeLock) {
                     writeInFlight[0] = false;
                     if (!closed.get()) {
+                        if (buffer != null && buffer.isDirect() && buffer.capacity() == writeBufSize && bufferPool.size() < writePoolSize) {
+                            buffer.clear();
+                            bufferPool.addLast(buffer);
+                        }
                         pumpNextWriteLocked(stream);
                     }
                     writeLock.notifyAll();
@@ -513,15 +534,13 @@ public final class CronetCarrier {
         try {
             client.setSoTimeout(0);
 
-            byte[] buf = new byte[16 * 1024];
+            byte[] buf = new byte[writeBufSize];
             while (!closed.get()) {
                 int n = unixIn.read(buf);
                 if (n <= 0) break;
-                ByteBuffer bb = ByteBuffer.allocateDirect(n);
-                bb.put(buf, 0, n);
-                bb.flip();
+                ByteBuffer bb = null;
                 synchronized (writeLock) {
-                    while (!closed.get() && writeQueue.size() >= 8) {
+                    while (!closed.get() && (writeQueue.size() >= 8 || bufferPool.isEmpty())) {
                         try {
                             writeLock.wait(250);
                         } catch (InterruptedException e) {
@@ -529,6 +548,14 @@ public final class CronetCarrier {
                             break;
                         }
                     }
+                    if (closed.get()) break;
+                    bb = bufferPool.pollFirst();
+                }
+                if (bb == null) break;
+                bb.clear();
+                bb.put(buf, 0, n);
+                bb.flip();
+                synchronized (writeLock) {
                     if (closed.get()) break;
                     writeQueue.addLast(bb);
                     if (streamReady[0] && !writeInFlight[0]) {

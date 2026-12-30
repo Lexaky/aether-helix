@@ -122,12 +122,11 @@ $ClassFiles = Get-ChildItem -Recurse -Path "$BuildDir\classes" -Filter "*.class"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "[6/7] Packaging APK with classes.dex + arm64-v8a & armeabi-v7a libaether_core.so..."
-$PyPack = @"
-import zipfile, os
-base_apk = r'$BuildDir\base.apk'
-out_apk = r'$BuildDir\unsigned.apk'
-dex_path = r'$BuildDir\dex\classes.dex'
-libs_root = r'$AppDir\libs_jni'
+# CL-08: Pass filesystem paths strictly via sys.argv (never string-interpolated into Python source).
+$PyPack = @'
+import sys, zipfile, os
+
+base_apk, out_apk, dex_path, libs_root = sys.argv[1:5]
 
 with zipfile.ZipFile(base_apk, 'r') as zin, zipfile.ZipFile(out_apk, 'w') as zout:
     for item in zin.infolist():
@@ -147,39 +146,61 @@ with zipfile.ZipFile(base_apk, 'r') as zin, zipfile.ZipFile(out_apk, 'w') as zou
         with open(src, 'rb') as f:
             zout.writestr(zi, f.read())
 print('Packed unsigned.apk cleanly.')
-"@
-python -c $PyPack
+'@
+& python -c $PyPack "$BuildDir\base.apk" "$BuildDir\unsigned.apk" "$BuildDir\dex\classes.dex" "$AppDir\libs_jni"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "[7/7] Zipaligning and signing APK (v2+v3)..."
 & $Zipalign -f -p 4 "$BuildDir\unsigned.apk" "$BuildDir\aligned.apk"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-$Keystore = if ($env:AETHER_KEYSTORE_PATH) { $env:AETHER_KEYSTORE_PATH } else { Join-Path $Root "aether-release.jks" }
+# CL-08: Never use hardcoded signing passwords and never pass secrets on CLI argv.
+# Release builds fail closed unless AETHER_KEYSTORE_PATH and AETHER_KEYSTORE_PASS are provided.
+# Non-release builds use an ephemeral debug keystore inside $BuildDir with a random password.
 $KsAlias = if ($env:AETHER_KEY_ALIAS) { $env:AETHER_KEY_ALIAS } else { "aether" }
 $KsPass = $env:AETHER_KEYSTORE_PASS
 $KeyPass = if ($env:AETHER_KEY_PASS) { $env:AETHER_KEY_PASS } else { $KsPass }
 if ($Release) {
-    if (-not (Test-Path $Keystore)) {
-        throw "Release build aborted: keystore '$Keystore' not found (never auto-generate a release keystore; restore from offline backup)."
+    $Keystore = $env:AETHER_KEYSTORE_PATH
+    if (-not $Keystore -or -not (Test-Path $Keystore)) {
+        throw "Release build aborted: set AETHER_KEYSTORE_PATH to an existing release keystore (never auto-generate a release keystore)."
     }
     if (-not $KsPass) {
         throw "Release build aborted: set AETHER_KEYSTORE_PASS (and optionally AETHER_KEY_PASS) in environment."
     }
 } else {
-    if (-not $KsPass) { $KsPass = "aether2026" }
-    if (-not $KeyPass) { $KeyPass = $KsPass }
-    if (-not (Test-Path $Keystore)) {
-        & $Keytool -genkeypair -v -keystore $Keystore -storepass $KsPass -keypass $KeyPass `
-            -alias $KsAlias -keyalg RSA -keysize 2048 -validity 10000 `
-            -dname "CN=Aether Stealth, OU=Research, O=Aether, C=NL"
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    if ($env:AETHER_KEYSTORE_PATH) {
+        $Keystore = $env:AETHER_KEYSTORE_PATH
+        if (-not $KsPass) {
+            throw "Dev build aborted: AETHER_KEYSTORE_PATH is set, so AETHER_KEYSTORE_PASS must also be set in environment."
+        }
+    } else {
+        $Keystore = Join-Path $BuildDir "debug.jks"
+        if (-not $KsPass) {
+            $rngBytes = New-Object byte[] 24
+            [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($rngBytes)
+            $KsPass = [Convert]::ToBase64String($rngBytes)
+            $KeyPass = $KsPass
+        }
     }
 }
 
 $OutApk = Join-Path $DistDir "aether-android.apk"
-& $Apksigner sign --ks $Keystore --ks-pass "pass:$KsPass" --key-pass "pass:$KeyPass" --ks-key-alias $KsAlias --out $OutApk "$BuildDir\aligned.apk"
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$env:AETHER_TMP_KS_PASS = $KsPass
+$env:AETHER_TMP_KEY_PASS = $KeyPass
+try {
+    if (-not $Release -and -not (Test-Path $Keystore)) {
+        & $Keytool -genkeypair -v -keystore $Keystore -storepass:env AETHER_TMP_KS_PASS -keypass:env AETHER_TMP_KEY_PASS `
+            -alias $KsAlias -keyalg RSA -keysize 2048 -validity 365 `
+            -dname "CN=Aether Debug, OU=Dev, O=Aether, C=NL"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
+    & $Apksigner sign --ks $Keystore --ks-pass "env:AETHER_TMP_KS_PASS" --key-pass "env:AETHER_TMP_KEY_PASS" --ks-key-alias $KsAlias --out $OutApk "$BuildDir\aligned.apk"
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+} finally {
+    Remove-Item Env:AETHER_TMP_KS_PASS -ErrorAction SilentlyContinue
+    Remove-Item Env:AETHER_TMP_KEY_PASS -ErrorAction SilentlyContinue
+}
 
 Write-Host "=== Verifying APK Signature ==="
 & $Apksigner verify --verbose $OutApk

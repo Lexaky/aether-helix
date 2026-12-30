@@ -19,6 +19,7 @@
         android:icon="@drawable/ic_launcher"
         android:allowBackup="false"
         android:fullBackupContent="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:extractNativeLibs="true"
         android:theme="@android:style/Theme.Material.NoActionBar">
 
@@ -45,6 +46,13 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
         </activity>
+
+        <!-- CL-01: Non-exported internal trampoline invoked exclusively by AetherTileService -->
+        <activity
+            android:name=".TileConnectActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
         <!-- Dedicated persistent :vpn process with stopWithTask=false so VPN + libaether_core.so survive closing/swiping the app! -->
         <service

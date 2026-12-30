@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -11,6 +12,8 @@ import (
 
 	"proto-lab/pkg/aether/netutil"
 )
+
+var errOuterDNSBogonOnly = errors.New("outer dns returned only non-public/bogon addresses")
 
 const (
 	outerDNSCacheTTL   = 60 * time.Second
@@ -26,15 +29,24 @@ type cachedOuterIPs struct {
 // imap.mail.ru, or CDN XHTTP domains) without relying on /etc/resolv.conf, which does not exist
 // on Android under CGO_ENABLED=0.
 //
-// Resolution cascade:
-//  1. Active Android underlying Wi-Fi/LTE operator DNS servers (passed from LinkProperties.getDnsServers())
-//  2. IP-pinned encrypted Yandex DoT (77.88.8.8:853) + domestic UDP fallback (77.88.8.8:53)
-//  3. IP-pinned encrypted foreign DoH/DoT (for non-RU domains)
-//  4. Standard Go net.DefaultResolver fallback
+// Resolution cascade (CL-12 hardened):
+//   - Non-RU hostnames:
+//     1. IP-pinned encrypted foreign DoH/DoT FIRST (never leaks VPN hostname to plaintext ISP UDP/53
+//        or Yandex 77.88.8.8:53!)
+//     2. Underlying Android LinkProperties system DNS fallback (if encrypted DoH/DoT is blocked)
+//     3. Standard Go net.DefaultResolver fallback
+//   - Domestic RU hostnames (e.g. imap.yandex.ru):
+//     1. IP-pinned encrypted Yandex DoT (77.88.8.8:853) FIRST
+//     2. Underlying Android LinkProperties system DNS
+//     3. Domestic UDP fallback (77.88.8.8:53)
+//     4. Standard Go net.DefaultResolver fallback
+// All resolved IPs for non-localhost endpoints are filtered to reject loopback/RFC1918/bogon sinkholes.
 type androidOuterDialer struct {
-	mu        sync.RWMutex
-	systemDNS []string
-	cache     map[string]cachedOuterIPs
+	mu             sync.RWMutex
+	systemDNS      []string
+	cache          map[string]cachedOuterIPs
+	secureLookupFn func(ctx context.Context, host string, upstreams []netutil.SecureDNSUpstream) ([]netip.Addr, error)
+	udpLookupFn    func(ctx context.Context, host string, servers []string) []netip.Addr
 }
 
 func newAndroidOuterDialer() *androidOuterDialer {
@@ -127,6 +139,9 @@ func (d *androidOuterDialer) DialContext(ctx context.Context, network, addr stri
 	}
 
 	ips, rerr := d.resolveHost(ctx, cleanHost)
+	if errors.Is(rerr, errOuterDNSBogonOnly) {
+		return nil, fmt.Errorf("outer dial %s rejected: %w", addr, rerr)
+	}
 	if rerr != nil || len(ips) == 0 {
 		// Last-resort fallback to standard Go dialer (covers /etc/hosts or standard Linux environments).
 		return netutil.NewNoMPTCPDialer(12 * time.Second).DialContext(ctx, network, addr)
@@ -162,6 +177,42 @@ func (d *androidOuterDialer) DialContext(ctx context.Context, network, addr stri
 	return nil, lastErr
 }
 
+// filterPublicOuterIPs drops loopback, RFC1918, ULA, link-local, CGNAT, multicast, and bogon
+// responses returned by hijacked/captive-portal resolvers for public VPN endpoints (CL-12).
+func filterPublicOuterIPs(raw []netip.Addr) []netip.Addr {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]netip.Addr, 0, len(raw))
+	seen := make(map[netip.Addr]struct{}, len(raw))
+	for _, a := range raw {
+		a = a.Unmap()
+		if isBogonOrNonPublicAddr(a) {
+			continue
+		}
+		if _, dup := seen[a]; dup {
+			continue
+		}
+		seen[a] = struct{}{}
+		out = append(out, a)
+	}
+	return out
+}
+
+func (d *androidOuterDialer) resolveSecure(ctx context.Context, host string, upstreams []netutil.SecureDNSUpstream) ([]netip.Addr, error) {
+	if d.secureLookupFn != nil {
+		return d.secureLookupFn(ctx, host, upstreams)
+	}
+	return netutil.ResolveHostIPv4Secure(ctx, host, upstreams, nil)
+}
+
+func (d *androidOuterDialer) resolveUDP(ctx context.Context, host string, servers []string) []netip.Addr {
+	if d.udpLookupFn != nil {
+		return d.udpLookupFn(ctx, host, servers)
+	}
+	return resolveHostViaUDPServers(ctx, host, servers)
+}
+
 func (d *androidOuterDialer) resolveHost(ctx context.Context, host string) ([]netip.Addr, error) {
 	key := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
 	if key == "" {
@@ -180,37 +231,46 @@ func (d *androidOuterDialer) resolveHost(ctx context.Context, host string) ([]ne
 	}
 	d.mu.RUnlock()
 
-	var ips []netip.Addr
-	sysDNS := d.getSystemDNS()
-	if len(sysDNS) > 0 {
-		ips = resolveHostViaUDPServers(ctx, key, sysDNS)
+	var (
+		ips          []netip.Addr
+		sawBogonOnly bool
+	)
+	accept := func(raw []netip.Addr) bool {
+		if len(raw) == 0 {
+			return false
+		}
+		filtered := filterPublicOuterIPs(raw)
+		if len(filtered) > 0 {
+			ips = filtered
+			return true
+		}
+		sawBogonOnly = true
+		return false
 	}
 
-	if len(ips) == 0 {
-		if netutil.IsDomesticRUDomain(key) {
-			dctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			if res, err := netutil.ResolveHostIPv4Secure(dctx, key, netutil.DomesticSecureDNSUpstreams, nil); err == nil && len(res) > 0 {
-				ips = res
-			}
-			cancel()
-			if len(ips) == 0 {
-				ips = resolveHostViaUDPServers(ctx, key, defaultDirectDNSUpstreams)
-			}
-		} else {
-			fctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			if res, err := netutil.ResolveHostIPv4Secure(fctx, key, netutil.ForeignSecureDNSUpstreams, nil); err == nil && len(res) > 0 {
-				ips = res
-			}
-			cancel()
-			if len(ips) == 0 {
-				dctx, cancel2 := context.WithTimeout(ctx, 3*time.Second)
-				if res, err := netutil.ResolveHostIPv4Secure(dctx, key, netutil.DomesticSecureDNSUpstreams, nil); err == nil && len(res) > 0 {
-					ips = res
-				}
-				cancel2()
+	sysDNS := d.getSystemDNS()
+	if netutil.IsDomesticRUDomain(key) {
+		// Domestic RU hostnames (e.g. imap.yandex.ru): encrypted Yandex DoT first, then sysDNS/domestic UDP.
+		dctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		res, err := d.resolveSecure(dctx, key, netutil.DomesticSecureDNSUpstreams)
+		cancel()
+		if err != nil || !accept(res) {
+			if len(sysDNS) > 0 {
+				accept(d.resolveUDP(ctx, key, sysDNS))
 			}
 			if len(ips) == 0 {
-				ips = resolveHostViaUDPServers(ctx, key, defaultDirectDNSUpstreams)
+				accept(d.resolveUDP(ctx, key, defaultDirectDNSUpstreams))
+			}
+		}
+	} else {
+		// CL-12: Non-RU hostnames MUST query encrypted foreign DoH/DoT FIRST and NEVER fall back
+		// to Yandex plaintext UDP/53 (defaultDirectDNSUpstreams) or DomesticSecureDNSUpstreams.
+		fctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		res, err := d.resolveSecure(fctx, key, netutil.ForeignSecureDNSUpstreams)
+		cancel()
+		if err != nil || !accept(res) {
+			if len(sysDNS) > 0 {
+				accept(d.resolveUDP(ctx, key, sysDNS))
 			}
 		}
 	}
@@ -220,13 +280,14 @@ func (d *androidOuterDialer) resolveHost(ctx context.Context, host string) ([]ne
 		res, err := net.DefaultResolver.LookupNetIP(lctx, "ip", key)
 		cancel()
 		if err == nil && len(res) > 0 {
-			for _, a := range res {
-				ips = append(ips, a.Unmap())
-			}
+			accept(res)
 		}
 	}
 
 	if len(ips) == 0 {
+		if sawBogonOnly {
+			return nil, fmt.Errorf("android outer dns lookup %s: %w", key, errOuterDNSBogonOnly)
+		}
 		return nil, fmt.Errorf("android outer dns lookup %s failed", key)
 	}
 

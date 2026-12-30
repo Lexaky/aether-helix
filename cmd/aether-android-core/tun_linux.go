@@ -4,10 +4,12 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"fmt"
 	"net"
 	"net/netip"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -42,9 +44,11 @@ var (
 
 // trackedTun wraps a sing-tun Tun (and LinuxTUN when supported) so StopTun()
 // can deterministically wait for active read/write loops to unwind cleanly.
+// CL-14: mu synchronizes closing state with wg.Add(1) so Wait() can never race Add(1).
 type trackedTun struct {
 	tun.Tun
-	closing atomic.Bool
+	mu      sync.RWMutex
+	closing bool
 	wg      sync.WaitGroup
 }
 
@@ -53,26 +57,41 @@ type trackedLinuxTun struct {
 	linux tun.LinuxTUN
 }
 
-func (t *trackedTun) Read(p []byte) (int, error) {
-	if t.closing.Load() {
-		return 0, os.ErrClosed
+func (t *trackedTun) enterIO() bool {
+	t.mu.RLock()
+	if t.closing {
+		t.mu.RUnlock()
+		return false
 	}
 	t.wg.Add(1)
-	defer t.wg.Done()
+	t.mu.RUnlock()
+	return true
+}
+
+func (t *trackedTun) leaveIO() {
+	t.wg.Done()
+}
+
+func (t *trackedTun) Read(p []byte) (int, error) {
+	if !t.enterIO() {
+		return 0, os.ErrClosed
+	}
+	defer t.leaveIO()
 	return t.Tun.Read(p)
 }
 
 func (t *trackedTun) Write(p []byte) (int, error) {
-	if t.closing.Load() {
+	if !t.enterIO() {
 		return 0, os.ErrClosed
 	}
-	t.wg.Add(1)
-	defer t.wg.Done()
+	defer t.leaveIO()
 	return t.Tun.Write(p)
 }
 
 func (t *trackedTun) Close() error {
-	t.closing.Store(true)
+	t.mu.Lock()
+	t.closing = true
+	t.mu.Unlock()
 	return t.Tun.Close()
 }
 
@@ -95,20 +114,18 @@ func (t *trackedLinuxTun) TXChecksumOffload() bool {
 }
 
 func (t *trackedLinuxTun) BatchRead(buffers [][]byte, offset int, readN []int) (int, error) {
-	if t.closing.Load() {
+	if !t.enterIO() {
 		return 0, os.ErrClosed
 	}
-	t.wg.Add(1)
-	defer t.wg.Done()
+	defer t.leaveIO()
 	return t.linux.BatchRead(buffers, offset, readN)
 }
 
 func (t *trackedLinuxTun) BatchWrite(buffers [][]byte, offset int) (int, error) {
-	if t.closing.Load() {
+	if !t.enterIO() {
 		return 0, os.ErrClosed
 	}
-	t.wg.Add(1)
-	defer t.wg.Done()
+	defer t.leaveIO()
 	return t.linux.BatchWrite(buffers, offset)
 }
 
@@ -123,12 +140,16 @@ type tunManager struct {
 
 	// AUD-21: lifecycleMu serializes AttachFD, StopTun, ResetNetwork, and Close
 	// so concurrent attach/stop calls never race or leak file descriptors.
-	lifecycleMu sync.Mutex
-	stackCtx    context.Context
-	stackCancel context.CancelFunc
-	stack       tun.Stack
-	tunWrap     *trackedTun
-	active      atomic.Bool
+	lifecycleMu  sync.Mutex
+	stackCtx     context.Context
+	stackCancel  context.CancelFunc
+	stack        tun.Stack
+	tunWrap      *trackedTun
+	active       atomic.Bool
+	ipv6Disabled atomic.Bool
+
+	tokenMu  sync.RWMutex
+	apiToken string
 }
 
 func newTunManager(engine *core.ClientEngine) *tunManager {
@@ -143,6 +164,47 @@ func newTunManager(engine *core.ClientEngine) *tunManager {
 
 func (m *tunManager) Active() bool  { return m.active.Load() }
 func (m *tunManager) ResetDNSConn() { m.dnsPool.Reset() }
+
+// SetAPIToken sets the per-session secret required on aether_tun.sock alongside SCM_RIGHTS (CL-15).
+func (m *tunManager) SetAPIToken(token string) {
+	m.tokenMu.Lock()
+	m.apiToken = strings.TrimSpace(token)
+	m.tokenMu.Unlock()
+}
+
+func (m *tunManager) verifyTunControlToken(got []byte) bool {
+	m.tokenMu.RLock()
+	expected := m.apiToken
+	m.tokenMu.RUnlock()
+	if expected == "" {
+		return false
+	}
+	trimmed := strings.TrimSpace(string(got))
+	if len(trimmed) != len(expected) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(trimmed), []byte(expected)) == 1
+}
+
+// SetIPv6Disabled toggles DNS AAAA/HTTPS/SVCB suppression when Android IPv6 TUN setup fails (CL-10).
+func (m *tunManager) SetIPv6Disabled(disabled bool) {
+	if prev := m.ipv6Disabled.Swap(disabled); prev != disabled {
+		m.dns.Clear()
+	}
+}
+
+// verifyTunCharDevice verifies that an FD received over SCM_RIGHTS refers to a character device
+// (/dev/tun), rejecting arbitrary files, sockets, or pipes (CL-15).
+func verifyTunCharDevice(fd int) error {
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		return fmt.Errorf("fstat fd=%d: %w", fd, err)
+	}
+	if (st.Mode & syscall.S_IFMT) != syscall.S_IFCHR {
+		return fmt.Errorf("fd=%d is not a character device (mode=0%o)", fd, st.Mode)
+	}
+	return nil
+}
 
 // SetMailMode adjusts the TUN DNS multiplexer timeout for high-latency Mail-Drafts mode (18s)
 // vs standard low-latency TCP/UDP carriers (3s).
@@ -209,10 +271,10 @@ func (m *tunManager) handleUnixConn(uc *net.UnixConn) {
 		m.engine.Logf("[SEC] Rejected TUN SCM_RIGHTS peer: %v", err)
 		return
 	}
-	bufData := make([]byte, 16)
+	bufData := make([]byte, 256)
 	oob := make([]byte, syscall.CmsgSpace(4))
 	_ = uc.SetReadDeadline(time.Now().Add(5 * time.Second))
-	_, oobn, _, _, err := uc.ReadMsgUnix(bufData, oob)
+	n, oobn, _, _, err := uc.ReadMsgUnix(bufData, oob)
 	if err != nil {
 		return
 	}
@@ -236,6 +298,19 @@ func (m *tunManager) handleUnixConn(uc *net.UnixConn) {
 		_ = syscall.Close(extra)
 	}
 	fd := allFDs[0]
+	// CL-15: Require per-session AETHER_API_TOKEN alongside SCM_RIGHTS and verify S_IFCHR (/dev/tun).
+	if !m.verifyTunControlToken(bufData[:n]) {
+		_ = syscall.Close(fd)
+		m.engine.Logf("[SEC] Rejected TUN SCM_RIGHTS fd=%d: invalid session API token", fd)
+		_, _ = uc.Write([]byte{0})
+		return
+	}
+	if err := verifyTunCharDevice(fd); err != nil {
+		_ = syscall.Close(fd)
+		m.engine.Logf("[SEC] Rejected TUN SCM_RIGHTS: %v", err)
+		_, _ = uc.Write([]byte{0})
+		return
+	}
 	if err := m.AttachFD(fd); err != nil {
 		m.engine.Logf("TUN attach fd=%d failed: %v", fd, err)
 		_, _ = uc.Write([]byte{0})
@@ -490,6 +565,10 @@ func (h *aetherTunHandler) isDirectUDPTarget(dst core.UDPAddr) bool {
 		return false
 	}
 	if ap, ok := dst.AddrPort(); ok {
+		// CL-04: Never bypass QUIC (443) or STUN/TURN/WebRTC ports via split-tunnel direct UDP.
+		if isBlockedDirectUDPPort(ap.Port()) {
+			return false
+		}
 		ip := ap.Addr().Unmap()
 		if sr.IsForceProxyIP(ip) {
 			return false
@@ -498,6 +577,9 @@ func (h *aetherTunHandler) isDirectUDPTarget(dst core.UDPAddr) bool {
 			return true
 		}
 		return h.mgr.directIPs.Contains(ip)
+	}
+	if isBlockedDirectUDPPort(dst.Port) {
+		return false
 	}
 	return sr.MatchDomain(dst.Host) == core.RouteDirect
 }
@@ -541,6 +623,16 @@ func (m *tunManager) handleDNSPacket(query []byte, destination M.Socksaddr, writ
 	if parentCtx.Err() != nil {
 		return
 	}
+	ipv6Off := m.ipv6Disabled.Load()
+	// CL-10: When IPv6 TUN capture failed, return NODATA for AAAA / SVCB / HTTPS queries
+	// so apps never receive IPv6 addresses or ipv6hint records that would leak outside tun0.
+	if ipv6Off && (isDNSAAAAQuery(query) || isDNSSVCBOrHTTPSQuery(query)) {
+		if nodata := buildEmptyDNSNoErrorResponse(query); len(nodata) >= 12 {
+			_ = writePacketWithHeadroom(writer, nodata, destination)
+		}
+		return
+	}
+
 	sr := m.engine.SplitRouter()
 	splitOn := sr != nil && sr.Enabled()
 	wantDirect := false
@@ -552,12 +644,15 @@ func (m *tunManager) handleDNSPacket(query []byte, destination M.Socksaddr, writ
 		}
 	}
 
-	if cached, hit := m.dns.get(query); hit {
+	if cached, authDirect, hit := m.dns.getWithMeta(query); hit {
+		if ipv6Off {
+			cached = stripDNSIPv6Records(cached)
+		}
 		if splitOn {
 			if addrs, ttl := extractDNSAnswerIPs(cached); len(addrs) > 0 {
-				if wantDirect {
+				if wantDirect && authDirect {
 					m.directIPs.MarkDirect(addrs, ttl, sr)
-				} else {
+				} else if !wantDirect {
 					m.directIPs.Unmark(addrs)
 				}
 			}
@@ -570,10 +665,11 @@ func (m *tunManager) handleDNSPacket(query []byte, destination M.Socksaddr, writ
 		resp          []byte
 		err           error
 		usedDirectDNS bool
+		directDNSAuth bool
 	)
 	if wantDirect {
 		dctx, cancel := context.WithTimeout(parentCtx, 2500*time.Millisecond)
-		resp, err = directSecureDNSQuery(dctx, qname, query)
+		resp, directDNSAuth, err = directSecureDNSQueryAuth(dctx, qname, query)
 		cancel()
 		if err == nil && len(resp) >= 12 {
 			usedDirectDNS = true
@@ -588,10 +684,14 @@ func (m *tunManager) handleDNSPacket(query []byte, destination M.Socksaddr, writ
 			return
 		}
 	}
+	if ipv6Off {
+		resp = stripDNSIPv6Records(resp)
+	}
 	if splitOn {
 		if addrs, ttl := extractDNSAnswerIPs(resp); len(addrs) > 0 {
-			if wantDirect && usedDirectDNS {
-				// M-24 / F-16: ONLY mark IPs direct when resolved via domestic direct DNS (NEVER tunnel fallback!).
+			if wantDirect && usedDirectDNS && directDNSAuth {
+				// M-24 / F-16 / CL-04: ONLY mark IPs direct when resolved via authenticated encrypted
+				// direct DNS (NEVER on tunnel fallback or unauthenticated plaintext UDP/53!).
 				m.directIPs.MarkDirect(addrs, ttl, sr)
 			} else if !wantDirect {
 				m.directIPs.Unmark(addrs)
@@ -600,7 +700,7 @@ func (m *tunManager) handleDNSPacket(query []byte, destination M.Socksaddr, writ
 	}
 	// Do not cache tunnel-fallback answers for direct domains so direct DNS recovers cleanly without poisoning.
 	if !wantDirect || usedDirectDNS {
-		m.dns.put(query, resp)
+		m.dns.putWithMeta(query, resp, wantDirect && usedDirectDNS && directDNSAuth)
 	}
 	_ = writePacketWithHeadroom(writer, resp, destination)
 }

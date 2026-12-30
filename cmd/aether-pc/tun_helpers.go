@@ -105,6 +105,71 @@ var (
 		netip.MustParsePrefix("fc00::/7"),
 	}
 
+	// Verified domestic RU IP prefixes permitted for DNS-learned Split-Tunnel MarkDirect (CL-04).
+	// Prevents malicious .ru domains or spoofed DNS replies from poisoning directIPTable with
+	// arbitrary foreign IPs, WebRTC STUN/TURN servers, or bogon/private ranges.
+	domesticDirectPrefixes = []netip.Prefix{
+		// Yandex (AS13238)
+		netip.MustParsePrefix("5.255.192.0/18"),
+		netip.MustParsePrefix("37.9.64.0/18"),
+		netip.MustParsePrefix("37.140.128.0/18"),
+		netip.MustParsePrefix("77.88.0.0/18"),
+		netip.MustParsePrefix("87.250.224.0/19"),
+		netip.MustParsePrefix("93.158.128.0/18"),
+		netip.MustParsePrefix("95.108.128.0/17"),
+		netip.MustParsePrefix("141.8.128.0/18"),
+		netip.MustParsePrefix("178.154.128.0/17"),
+		netip.MustParsePrefix("213.180.192.0/19"),
+		netip.MustParsePrefix("2a02:6b8::/32"),
+		// VK / Mail.ru (AS47541 / AS47764)
+		netip.MustParsePrefix("79.137.128.0/17"),
+		netip.MustParsePrefix("87.240.128.0/18"),
+		netip.MustParsePrefix("94.100.176.0/20"),
+		netip.MustParsePrefix("95.163.0.0/16"),
+		netip.MustParsePrefix("95.213.0.0/16"),
+		netip.MustParsePrefix("128.140.168.0/21"),
+		netip.MustParsePrefix("185.16.148.0/22"),
+		netip.MustParsePrefix("195.211.20.0/22"),
+		netip.MustParsePrefix("217.20.144.0/20"),
+		netip.MustParsePrefix("217.69.128.0/20"),
+		netip.MustParsePrefix("2a00:1148::/32"),
+		netip.MustParsePrefix("2a00:bdc0::/32"),
+		// Sberbank / T-Bank / Alfa / VTB / NSPK
+		netip.MustParsePrefix("194.54.14.0/24"),
+		netip.MustParsePrefix("194.186.0.0/16"),
+		netip.MustParsePrefix("91.194.226.0/23"),
+		netip.MustParsePrefix("178.130.128.0/17"),
+		netip.MustParsePrefix("185.71.76.0/22"),
+		netip.MustParsePrefix("185.157.96.0/22"),
+		netip.MustParsePrefix("193.200.10.0/24"),
+		// Gosuslugi / Rostelecom / MSK-IX / RU Gov & Telecom
+		netip.MustParsePrefix("195.208.0.0/16"),
+		netip.MustParsePrefix("193.232.0.0/16"),
+		netip.MustParsePrefix("213.59.0.0/16"),
+		netip.MustParsePrefix("109.207.0.0/17"),
+		netip.MustParsePrefix("188.254.0.0/16"),
+		// Ozon / Wildberries / Avito / Selectel / Cloud.ru / Beget / Timeweb
+		netip.MustParsePrefix("185.73.192.0/22"),
+		netip.MustParsePrefix("185.119.56.0/22"),
+		netip.MustParsePrefix("185.89.12.0/22"),
+		netip.MustParsePrefix("185.177.92.0/22"),
+		netip.MustParsePrefix("188.93.56.0/21"),
+		netip.MustParsePrefix("91.226.136.0/22"),
+		netip.MustParsePrefix("92.53.96.0/19"),
+		netip.MustParsePrefix("5.101.152.0/21"),
+		netip.MustParsePrefix("5.188.0.0/16"),
+		netip.MustParsePrefix("45.130.212.0/22"),
+		netip.MustParsePrefix("46.17.40.0/21"),
+		netip.MustParsePrefix("81.177.0.0/16"),
+		netip.MustParsePrefix("89.111.128.0/18"),
+		netip.MustParsePrefix("90.156.128.0/17"),
+		netip.MustParsePrefix("176.192.0.0/15"),
+		netip.MustParsePrefix("178.248.232.0/21"),
+		netip.MustParsePrefix("195.161.0.0/16"),
+		netip.MustParsePrefix("212.193.0.0/16"),
+		netip.MustParsePrefix("217.107.0.0/16"),
+	}
+
 	errDNSReset       = errors.New("dns tunnel reset")
 	errDNSBadQuery    = errors.New("dns query malformed or too large")
 	errDNSBadResponse = errors.New("dns response invalid or TXID mismatch")
@@ -349,8 +414,62 @@ func decideTCPRoute(sr *core.SplitRouter, directIPs *directIPTable, dstAddr neti
 	return core.RouteProxy
 }
 
+// isBogonOrNonPublicAddr reports whether addr is non-public (loopback, RFC1918, ULA, CGNAT,
+// link-local, multicast, unspecified, or reserved) and must never enter DNS-learned directIPTable (CL-04).
+func isBogonOrNonPublicAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return true
+	}
+	a := addr.Unmap()
+	if a.IsLoopback() || a.IsPrivate() || a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() ||
+		a.IsMulticast() || a.IsUnspecified() || a.IsInterfaceLocalMulticast() {
+		return true
+	}
+	if a.Is4() {
+		b := a.As4()
+		if b[0] == 0 || (b[0] == 100 && b[1] >= 64 && b[1] <= 127) || (b[0] == 198 && (b[1] == 18 || b[1] == 19)) || b[0] >= 240 {
+			return true
+		}
+	}
+	return false
+}
+
+// isVerifiedDomesticDirectIP reports whether addr belongs to verified domestic RU prefixes
+// (or an explicit user-configured public direct CIDR), blocking foreign/STUN/WebRTC poisoning (CL-04).
+func isVerifiedDomesticDirectIP(addr netip.Addr, router *core.SplitRouter) bool {
+	a := addr.Unmap()
+	if isBogonOrNonPublicAddr(a) {
+		return false
+	}
+	if router != nil && router.IsForceProxyIP(a) {
+		return false
+	}
+	if router != nil && router.MatchIP(a) == core.RouteDirect {
+		return true
+	}
+	for _, pfx := range domesticDirectPrefixes {
+		if pfx.Contains(a) {
+			return true
+		}
+	}
+	return false
+}
+
+// isBlockedDirectUDPPort rejects QUIC (443) and common STUN/TURN/WebRTC ports from bypassing
+// the VPN via DNS-learned directIPTable entries (CL-04).
+func isBlockedDirectUDPPort(port uint16) bool {
+	if port == 443 || port == 3478 || port == 3479 || port == 5349 {
+		return true
+	}
+	return port >= 19302 && port <= 19309
+}
+
 // decideUDPRoute evaluates Split Tunneling for a non-443/non-53 UDP destination.
 func decideUDPRoute(sr *core.SplitRouter, directIPs *directIPTable, dstAddr netip.Addr) core.RouteAction {
+	return decideUDPRoutePort(sr, directIPs, dstAddr, 0)
+}
+
+func decideUDPRoutePort(sr *core.SplitRouter, directIPs *directIPTable, dstAddr netip.Addr, dstPort uint16) core.RouteAction {
 	if sr == nil || !sr.Enabled() || !dstAddr.IsValid() {
 		return core.RouteProxy
 	}
@@ -361,6 +480,9 @@ func decideUDPRoute(sr *core.SplitRouter, directIPs *directIPTable, dstAddr neti
 	if sr.MatchIP(dstAddr) == core.RouteDirect {
 		return core.RouteDirect
 	}
+	if isBlockedDirectUDPPort(dstPort) {
+		return core.RouteProxy
+	}
 	if directIPs != nil && directIPs.Contains(dstAddr) {
 		return core.RouteDirect
 	}
@@ -370,8 +492,9 @@ func decideUDPRoute(sr *core.SplitRouter, directIPs *directIPTable, dstAddr neti
 // ---- DNS Cache & Wire Parsers ----
 
 type dnsCacheEntry struct {
-	resp      []byte
-	expiresAt time.Time
+	resp       []byte
+	expiresAt  time.Time
+	authDirect bool // true only when resolved via authenticated encrypted direct DoT/DoH (CL-04)
 }
 
 type dnsCache struct {
@@ -524,23 +647,32 @@ func parseDNSMinTTL(resp []byte) (time.Duration, bool) {
 }
 
 func (c *dnsCache) get(query []byte) ([]byte, bool) {
+	resp, _, hit := c.getWithMeta(query)
+	return resp, hit
+}
+
+func (c *dnsCache) getWithMeta(query []byte) ([]byte, bool, bool) {
 	k := dnsCacheKey(query)
 	if k == "" {
-		return nil, false
+		return nil, false, false
 	}
 	now := c.now()
 	c.mu.RLock()
 	ent, ok := c.entries[k]
 	c.mu.RUnlock()
 	if !ok || now.After(ent.expiresAt) || len(ent.resp) < 12 {
-		return nil, false
+		return nil, false, false
 	}
 	out := append([]byte(nil), ent.resp...)
 	out[0], out[1] = query[0], query[1]
-	return out, true
+	return out, ent.authDirect, true
 }
 
 func (c *dnsCache) put(query, resp []byte) {
+	c.putWithMeta(query, resp, false)
+}
+
+func (c *dnsCache) putWithMeta(query, resp []byte, authDirect bool) {
 	k := dnsCacheKey(query)
 	if k == "" {
 		return
@@ -567,8 +699,9 @@ func (c *dnsCache) put(query, resp []byte) {
 		}
 	}
 	c.entries[k] = dnsCacheEntry{
-		resp:      append([]byte(nil), resp...),
-		expiresAt: now.Add(ttl),
+		resp:       append([]byte(nil), resp...),
+		expiresAt:  now.Add(ttl),
+		authDirect: authDirect,
 	}
 	c.mu.Unlock()
 }
@@ -804,8 +937,69 @@ func expandDNSName(msg []byte, off int) ([]byte, int, bool) {
 	return nil, 0, false
 }
 
-// stripDNSAAAARecords removes all IN/AAAA (type 28) resource records from a DNS response
-// without corrupting compression pointers. Returns (resp, false) untouched if no AAAA records exist.
+// isDNSSVCBOrHTTPSQuery reports whether query is an IN/SVCB (64) or IN/HTTPS (65) question (CL-13).
+func isDNSSVCBOrHTTPSQuery(query []byte) bool {
+	if len(query) < 12 || query[2]&0x80 != 0 {
+		return false
+	}
+	if binary.BigEndian.Uint16(query[4:6]) == 0 {
+		return false
+	}
+	off, ok := skipDNSName(query, 12)
+	if !ok || off+4 > len(query) {
+		return false
+	}
+	qtype := binary.BigEndian.Uint16(query[off : off+2])
+	qclass := binary.BigEndian.Uint16(query[off+2 : off+4])
+	return (qtype == 64 || qtype == 65) && qclass == 1
+}
+
+// stripSVCBIPv6Hint parses RFC 9460 SVCB (64) / HTTPS (65) RDATA and removes SvcParamKey 6 (ipv6hint)
+// while preserving other parameters (alpn, ipv4hint, ech, etc.). Returns ok=false if RDATA is malformed (CL-13).
+func stripSVCBIPv6Hint(msg []byte, rdataOff, rdLen int) (newRData []byte, stripped bool, ok bool) {
+	end := rdataOff + rdLen
+	if rdataOff < 0 || rdLen < 3 || end > len(msg) {
+		return nil, false, false
+	}
+	priority := binary.BigEndian.Uint16(msg[rdataOff : rdataOff+2])
+	targetName, nextOff, tok := expandDNSName(msg, rdataOff+2)
+	if !tok || nextOff > end {
+		return nil, false, false
+	}
+	out := make([]byte, 0, rdLen)
+	out = append(out, msg[rdataOff:rdataOff+2]...)
+	out = append(out, targetName...)
+	if priority == 0 {
+		// AliasMode carries no SvcParams.
+		return out, false, true
+	}
+	off := nextOff
+	for off < end {
+		if off+4 > end {
+			return nil, false, false
+		}
+		paramKey := binary.BigEndian.Uint16(msg[off : off+2])
+		paramLen := int(binary.BigEndian.Uint16(msg[off+2 : off+4]))
+		off += 4
+		if off+paramLen > end {
+			return nil, false, false
+		}
+		if paramKey == 6 { // RFC 9460 SvcParamKey 6 = ipv6hint
+			stripped = true
+			off += paramLen
+			continue
+		}
+		out = binary.BigEndian.AppendUint16(out, paramKey)
+		out = binary.BigEndian.AppendUint16(out, uint16(paramLen))
+		out = append(out, msg[off:off+paramLen]...)
+		off += paramLen
+	}
+	return out, stripped, true
+}
+
+// stripDNSAAAARecords removes all IN/AAAA (type 28) resource records AND strips SvcParamKey 6 (ipv6hint)
+// from IN/SVCB (type 64) and IN/HTTPS (type 65) resource records without corrupting compression pointers (CL-13).
+// Returns (resp, false) untouched if no AAAA or ipv6hint records exist.
 func stripDNSAAAARecords(resp []byte) ([]byte, bool) {
 	if len(resp) < 12 || resp[2]&0x80 == 0 {
 		return resp, false
@@ -826,8 +1020,8 @@ func stripDNSAAAARecords(resp []byte) ([]byte, bool) {
 	}
 	qEnd := off
 
-	// First pass: check whether any Answer, Authority, or Additional RR is IN/AAAA.
-	hasAAAA := false
+	// First pass: check whether any Answer, Authority, or Additional RR is IN/AAAA or SVCB/HTTPS with ipv6hint.
+	hasIPv6Leak := false
 	scanOff := qEnd
 	totalRRs := anCount + nsCount + arCount
 	for i := 0; i < totalRRs; i++ {
@@ -843,18 +1037,27 @@ func stripDNSAAAARecords(resp []byte) ([]byte, bool) {
 		if scanOff+rdLen > len(resp) {
 			break
 		}
-		if rrType == 28 && rrClass == 1 {
-			hasAAAA = true
-			break
+		if rrClass == 1 {
+			if rrType == 28 {
+				hasIPv6Leak = true
+				break
+			}
+			if rrType == 64 || rrType == 65 {
+				_, stripped, valid := stripSVCBIPv6Hint(resp, scanOff, rdLen)
+				if stripped || !valid {
+					hasIPv6Leak = true
+					break
+				}
+			}
 		}
 		scanOff += rdLen
 	}
-	if !hasAAAA {
+	if !hasIPv6Leak {
 		return resp, false
 	}
 
-	// Second pass: rebuild header + Question + non-AAAA Answer RRs with decompressed names
-	// so removing AAAA records can never invalidate DNS compression pointers.
+	// Second pass: rebuild header + Question + sanitized Answer RRs with decompressed names
+	// so removing AAAA/ipv6hint records can never invalidate DNS compression pointers.
 	out := make([]byte, 0, len(resp))
 	out = append(out, resp[:qEnd]...)
 	rrOff := qEnd
@@ -880,6 +1083,16 @@ func stripDNSAAAARecords(resp []byte) ([]byte, bool) {
 
 		var rdata []byte
 		switch rrType {
+		case 64, 65: // SVCB, HTTPS — strip SvcParamKey 6 (ipv6hint), drop if malformed (CL-13)
+			if rrClass == 1 {
+				cleaned, _, valid := stripSVCBIPv6Hint(resp, rdataOff, rdLen)
+				if !valid {
+					continue
+				}
+				rdata = cleaned
+			} else {
+				rdata = resp[rdataOff : rdataOff+rdLen]
+			}
 		case 2, 5, 12: // NS, CNAME, PTR
 			exp, _, ok := expandDNSName(resp, rdataOff)
 			if !ok {
@@ -995,10 +1208,7 @@ func (t *directIPTable) MarkDirect(addrs []netip.Addr, ttl time.Duration, router
 	}
 	for _, a := range addrs {
 		a = a.Unmap()
-		if !a.IsValid() {
-			continue
-		}
-		if router != nil && router.IsForceProxyIP(a) {
+		if !isVerifiedDomesticDirectIP(a, router) {
 			continue
 		}
 		t.entries[a] = exp
@@ -1045,13 +1255,33 @@ func directSecureDNSQueryWithDialer(
 	query []byte,
 	dialFn func(ctx context.Context, network, addr string) (net.Conn, error),
 ) ([]byte, error) {
+	resp, _, err := directSecureDNSQueryWithPolicy(ctx, qname, query, dialFn, true)
+	return resp, err
+}
+
+// directSecureDNSQueryWithPolicy resolves Split-Tunnel direct domains and explicitly reports
+// whether the response came from authenticated encrypted DoT/DoH (authenticated=true) vs
+// unauthenticated plaintext UDP/53 fallback (authenticated=false, completely disabled when
+// allowPlaintextFallback=false under StrictMode, CL-02 / CL-04).
+func directSecureDNSQueryWithPolicy(
+	ctx context.Context,
+	qname string,
+	query []byte,
+	dialFn func(ctx context.Context, network, addr string) (net.Conn, error),
+	allowPlaintextFallback bool,
+) (resp []byte, authenticated bool, err error) {
 	if netutil.IsDomesticRUDomain(qname) {
 		if resp, err := netutil.QueryWireSecureDNS(ctx, query, netutil.DomesticSecureDNSUpstreams, dialFn); err == nil {
-			return resp, nil
+			return resp, true, nil
 		}
-		return directUDPDNSQueryWithDialer(ctx, query, defaultDirectDNSUpstreams, dialFn)
+		if !allowPlaintextFallback {
+			return nil, false, errors.New("strict mode: plaintext UDP/53 DNS fallback disabled")
+		}
+		resp, err := directUDPDNSQueryWithDialer(ctx, query, defaultDirectDNSUpstreams, dialFn)
+		return resp, false, err
 	}
-	return netutil.QueryWireSecureDNS(ctx, query, netutil.ForeignSecureDNSUpstreams, dialFn)
+	resp, err = netutil.QueryWireSecureDNS(ctx, query, netutil.ForeignSecureDNSUpstreams, dialFn)
+	return resp, err == nil, err
 }
 
 // directUDPDNSQueryWithDialer performs a direct UDP DNS query using dialFn (which on Windows

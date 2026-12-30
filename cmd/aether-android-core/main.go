@@ -16,6 +16,9 @@ import (
 )
 
 func main() {
+	// CL-15: Restrict default file/socket creation mask before starting any goroutine or listener.
+	applyPrivateUmask()
+
 	// Android Optimization: bound Go heap to 48 MiB to prevent Android LMK kills and smooth GC pauses!
 	debug.SetMemoryLimit(48 << 20)
 	debug.SetGCPercent(100)
@@ -36,6 +39,8 @@ func main() {
 		log.Fatal("[SEC] -api-sock is required (TCP loopback control API is permanently disabled)")
 	}
 	apiToken := strings.TrimSpace(os.Getenv("AETHER_API_TOKEN"))
+	// CL-15: Immediately scrub session token from process environment after reading.
+	_ = os.Unsetenv("AETHER_API_TOKEN")
 	if len(apiToken) < 16 {
 		log.Fatal("[SEC] AETHER_API_TOKEN env var (>=16 chars) is required")
 	}
@@ -61,6 +66,7 @@ func main() {
 		}
 	}
 	tunMgr := newTunManager(engine)
+	tunMgr.SetAPIToken(apiToken)
 	if strings.TrimSpace(*tunSock) != "" {
 		if err := tunMgr.StartListener(*tunSock); err != nil {
 			log.Printf("[WARN] tun-sock listener failed (%s): %v", *tunSock, err)
