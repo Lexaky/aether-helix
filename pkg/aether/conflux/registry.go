@@ -8,14 +8,21 @@ import (
 	"io"
 	"net"
 	"proto-lab/pkg/aether/helix_crypto"
+	"proto-lab/pkg/aether/reality"
 	"proto-lab/pkg/fep"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // =============================================================================
 // SERVER REGISTRY (Idle Session/Leg Eviction + Clean Close() — AUD-14 & AUD-20!)
 // =============================================================================
+
+type preHsEntry struct {
+	uid     [8]byte
+	hasUser bool
+}
 
 type ServerRegistry struct {
 	psk            string
@@ -26,19 +33,70 @@ type ServerRegistry struct {
 	idleTimeout    time.Duration
 	zeroLegTimeout time.Duration
 
-	mu              sync.Mutex
-	sessions        map[[16]byte]*Session
-	onUserAcquire   func([8]byte) bool
-	onUserRelease   func([8]byte)
-	onSessionMaster func(sess *Session, master [32]byte)
-	onSessionClose  func(sid [16]byte)
-	gcResetCh       chan struct{} // MEM-P2-3: wakes gcLoop immediately on SetIdleTimeouts()
-	closed          chan struct{}
-	closeOnce       sync.Once
+	mu                         sync.Mutex
+	sessions                   map[[16]byte]*Session
+	onUserAcquire              func([8]byte) bool
+	onUserRelease              func([8]byte)
+	onUserValidate             func([8]byte) bool
+	onSessionMaster            func(sess *Session, master [32]byte)
+	onSessionMasterWithCarrier func(sess *Session, master [32]byte, carrierName string)
+	onSessionClose             func(sid [16]byte)
+
+	// XV-NC-01 & CF-15: Bounded pre-handshake tracking, deadlines, and default per-user session ceiling.
+	preHandshakeTimeout     time.Duration
+	preHandshakeMailTimeout time.Duration
+	maxPreHandshakeGlobal   int
+	maxPreHandshakePerUser  int
+	maxSessionsPerUser      int
+	preHsGlobal             int
+	preHsByUser             map[[8]byte]int
+	preHsConns              map[io.Closer]preHsEntry
+
+	gcResetCh chan struct{} // MEM-P2-3: wakes gcLoop immediately on SetIdleTimeouts()
+	closed    chan struct{}
+	closeOnce sync.Once
 }
 
 type authenticatedUserProvider interface {
 	AuthenticatedUser() (userID [8]byte, userSecret string, ok bool)
+}
+
+func isBridgeRelayTransport(raw any) bool {
+	if reality.IsBridgeRelayConn(raw) {
+		return true
+	}
+	cur := raw
+	for i := 0; i < 8 && cur != nil; i++ {
+		if b, ok := cur.(interface{ IsBridgeRelay() bool }); ok && b.IsBridgeRelay() {
+			return true
+		}
+		if u, ok := cur.(interface{ Unwrap() io.ReadWriteCloser }); ok {
+			next := u.Unwrap()
+			if next == cur {
+				break
+			}
+			cur = next
+			continue
+		}
+		if u, ok := cur.(interface{ NetConn() net.Conn }); ok {
+			next := u.NetConn()
+			if next == cur {
+				break
+			}
+			cur = next
+			continue
+		}
+		if u, ok := cur.(interface{ UnderlyingConn() net.Conn }); ok {
+			next := u.UnderlyingConn()
+			if next == cur {
+				break
+			}
+			cur = next
+			continue
+		}
+		break
+	}
+	return false
 }
 
 func extractAuthenticatedUser(raw any) ([8]byte, string, bool) {
@@ -48,6 +106,14 @@ func extractAuthenticatedUser(raw any) ([8]byte, string, bool) {
 			if uid, sec, valid := a.AuthenticatedUser(); valid {
 				return uid, sec, true
 			}
+		}
+		if u, ok := cur.(interface{ Unwrap() io.ReadWriteCloser }); ok {
+			next := u.Unwrap()
+			if next == cur {
+				break
+			}
+			cur = next
+			continue
 		}
 		if u, ok := cur.(interface{ NetConn() net.Conn }); ok {
 			next := u.NetConn()
@@ -78,6 +144,14 @@ func (r *ServerRegistry) SetUserCallbacks(acquire func([8]byte) bool, release fu
 	r.mu.Unlock()
 }
 
+// SetUserValidator configures a live active-status validator invoked on secondary 1-RTT attaches,
+// 0-RTT resumes, pre-handshake admissions, and R4-wire user auth (XV-CP-02).
+func (r *ServerRegistry) SetUserValidator(fn func([8]byte) bool) {
+	r.mu.Lock()
+	r.onUserValidate = fn
+	r.mu.Unlock()
+}
+
 // SetSessionLifecycleHooks configures optional hooks fired when a session establishes/rotates its
 // SessionMaster and when a session closes (used by Phase C UDP-Sidecar token binding).
 func (r *ServerRegistry) SetSessionLifecycleHooks(onMaster func(*Session, [32]byte), onClose func([16]byte)) {
@@ -87,7 +161,131 @@ func (r *ServerRegistry) SetSessionLifecycleHooks(onMaster func(*Session, [32]by
 	r.mu.Unlock()
 }
 
-// KickUser immediately disconnects and evicts all active Conflux sessions belonging to userID.
+// SetOnSessionMasterWithCarrier configures an optional carrier-aware SessionMaster callback
+// invoked after registerLeg (so ActiveCarrier/HasCarrier and carrierName are populated) (XV-NC-04).
+func (r *ServerRegistry) SetOnSessionMasterWithCarrier(fn func(sess *Session, master [32]byte, carrierName string)) {
+	r.mu.Lock()
+	r.onSessionMasterWithCarrier = fn
+	r.mu.Unlock()
+}
+
+// SetPreHandshakeTimeouts overrides pre-handshake deadlines (defaults: 15s TCP/H2/XHTTP, 30s mail) (XV-NC-01).
+func (r *ServerRegistry) SetPreHandshakeTimeouts(normal, mail time.Duration) {
+	r.mu.Lock()
+	if normal > 0 {
+		r.preHandshakeTimeout = normal
+	}
+	if mail > 0 {
+		r.preHandshakeMailTimeout = mail
+	}
+	r.mu.Unlock()
+}
+
+// SetPreHandshakeLimits overrides global and per-user concurrent pre-handshake limits (defaults: 512, 16) (XV-NC-01).
+func (r *ServerRegistry) SetPreHandshakeLimits(global, perUser int) {
+	r.mu.Lock()
+	if global > 0 {
+		r.maxPreHandshakeGlobal = global
+	}
+	if perUser > 0 {
+		r.maxPreHandshakePerUser = perUser
+	}
+	r.mu.Unlock()
+}
+
+// SetMaxSessionsPerUser configures the default per-user active session cap (default 32; <=0 disables) (CF-15).
+func (r *ServerRegistry) SetMaxSessionsPerUser(maxPerUser int) {
+	r.mu.Lock()
+	r.maxSessionsPerUser = maxPerUser
+	r.mu.Unlock()
+}
+
+func (r *ServerRegistry) fireSessionMaster(sess *Session, master [32]byte, carrierName string) {
+	if sess == nil || master == ([32]byte{}) {
+		return
+	}
+	r.mu.Lock()
+	onMasterFn := r.onSessionMaster
+	onMasterCarrierFn := r.onSessionMasterWithCarrier
+	r.mu.Unlock()
+	if onMasterFn != nil {
+		onMasterFn(sess, master)
+	}
+	if onMasterCarrierFn != nil {
+		onMasterCarrierFn(sess, master, carrierName)
+	}
+}
+
+func (r *ServerRegistry) acquirePreHandshake(raw io.Closer, uid [8]byte, hasUser bool, carrierName string) (time.Duration, error) {
+	r.mu.Lock()
+	select {
+	case <-r.closed:
+		r.mu.Unlock()
+		return 0, io.ErrClosedPipe
+	default:
+	}
+	if hasUser && r.onUserValidate != nil && !r.onUserValidate(uid) {
+		r.mu.Unlock()
+		return 0, fmt.Errorf("conflux pre-handshake rejected: user inactive")
+	}
+	if r.maxPreHandshakeGlobal > 0 && r.preHsGlobal >= r.maxPreHandshakeGlobal {
+		r.mu.Unlock()
+		return 0, fmt.Errorf("conflux pre-handshake global limit (%d) reached", r.maxPreHandshakeGlobal)
+	}
+	if hasUser && r.maxPreHandshakePerUser > 0 && r.preHsByUser[uid] >= r.maxPreHandshakePerUser {
+		r.mu.Unlock()
+		return 0, fmt.Errorf("conflux pre-handshake per-user limit (%d) reached", r.maxPreHandshakePerUser)
+	}
+	r.preHsGlobal++
+	if hasUser {
+		r.preHsByUser[uid]++
+	}
+	r.preHsConns[raw] = preHsEntry{uid: uid, hasUser: hasUser}
+	hsTimeout := r.preHandshakeTimeout
+	if isHighLatencyMailCarrier(carrierName) {
+		hsTimeout = r.preHandshakeMailTimeout
+	}
+	r.mu.Unlock()
+	return hsTimeout, nil
+}
+
+func (r *ServerRegistry) releasePreHandshake(raw io.Closer) {
+	r.mu.Lock()
+	if ent, ok := r.preHsConns[raw]; ok {
+		delete(r.preHsConns, raw)
+		r.preHsGlobal--
+		if r.preHsGlobal < 0 {
+			r.preHsGlobal = 0
+		}
+		if ent.hasUser {
+			if n := r.preHsByUser[ent.uid] - 1; n <= 0 {
+				delete(r.preHsByUser, ent.uid)
+			} else {
+				r.preHsByUser[ent.uid] = n
+			}
+		}
+	}
+	r.mu.Unlock()
+}
+
+func (r *ServerRegistry) cleanupOrphanSession(sid [16]byte, sess *Session) {
+	if sess == nil || sess.ActiveLegCount() > 0 {
+		return
+	}
+	r.mu.Lock()
+	if cur, ok := r.sessions[sid]; ok && cur == sess && cur.ActiveLegCount() == 0 {
+		delete(r.sessions, sid)
+	} else {
+		sess = nil
+	}
+	r.mu.Unlock()
+	if sess != nil {
+		_ = sess.Close()
+	}
+}
+
+// KickUser immediately disconnects and evicts all active Conflux sessions AND stalled
+// pre-handshake carrier streams belonging to userID (XV-NC-01).
 func (r *ServerRegistry) KickUser(userID [8]byte) int {
 	if r == nil || userID == ([8]byte{}) {
 		return 0
@@ -100,11 +298,26 @@ func (r *ServerRegistry) KickUser(userID [8]byte) int {
 			delete(r.sessions, id)
 		}
 	}
+	var preVictims []io.Closer
+	for c, ent := range r.preHsConns {
+		if ent.hasUser && ent.uid == userID {
+			preVictims = append(preVictims, c)
+			delete(r.preHsConns, c)
+			r.preHsGlobal--
+			if r.preHsGlobal < 0 {
+				r.preHsGlobal = 0
+			}
+		}
+	}
+	delete(r.preHsByUser, userID)
 	r.mu.Unlock()
 	for _, s := range victims {
 		_ = s.Close()
 	}
-	return len(victims)
+	for _, c := range preVictims {
+		_ = c.Close()
+	}
+	return len(victims) + len(preVictims)
 }
 
 // UserSessionCount returns the number of active Conflux sessions currently owned by userID.
@@ -142,22 +355,29 @@ func NewServerRegistryWithConfig(psk string, opts helix_crypto.Options, cfg Sess
 		opts.StealthProfile = cfg.StealthProfile
 	}
 	reg := &ServerRegistry{
-		psk:            psk,
-		rc:             fep.NewReplayCache(),
-		opts:           opts,
-		cfg:            cfg,
-		onStream:       onStream,
-		idleTimeout:    defaultServerIdleTimeout,
-		zeroLegTimeout: defaultServerZeroLegTimeout,
-		sessions:       make(map[[16]byte]*Session),
-		gcResetCh:      make(chan struct{}, 1),
-		closed:         make(chan struct{}),
+		psk:                     psk,
+		rc:                      fep.NewReplayCache(),
+		opts:                    opts,
+		cfg:                     cfg,
+		onStream:                onStream,
+		idleTimeout:             defaultServerIdleTimeout,
+		zeroLegTimeout:          defaultServerZeroLegTimeout,
+		sessions:                make(map[[16]byte]*Session),
+		preHandshakeTimeout:     defaultPreHandshakeTimeout,
+		preHandshakeMailTimeout: defaultPreHandshakeMailTimeout,
+		maxPreHandshakeGlobal:   maxPreHandshakeGlobal,
+		maxPreHandshakePerUser:  maxPreHandshakePerUser,
+		maxSessionsPerUser:      defaultMaxSessionsPerUser,
+		preHsByUser:             make(map[[8]byte]int),
+		preHsConns:              make(map[io.Closer]preHsEntry),
+		gcResetCh:               make(chan struct{}, 1),
+		closed:                  make(chan struct{}),
 	}
 	go reg.gcLoop()
 	return reg
 }
 
-// Close stops gcLoop and cleanly closes all active sessions in the registry (AUD-14 & AUD-20!).
+// Close stops gcLoop and cleanly closes all active sessions and in-flight pre-handshake streams (AUD-14, AUD-20, XV-NC-01).
 func (r *ServerRegistry) Close() error {
 	r.closeOnce.Do(func() {
 		close(r.closed)
@@ -167,9 +387,19 @@ func (r *ServerRegistry) Close() error {
 			all = append(all, s)
 			delete(r.sessions, id)
 		}
+		preAll := make([]io.Closer, 0, len(r.preHsConns))
+		for c := range r.preHsConns {
+			preAll = append(preAll, c)
+			delete(r.preHsConns, c)
+		}
+		clear(r.preHsByUser)
+		r.preHsGlobal = 0
 		r.mu.Unlock()
 		for _, s := range all {
 			_ = s.Close()
+		}
+		for _, c := range preAll {
+			_ = c.Close()
 		}
 	})
 	return nil
@@ -323,6 +553,7 @@ func (r *ServerRegistry) verifyAndAttachSession(
 	}
 	sess, exists := r.sessions[sid]
 	if exists {
+		validateFn := r.onUserValidate
 		r.mu.Unlock()
 		if sess.IsClosed() {
 			return nil, true, io.ErrClosedPipe
@@ -330,6 +561,10 @@ func (r *ServerRegistry) verifyAndAttachSession(
 		// v8.0 Phase A: Enforce strict cross-user session isolation on secondary leg attach!
 		if sess.hasUser != hasUser || (hasUser && sess.userID != uid) {
 			return nil, true, fmt.Errorf("conflux secondary leg cross-user attach rejected")
+		}
+		// XV-CP-02: Re-verify live user active status before attaching a new leg to an existing session.
+		if hasUser && validateFn != nil && !validateFn(uid) {
+			return nil, true, fmt.Errorf("conflux secondary leg rejected: user inactive")
 		}
 		// M-19 (OC-04): Secondary leg attach MUST prove knowledge of existing session's SessionMaster
 		// in constant time! Rejects bearer-SID hijacking even by an attacker holding the shared PSK.
@@ -368,15 +603,13 @@ func (r *ServerRegistry) verifyAndAttachSession(
 		return nil, false, ErrSessionExpired
 	}
 
+	if hasUser && r.onUserValidate != nil && !r.onUserValidate(uid) {
+		r.mu.Unlock()
+		return nil, false, fmt.Errorf("conflux session rejected: user inactive")
+	}
+
 	if len(r.sessions) >= maxRegistrySessions {
 		evicted = r.evictIdleLocked(time.Now().Unix())
-	}
-	// v8.1.1: If the client explicitly set attachV2FlagAuth (proving it expects an EXISTING session,
-	// i.e., Leg 2+ after a temporary drop or server restart/eviction), NEVER silently create a brand-new
-	// session at rxNext=1! Signal ErrSessionExpired so the client immediately auto-resets to a clean session.
-	if hasAuth {
-		r.mu.Unlock()
-		return nil, false, ErrSessionExpired
 	}
 
 	if len(r.sessions) >= maxRegistrySessions {
@@ -385,6 +618,29 @@ func (r *ServerRegistry) verifyAndAttachSession(
 			_ = s.Close()
 		}
 		return nil, false, fmt.Errorf("conflux server session limit (%d) reached", maxRegistrySessions)
+	}
+	// CF-15: Enforce a sane default per-user session ceiling so a single tenant with MaxConns=0
+	// cannot exhaust global maxRegistrySessions (1024) across all tenants.
+	if hasUser && r.maxSessionsPerUser > 0 {
+		countForUser := func() int {
+			n := 0
+			for _, existing := range r.sessions {
+				if existing.hasUser && existing.userID == uid && !existing.IsClosed() {
+					n++
+				}
+			}
+			return n
+		}
+		if countForUser() >= r.maxSessionsPerUser {
+			evicted = append(evicted, r.evictIdleLocked(time.Now().Unix())...)
+			if countForUser() >= r.maxSessionsPerUser {
+				r.mu.Unlock()
+				for _, s := range evicted {
+					_ = s.Close()
+				}
+				return nil, false, fmt.Errorf("conflux per-user default session cap (%d) reached", r.maxSessionsPerUser)
+			}
+		}
 	}
 	acquireFn := r.onUserAcquire
 	releaseFn := r.onUserRelease
@@ -457,10 +713,26 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 	}
 
 	legCB := resolveLegCB(raw, r.opts)
-	authUID, authSecret, hasAuthUser := extractAuthenticatedUser(raw)
+	var (
+		authUID     [8]byte
+		authSecret  string
+		hasAuthUser bool
+	)
+	// CF-03 / XV-NC-03: Never treat outer ZTB Hop-2 bridge relay credentials as the inner end-user identity!
+	if !isBridgeRelayTransport(raw) {
+		authUID, authSecret, hasAuthUser = extractAuthenticatedUser(raw)
+	}
 	effectivePSK := r.psk
 	if hasAuthUser && authSecret != "" {
 		effectivePSK = authSecret
+	}
+
+	// XV-NC-01: Enforce bounded global & per-user pre-handshake semaphore, track raw by authUID
+	// for instant KickUser cancellation, and enforce strict pre-handshake read deadline + watchdog!
+	hsTimeout, preErr := r.acquirePreHandshake(raw, authUID, hasAuthUser, carrierName)
+	if preErr != nil {
+		_ = raw.Close()
+		return preErr
 	}
 
 	// DPI-P0-3 + M-19: Handle authenticated opAttachV2 folded directly inside HLX8/HLC8 ClientHello ->
@@ -477,6 +749,12 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 	hsOpts.OnUserAuthenticated = func(uid [8]byte, sec string) error {
 		if hasAuthUser && authUID != uid {
 			return fmt.Errorf("conflux r4-wire cross-user mismatch")
+		}
+		r.mu.Lock()
+		validateFn := r.onUserValidate
+		r.mu.Unlock()
+		if validateFn != nil && !validateFn(uid) {
+			return fmt.Errorf("conflux r4-wire rejected: user inactive")
 		}
 		authUID = uid
 		authSecret = sec
@@ -514,22 +792,44 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 		), nil
 	}
 
+	dlConn, hasDL := raw.(interface{ SetReadDeadline(time.Time) error })
+	if hasDL && hsTimeout > 0 {
+		_ = dlConn.SetReadDeadline(time.Now().Add(hsTimeout))
+	}
+	var hsFinished atomic.Bool
+	var hsWatchdog *time.Timer
+	if hsTimeout > 0 {
+		hsWatchdog = time.AfterFunc(hsTimeout, func() {
+			if hsFinished.CompareAndSwap(false, true) {
+				_ = raw.Close()
+			}
+		})
+	}
+
 	hs, resumedSID, isZeroRTT, err := helix_crypto.ServerHandshakeOrResumeMulti(raw, effectivePSK, r.rc, r.lookupResumeSecrets, hsOpts)
+	timedOut := false
+	if hsWatchdog != nil {
+		timedOut = !hsFinished.CompareAndSwap(false, true)
+		hsWatchdog.Stop()
+	}
+	if hasDL && hsTimeout > 0 {
+		_ = dlConn.SetReadDeadline(time.Time{})
+	}
+	r.releasePreHandshake(raw)
+
+	if err == nil && timedOut {
+		err = fmt.Errorf("conflux pre-handshake timeout")
+	}
 	if err != nil {
 		// Clean up newly created session if HLX8 ServerHello write failed before leg registration.
-		if foldedDone && !foldedExists && foldedSess != nil && foldedSess.ActiveLegCount() == 0 {
-			r.mu.Lock()
-			if cur, ok := r.sessions[foldedSID]; ok && cur == foldedSess && cur.ActiveLegCount() == 0 {
-				delete(r.sessions, foldedSID)
-			} else {
-				foldedSess = nil
-			}
-			r.mu.Unlock()
-			if foldedSess != nil {
-				_ = foldedSess.Close()
-			}
+		if foldedDone && !foldedExists && foldedSess != nil {
+			r.cleanupOrphanSession(foldedSID, foldedSess)
 		}
-		_ = raw.Close()
+		if hs != nil {
+			_ = hs.Close()
+		} else {
+			_ = raw.Close()
+		}
 		return err
 	}
 	if foldedExpired {
@@ -544,6 +844,7 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 	if isZeroRTT {
 		r.mu.Lock()
 		sess, exists := r.sessions[resumedSID]
+		validateFn := r.onUserValidate
 		r.mu.Unlock()
 		if !exists || sess.IsClosed() {
 			_ = hs.Close()
@@ -552,6 +853,11 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 		if sess.hasUser != hasAuthUser || (hasAuthUser && sess.userID != authUID) {
 			_ = hs.Close()
 			return fmt.Errorf("conflux 0-rtt cross-user resume rejected")
+		}
+		// XV-CP-02: Re-verify live user active status before attaching a 0-RTT leg!
+		if hasAuthUser && validateFn != nil && !validateFn(authUID) {
+			_ = hs.Close()
+			return fmt.Errorf("conflux 0-rtt resume rejected: user inactive")
 		}
 		// M-20 + v8.1.1: Push ratcheted resumption secret into bounded 4-slot ring!
 		if nextRes := hs.GetResumptionSecret(); nextRes != ([32]byte{}) {
@@ -586,33 +892,37 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 		}
 		master := sess.sessionMaster
 		sess.legMu.Unlock()
-		r.mu.Lock()
-		onMasterFn := r.onSessionMaster
-		r.mu.Unlock()
-		if onMasterFn != nil && master != ([32]byte{}) {
-			onMasterFn(sess, master)
-		}
 
 		if sess.maybenot != nil && sess.maybenotReseeded.CompareAndSwap(false, true) {
 			sess.maybenot.Reseed(master, foldedSID)
 		}
 		// M-22: Use atomic acceptStarted so concurrent folded-attach legs NEVER drop or double-start AcceptStream!
 		r.startAcceptPumpOnce(sess)
+		// XV-NC-04: Register the leg BEFORE firing onSessionMaster so sess.ActiveCarrier() and
+		// sess.HasCarrier("mail") are already populated on Leg 1!
 		legDone := sess.registerLeg(hs, carrierName, false, foldedLastRx, false, initRTTUs)
+		r.fireSessionMaster(sess, master, carrierName)
 		<-legDone
 		return nil
 	}
 
-	// Fallback wire path: read opAttachV2 (0xA3) or legacy opAttach (0xA1) under strict read deadline (M-22)!
+	// Fallback wire path: read opAttachV2 (0xA3) or legacy opAttach (0xA1) under strict read deadline + watchdog (M-22 / XV-NC-01)!
 	attachTimeout := legacyAttachReadTimeout
 	if isHighLatencyMailCarrier(carrierName) && attachTimeout < 30*time.Second {
 		attachTimeout = 30 * time.Second
 	}
-	dlConn, hasDL := raw.(interface{ SetReadDeadline(time.Time) error })
 	if hasDL {
 		_ = dlConn.SetReadDeadline(time.Now().Add(attachTimeout))
 	}
+	var attachFinished atomic.Bool
+	attachWatchdog := time.AfterFunc(attachTimeout, func() {
+		if attachFinished.CompareAndSwap(false, true) {
+			_ = raw.Close()
+		}
+	})
 	clearAttachDeadline := func() {
+		attachFinished.Store(true)
+		attachWatchdog.Stop()
 		if hasDL {
 			_ = dlConn.SetReadDeadline(time.Time{})
 		}
@@ -693,7 +1003,7 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 	if len(wireCB) == 0 {
 		wireCB = legCB
 	}
-	sess, _, aerr := r.verifyAndAttachSession(sid, carrierName, hasAuth, attachNonce, attachTag, wireCB, authUID, hasAuthUser, effectivePSK)
+	sess, exists, aerr := r.verifyAndAttachSession(sid, carrierName, hasAuth, attachNonce, attachTag, wireCB, authUID, hasAuthUser, effectivePSK)
 	if aerr != nil {
 		if errors.Is(aerr, ErrSessionExpired) {
 			_, _ = hs.Write([]byte{opAttachExpired})
@@ -723,12 +1033,6 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 	}
 	master := sess.sessionMaster
 	sess.legMu.Unlock()
-	r.mu.Lock()
-	onMasterFn := r.onSessionMaster
-	r.mu.Unlock()
-	if onMasterFn != nil && master != ([32]byte{}) {
-		onMasterFn(sess, master)
-	}
 
 	if sess.maybenot != nil && sess.maybenotReseeded.CompareAndSwap(false, true) {
 		sess.maybenot.Reseed(master, sid)
@@ -746,6 +1050,10 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 			repPad,
 		)
 		if _, err := hs.Write(rep); err != nil {
+			// CF-14: Clean up newly created 0-leg session if fallback attach reply write fails!
+			if !exists {
+				r.cleanupOrphanSession(sid, sess)
+			}
 			_ = hs.Close()
 			return err
 		}
@@ -757,6 +1065,9 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 		binary.BigEndian.PutUint32(rep[9:13], uint32(sess.cfg.StreamReceiveWindow))
 		binary.BigEndian.PutUint32(rep[13:17], sess.rxSessionWindow.Load())
 		if _, err := hs.Write(rep[:]); err != nil {
+			if !exists {
+				r.cleanupOrphanSession(sid, sess)
+			}
 			_ = hs.Close()
 			return err
 		}
@@ -764,7 +1075,10 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 	// AUD-15: Removed immediate burst of 4 unmorphed SendPrekeys on connect!
 	// Server legs emit 1 prekey lazily inside regular morphed cmdDATA traffic strictly after >2.5-5s prefix.
 
+	// XV-NC-04: Register the leg BEFORE firing onSessionMaster so sess.ActiveCarrier() and
+	// sess.HasCarrier("mail") are already populated on Leg 1!
 	legDone := sess.registerLeg(hs, carrierName, false, cliLastRx, false, initRTTUs)
+	r.fireSessionMaster(sess, master, carrierName)
 	<-legDone
 	return nil
 }

@@ -218,9 +218,10 @@ func TestV76TLSidentEndToEndDonorByteParity(t *testing.T) {
 		t.Fatal(err)
 	}
 	rl := NewListenerWithOptions(rlRawLn, cert, "tlsident-parity-psk-2026", donorLn.Addr().String(), nil, ListenerOptions{
-		ServerStaticSeed:    seed,
-		SkipInitialProbe:    true,
-		DisableTrafficProbe: true,
+		ServerStaticSeed:         seed,
+		SkipInitialProbe:         true,
+		DisableTrafficProbe:      true,
+		AllowPrivateDonorForTest: true,
 	})
 	defer rl.Close()
 	go func() {

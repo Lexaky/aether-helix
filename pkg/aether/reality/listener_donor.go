@@ -25,9 +25,10 @@ import (
 // =============================================================================
 
 // parityConn replays the already-sniffed ClientHello bytes into Go's tls.Server, defers Go's
-// 5th initial 0x17 record (NewSessionTicket #1) post-ClientFinished when the donor sends tickets
-// post-CF, and supports emitting a matched 2nd RFC 8446 NewSessionTicket record in the same
-// post-CF burst so authenticated and donor s2c[0] flights match record-for-record.
+// first NewSessionTicket 0x17 record (at ticketIndex() = 4 + certRecords, dynamically supporting
+// >16 KiB multi-record PQC certificates, RL-05) post-ClientFinished when the donor sends tickets
+// post-CF, supports emitting a matched 2nd RFC 8446 NewSessionTicket record in the same
+// post-CF burst, and runs onClose (via sync.Once) in Close() to release connUsers metadata (RL-10).
 type parityConn struct {
 	net.Conn
 	buf *bytes.Reader
@@ -35,6 +36,10 @@ type parityConn struct {
 	deferTicket       bool
 	trackTickets      bool
 	holdTicketForPair bool
+	ticketRecIndex    int // 1-based 0x17 record index of NewSessionTicket #1 (default 5 for 1-record certs, 4+certRecs for multi-record PQC)
+
+	closeOnce sync.Once
+	onClose   func()
 
 	wMu               sync.Mutex
 	s2cAppDataSeen    int
@@ -51,6 +56,33 @@ type parityConn struct {
 	c2sHdrLen    int
 	c2sBodyRem   int
 	c2sIsAppData bool
+}
+
+func (p *parityConn) ticketIndex() int {
+	if p.ticketRecIndex >= 5 {
+		return p.ticketRecIndex
+	}
+	return 5
+}
+
+func (p *parityConn) setOnClose(fn func()) {
+	p.wMu.Lock()
+	p.onClose = fn
+	p.wMu.Unlock()
+}
+
+func (p *parityConn) Close() error {
+	err := p.Conn.Close()
+	p.closeOnce.Do(func() {
+		p.wMu.Lock()
+		fn := p.onClose
+		p.onClose = nil
+		p.wMu.Unlock()
+		if fn != nil {
+			fn()
+		}
+	})
+	return err
 }
 
 func (p *parityConn) flushDeferredLocked() error {
@@ -73,7 +105,7 @@ func (p *parityConn) flushDeferred() error {
 func (p *parityConn) hasSentFirstTicket() bool {
 	p.wMu.Lock()
 	defer p.wMu.Unlock()
-	return p.s2cAppDataSeen >= 5
+	return p.s2cAppDataSeen >= p.ticketIndex()
 }
 
 func (p *parityConn) armSecondTicketReplacement(rec []byte) {
@@ -176,7 +208,8 @@ func (p *parityConn) Write(b []byte) (int, error) {
 		return len(b), nil
 	}
 
-	if p.deferredFlushed || (!p.deferTicket && p.s2cAppDataSeen >= 5) {
+	ticketIdx := p.ticketIndex()
+	if p.deferredFlushed || (!p.deferTicket && p.s2cAppDataSeen >= ticketIdx) {
 		return p.Conn.Write(b)
 	}
 	if p.deferredCaptured {
@@ -200,7 +233,7 @@ func (p *parityConn) Write(b []byte) (int, error) {
 		if rtype == 0x17 {
 			p.s2cAppDataSeen++
 		}
-		if rtype == 0x17 && p.s2cAppDataSeen == 5 && p.deferTicket {
+		if rtype == 0x17 && p.s2cAppDataSeen == ticketIdx && p.deferTicket {
 			p.deferredTicket = append(p.deferredTicket, rec...)
 			p.deferredCaptured = true
 		} else {
@@ -251,13 +284,20 @@ type warmDonorConn struct {
 	expiresAt time.Time
 }
 
+type sniDonorWildcard struct {
+	pattern string
+	addr    string
+}
+
 type listenerState struct {
-	donorAddr   string
-	sni         string
-	allowedSNIs []string
-	prof        *DonorProfile
-	parityMat   *parityMaterial
-	baseTLSCfg  *tls.Config
+	donorAddr         string
+	sni               string
+	allowedSNIs       []string
+	sniDonorMap       map[string]string
+	sniDonorWildcards []sniDonorWildcard
+	prof              *DonorProfile
+	parityMat         *parityMaterial
+	baseTLSCfg        *tls.Config
 }
 
 type connUserMeta struct {
@@ -266,18 +306,21 @@ type connUserMeta struct {
 }
 
 type Listener struct {
-	rawLn            net.Listener
-	fallbackCert     tls.Certificate
-	psk              string
+	rawLn                net.Listener
+	fallbackCert         tls.Certificate
+	psk                  string
+	bridgeRelayPSK       string // Optional dedicated Hop-2 bridge PSK (XV-CP-03 / RL-14)
 	serverStaticPriv     *ecdh.PrivateKey
 	prevServerStaticPriv *ecdh.PrivateKey // §7.6: previous static key accepted during rotation grace period
-	allowedShortIDs  [][8]byte
-	userLookup       func([8]byte) (string, bool)
-	connUsers        sync.Map // *tls.Conn -> connUserMeta (for HTTP/2 http.Server without breaking *tls.Conn type check)
-	opts             ListenerOptions
-	state            atomic.Pointer[listenerState]
-	rc               *fep.ReplayCache
-	diagRec          *diag.Recorder
+	allowedShortIDs      [][8]byte
+	userLookup           func([8]byte) (string, bool)
+	connUsers            sync.Map // *tls.Conn -> connUserMeta (for HTTP/2 http.Server without breaking *tls.Conn type check)
+	userConnsMu          sync.Mutex
+	userConns            map[[8]byte]map[net.Conn]struct{} // Active authenticated user conns for instant revocation (KickUserConns)
+	opts                 ListenerOptions
+	state                atomic.Pointer[listenerState]
+	rc                   *fep.ReplayCache
+	diagRec              *diag.Recorder
 
 	ctx         context.Context
 	cancel      context.CancelFunc
@@ -285,22 +328,25 @@ type Listener struct {
 	closing     bool
 	activeConns map[net.Conn]struct{}
 
-	donors          *DonorPool
-	rotateMu        sync.Mutex
-	rotateCh        chan struct{}
-	donorPool       chan warmDonorConn
-	refillCh        chan struct{}
-	sniffSem        chan struct{}
-	maxSniffsPerIP  int
-	sniffIPMu       sync.Mutex
-	sniffIPCounts   map[string]int
-	fallbackSem     chan struct{}
-	acceptCh        chan net.Conn
-	onDirectMu      sync.RWMutex
-	onDirect        func(net.Conn)
-	closed          chan struct{}
-	closeOnce       sync.Once
-	fallbackRTTBits atomic.Uint64 // float64 EWMA of live fallback first-byte RTT in ms
+	donors            *DonorPool
+	rotateMu          sync.Mutex
+	rotateCh          chan struct{}
+	donorPool         chan warmDonorConn
+	refillCh          chan struct{}
+	sniffSem          chan struct{}
+	maxSniffsPerIP    int
+	sniffIPMu         sync.Mutex
+	sniffIPCounts     map[string]int
+	fallbackSem       chan struct{}
+	maxFallbacksPerIP int
+	fallbackIPMu      sync.Mutex
+	fallbackIPCounts  map[string]int
+	acceptCh          chan net.Conn
+	onDirectMu        sync.RWMutex
+	onDirect          func(net.Conn)
+	closed            chan struct{}
+	closeOnce         sync.Once
+	fallbackRTTBits   atomic.Uint64 // float64 EWMA of server-initiated donor probe RTT in ms (never client-paced, RL-01)
 
 	AuthedCount          atomic.Int64
 	DirectCount          atomic.Int64
@@ -345,10 +391,15 @@ func NewListenerWithOptions(rawLn net.Listener, cert tls.Certificate, psk, donor
 		} else if opts.AutoScanDonor {
 			cands = append(cands, DefaultDonors...)
 		}
-		pool = NewDonorPool(cands)
+		pool = NewDonorPool(cands, DonorPoolOptions{
+			AllowPrivateForTest: opts.AllowPrivateDonorForTest,
+		})
 	}
 	if opts.MaxConcurrentFallbacks <= 0 {
 		opts.MaxConcurrentFallbacks = defaultMaxConcurrentFallbacks
+	}
+	if opts.MaxFallbacksPerIP <= 0 {
+		opts.MaxFallbacksPerIP = defaultMaxFallbacksPerIP
 	}
 	if opts.MaxConcurrentSniffs <= 0 {
 		opts.MaxConcurrentSniffs = defaultMaxConcurrentSniffs
@@ -361,6 +412,9 @@ func NewListenerWithOptions(rawLn net.Listener, cert tls.Certificate, psk, donor
 	}
 	if opts.FallbackMaxLifetime <= 0 {
 		opts.FallbackMaxLifetime = defaultFallbackMaxLifetime
+	}
+	if opts.FirstByteSniffTimeout <= 0 {
+		opts.FirstByteSniffTimeout = defaultFirstByteSniffTimeout
 	}
 
 	var srvStaticPriv *ecdh.PrivateKey
@@ -384,29 +438,33 @@ func NewListenerWithOptions(rawLn net.Listener, cert tls.Certificate, psk, donor
 
 	lctx, lcancel := context.WithCancel(context.Background())
 	l := &Listener{
-		rawLn:            rawLn,
-		fallbackCert:     cert,
-		psk:              psk,
+		rawLn:                rawLn,
+		fallbackCert:         cert,
+		psk:                  psk,
+		bridgeRelayPSK:       opts.BridgeRelayPSK,
 		serverStaticPriv:     srvStaticPriv,
 		prevServerStaticPriv: prevSrvStaticPriv,
-		allowedShortIDs:  allowedShortIDs,
-		userLookup:       opts.UserLookup,
-		opts:             opts,
-		rc:               fep.NewReplayCache(),
-		diagRec:          rec,
-		ctx:              lctx,
-		cancel:           lcancel,
-		activeConns:      make(map[net.Conn]struct{}),
-		donors:           pool,
-		rotateCh:         make(chan struct{}, 1),
-		donorPool:        make(chan warmDonorConn, defaultWarmPoolSize),
-		refillCh:         make(chan struct{}, 1),
-		sniffSem:         make(chan struct{}, opts.MaxConcurrentSniffs),
-		maxSniffsPerIP:   opts.MaxSniffsPerIP,
-		sniffIPCounts:    make(map[string]int),
-		fallbackSem:      make(chan struct{}, opts.MaxConcurrentFallbacks),
-		acceptCh:         make(chan net.Conn, 128),
-		closed:           make(chan struct{}),
+		allowedShortIDs:      allowedShortIDs,
+		userLookup:           opts.UserLookup,
+		userConns:            make(map[[8]byte]map[net.Conn]struct{}),
+		opts:                 opts,
+		rc:                   fep.NewReplayCache(),
+		diagRec:              rec,
+		ctx:                  lctx,
+		cancel:               lcancel,
+		activeConns:          make(map[net.Conn]struct{}),
+		donors:               pool,
+		rotateCh:             make(chan struct{}, 1),
+		donorPool:            make(chan warmDonorConn, defaultWarmPoolSize),
+		refillCh:             make(chan struct{}, 1),
+		sniffSem:             make(chan struct{}, opts.MaxConcurrentSniffs),
+		maxSniffsPerIP:       opts.MaxSniffsPerIP,
+		sniffIPCounts:        make(map[string]int),
+		fallbackSem:          make(chan struct{}, opts.MaxConcurrentFallbacks),
+		maxFallbacksPerIP:    opts.MaxFallbacksPerIP,
+		fallbackIPCounts:     make(map[string]int),
+		acceptCh:             make(chan net.Conn, 128),
+		closed:               make(chan struct{}),
 	}
 
 	st := l.buildListenerState(donorAddr, !opts.SkipInitialProbe)
@@ -422,8 +480,9 @@ func NewListenerWithOptions(rawLn net.Listener, cert tls.Certificate, psk, donor
 }
 
 // triggerDonorTrafficProbe runs CenShaper per-donor HTTP/2 traffic profiling asynchronously
-// under l.ctx so listener startup and fallback splices are never blocked, and publishes the
-// captured empirical profile into morph.SetActiveDonorProfile.
+// under l.ctx so listener startup and fallback splices are never blocked, serializes all
+// l.state updates under l.rotateMu, and verifies cur.donorAddr == donorAddr BEFORE publishing
+// into morph.SetActiveDonorProfile (RL-09).
 func (l *Listener) triggerDonorTrafficProbe(donorAddr, sni string) {
 	if l.isClosing() || l.opts.DisableTrafficProbe || donorAddr == "" {
 		return
@@ -431,18 +490,29 @@ func (l *Listener) triggerDonorTrafficProbe(donorAddr, sni string) {
 	go func() {
 		pctx, cancel := context.WithTimeout(l.ctx, 5*time.Second)
 		defer cancel()
-		tp, err := ProbeDonorTrafficProfile(pctx, donorAddr, sni, DefaultTrafficProbeSamples)
+		tp, err := probeDonorTrafficProfile(pctx, donorAddr, sni, DefaultTrafficProbeSamples, l.opts.AllowPrivateDonorForTest)
 		if err != nil || !tp.Valid() || l.isClosing() {
 			return
 		}
-		morph.SetActiveDonorProfile(tp)
-		if cur := l.state.Load(); cur != nil && cur.prof != nil && cur.donorAddr == donorAddr {
+		l.rotateMu.Lock()
+		if l.isClosing() {
+			l.rotateMu.Unlock()
+			return
+		}
+		cur := l.state.Load()
+		if cur == nil || cur.donorAddr != donorAddr {
+			l.rotateMu.Unlock()
+			return
+		}
+		if cur.prof != nil {
 			profCopy := *cur.prof
 			profCopy.TrafficProfile = tp
 			next := *cur
 			next.prof = &profCopy
 			l.state.Store(&next)
 		}
+		morph.SetActiveDonorProfile(tp)
+		l.rotateMu.Unlock()
 		if l.opts.OnDonorTrafficProfile != nil {
 			l.opts.OnDonorTrafficProfile(tp)
 		}
@@ -588,6 +658,59 @@ func configureTicketParity(cfg *tls.Config, prof *DonorProfile) {
 	}
 }
 
+func (l *Listener) buildSNIDonorRoutes(activeAddr, activeSNI string, prof *DonorProfile) (map[string]string, []sniDonorWildcard) {
+	exact := make(map[string]string)
+	var wildcards []sniDonorWildcard
+	seenWild := make(map[string]struct{})
+	addRoute := func(rawSNI, targetAddr string) {
+		h := strings.ToLower(strings.TrimSpace(rawSNI))
+		targetAddr = strings.TrimSpace(targetAddr)
+		if h == "" || targetAddr == "" || net.ParseIP(h) != nil {
+			return
+		}
+		if strings.HasPrefix(h, "*.") {
+			if _, ok := seenWild[h]; !ok {
+				seenWild[h] = struct{}{}
+				wildcards = append(wildcards, sniDonorWildcard{pattern: h, addr: targetAddr})
+			}
+			return
+		}
+		if _, exists := exact[h]; !exists {
+			exact[h] = targetAddr
+		}
+	}
+
+	// Active donor gets top priority for its own SNI and cert SANs.
+	addRoute(activeSNI, activeAddr)
+	if prof != nil {
+		addRoute(prof.SNI, activeAddr)
+		addRoute(prof.CertCN, activeAddr)
+		for _, dn := range prof.CertDNSNames {
+			addRoute(dn, activeAddr)
+		}
+	}
+	// Configured DonorPool entries (strictly operator-configured host:port allowlist, RL-03).
+	if l.donors != nil {
+		for _, e := range l.donors.Snapshot() {
+			addRoute(e.SNI, e.Addr)
+			if e.Profile != nil {
+				addRoute(e.Profile.SNI, e.Addr)
+				addRoute(e.Profile.CertCN, e.Addr)
+				for _, dn := range e.Profile.CertDNSNames {
+					addRoute(dn, e.Addr)
+				}
+			}
+		}
+	}
+	// Configured DonorList entries.
+	for _, raw := range l.opts.DonorList {
+		if addr, sni, ok := normalizeDonorCandidate(raw); ok && sni != "" {
+			addRoute(sni, addr)
+		}
+	}
+	return exact, wildcards
+}
+
 func (l *Listener) buildListenerState(donorAddr string, doProbe bool) *listenerState {
 	activeDonor := donorAddr
 	sni := l.resolveDonorSNI(activeDonor)
@@ -605,7 +728,7 @@ func (l *Listener) buildListenerState(donorAddr string, doProbe bool) *listenerS
 				prof = pProf
 			}
 		} else {
-			if p, err := ProbeDonorProfile(activeDonor, sni); err == nil && p != nil {
+			if p, err := probeDonorProfile(activeDonor, sni, l.opts.AllowPrivateDonorForTest); err == nil && p != nil {
 				prof = p
 			}
 		}
@@ -620,7 +743,11 @@ func (l *Listener) buildListenerState(donorAddr string, doProbe bool) *listenerS
 				cands = DefaultDonors
 			}
 			ctx, cancel := context.WithTimeout(l.ctx, 4*time.Second)
-			found := ScanNearbyDonors(ctx, "", ScanOptions{Candidates: cands, Timeout: 2 * time.Second})
+			found := ScanNearbyDonors(ctx, "", ScanOptions{
+				Candidates:          cands,
+				Timeout:             2 * time.Second,
+				AllowPrivateForTest: l.opts.AllowPrivateDonorForTest,
+			})
 			cancel()
 			if len(found) > 0 && (prof == nil || found[0].ParityCompatible) {
 				candAddr := found[0].Addr
@@ -628,7 +755,7 @@ func (l *Listener) buildListenerState(donorAddr string, doProbe bool) *listenerS
 				if candSNI == "" {
 					candSNI = l.resolveDonorSNI(candAddr)
 				}
-				if p2, err2 := ProbeDonorProfile(candAddr, candSNI); err2 == nil && p2 != nil {
+				if p2, err2 := probeDonorProfile(candAddr, candSNI, l.opts.AllowPrivateDonorForTest); err2 == nil && p2 != nil {
 					activeDonor = candAddr
 					sni = candSNI
 					prof = p2
@@ -683,13 +810,16 @@ func (l *Listener) buildListenerState(donorAddr string, doProbe bool) *listenerS
 			})
 		}
 	}
+	sniMap, sniWilds := l.buildSNIDonorRoutes(activeDonor, sni, prof)
 	return &listenerState{
-		donorAddr:   activeDonor,
-		sni:         sni,
-		allowedSNIs: l.collectAllowedSNIs(sni, prof),
-		prof:        prof,
-		parityMat:   mat,
-		baseTLSCfg:  baseTLSCfg,
+		donorAddr:         activeDonor,
+		sni:               sni,
+		allowedSNIs:       l.collectAllowedSNIs(sni, prof),
+		sniDonorMap:       sniMap,
+		sniDonorWildcards: sniWilds,
+		prof:              prof,
+		parityMat:         mat,
+		baseTLSCfg:        baseTLSCfg,
 	}
 }
 
@@ -795,8 +925,9 @@ func (l *Listener) applyDonorUpdateLocked(cur *listenerState, nextAddr, nextSNI 
 	// certificate padding budget to hit ±0B TargetCertRecLen parity.
 	mat := cur.parityMat
 	if mat != nil {
+		wantDERLen := targetCertDERLenForFlightBytes(newProf.EffectiveCertTargetLen())
 		needRecal := mat.sni != nextSNI ||
-			(newProf.TargetCertRecLen > 300 && mat.targetDERLen != newProf.TargetCertRecLen-30)
+			(wantDERLen > 0 && mat.targetDERLen != wantDERLen)
 		if needRecal {
 			mat = mat.recalibrate(nextSNI, newProf)
 		}
@@ -814,13 +945,16 @@ func (l *Listener) applyDonorUpdateLocked(cur *listenerState, nextAddr, nextSNI 
 	}
 	newCfg.CurvePreferences = CurvePreferencesForProfile(newProf)
 	configureTicketParity(newCfg, newProf)
+	sniMap, sniWilds := l.buildSNIDonorRoutes(nextAddr, nextSNI, newProf)
 	l.state.Store(&listenerState{
-		donorAddr:   nextAddr,
-		sni:         nextSNI,
-		allowedSNIs: l.collectAllowedSNIs(nextSNI, newProf),
-		prof:        newProf,
-		parityMat:   mat,
-		baseTLSCfg:  newCfg,
+		donorAddr:         nextAddr,
+		sni:               nextSNI,
+		allowedSNIs:       l.collectAllowedSNIs(nextSNI, newProf),
+		sniDonorMap:       sniMap,
+		sniDonorWildcards: sniWilds,
+		prof:              newProf,
+		parityMat:         mat,
+		baseTLSCfg:        newCfg,
 	})
 	if nextAddr != cur.donorAddr {
 		l.DonorRotationCount.Add(1)
@@ -896,7 +1030,7 @@ func (l *Listener) refreshOrRotate(reason string) {
 	if l.donors != nil {
 		_, _, newProf, _ = l.donors.ProbeAndSelectInitial(nil)
 	} else {
-		newProf, err = ProbeDonorProfile(cur.donorAddr, cur.sni)
+		newProf, err = probeDonorProfile(cur.donorAddr, cur.sni, l.opts.AllowPrivateDonorForTest)
 	}
 	if err != nil || newProf == nil {
 		return
@@ -964,7 +1098,7 @@ func randomWarmTTL(slot, total int) time.Duration {
 }
 
 func (l *Listener) coldDialDonor(donorAddr string) (net.Conn, error) {
-	dialer := netutil.NewNoMPTCPDialer(4 * time.Second)
+	dialer := netutil.NewSafeNoMPTCPDialer(4*time.Second, l.opts.AllowPrivateDonorForTest)
 	return dialer.DialContext(l.ctx, "tcp", donorAddr)
 }
 
@@ -1003,18 +1137,20 @@ func (l *Listener) donorPoolLoop() {
 		}
 		var errCnt atomic.Int32
 		var okCnt atomic.Int32
-		dialer := netutil.NewNoMPTCPDialer(2500 * time.Millisecond)
+		dialer := netutil.NewSafeNoMPTCPDialer(2500*time.Millisecond, l.opts.AllowPrivateDonorForTest)
 		for i := 0; i < need; i++ {
 			select {
 			case <-l.closed:
 				return
 			default:
 			}
+			tDial := time.Now()
 			c, err := dialer.DialContext(l.ctx, "tcp", donorAddr)
 			if err != nil {
 				errCnt.Add(1)
 				break
 			}
+			l.recordServerProbeTCPMs(float64(time.Since(tDial).Microseconds()) / 1000.0)
 			okCnt.Add(1)
 			now := time.Now()
 			wc := warmDonorConn{
@@ -1101,6 +1237,12 @@ func (l *Listener) drainDonorPool() {
 }
 
 func (l *Listener) popWarmDonor(donorAddr string) (conn net.Conn, fromWarmPool bool, err error) {
+	// RL-03: Only consult the active donor's warm pool when dialing ActiveDonor().
+	// Alternate DonorPool SNIs cold-dial directly so they never evict ActiveDonor()'s warm sockets.
+	if donorAddr != l.ActiveDonor() {
+		c, cerr := l.coldDialDonor(donorAddr)
+		return c, false, cerr
+	}
 	now := time.Now()
 	for {
 		select {
@@ -1113,7 +1255,7 @@ func (l *Listener) popWarmDonor(donorAddr string) (conn net.Conn, fromWarmPool b
 				default:
 				}
 			}
-			if !now.After(wc.expiresAt) && wc.donorAddr == donorAddr {
+			if !now.After(wc.expiresAt) && wc.donorAddr == donorAddr && !isWarmConnStale(wc.conn) {
 				return wc.conn, true, nil
 			}
 			_ = wc.conn.Close()

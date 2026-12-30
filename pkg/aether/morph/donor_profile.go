@@ -130,6 +130,16 @@ func SetActiveDonorProfile(p *DonorTrafficProfile) {
 	activeDonorProfile.Store(p.Clone())
 }
 
+// SetActiveDonorProfileIfAddr publishes p strictly when p.Valid() and p.DonorAddr matches
+// expectedAddr (non-empty), guarding against stale asynchronous probe overwrites (RL-09).
+func SetActiveDonorProfileIfAddr(expectedAddr string, p *DonorTrafficProfile) bool {
+	if expectedAddr == "" || !p.Valid() || p.DonorAddr != expectedAddr {
+		return false
+	}
+	activeDonorProfile.Store(p.Clone())
+	return true
+}
+
 // ActiveDonorProfile returns the currently active per-donor traffic profile, or nil.
 func ActiveDonorProfile() *DonorTrafficProfile {
 	return activeDonorProfile.Load()

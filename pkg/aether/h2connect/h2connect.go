@@ -175,11 +175,11 @@ func verifyRequestWithReplay(r *http.Request, psk string, rc *fep.ReplayCache, a
 		return false
 	}
 	ts, err := strconv.ParseInt(tsStr, 10, 64)
-	if err != nil {
+	if err != nil || ts <= 0 {
 		return false
 	}
-	now := time.Now().Unix()
-	if now-ts > maxSkewSeconds || ts-now > maxSkewSeconds {
+	diff := time.Now().Unix() - ts
+	if diff < -maxSkewSeconds || diff > maxSkewSeconds {
 		return false
 	}
 	nb, err := hex.DecodeString(nonceHex)
@@ -278,23 +278,37 @@ func buildCoverHandler(opts ServerOptions) http.Handler {
 	}
 	if strings.TrimSpace(opts.CoverUpstream) != "" {
 		if target, err := url.Parse(opts.CoverUpstream); err == nil && (target.Scheme == "http" || target.Scheme == "https") {
-			rp := httputil.NewSingleHostReverseProxy(target)
-			rp.Transport = &http.Transport{
-				DialContext:           netutil.NewNoMPTCPDialer(4 * time.Second).DialContext,
-				ResponseHeaderTimeout: 5 * time.Second,
-				IdleConnTimeout:       30 * time.Second,
-			}
-			rp.ErrorHandler = func(w http.ResponseWriter, r *http.Request, _ error) {
-				serveDefaultCover(w, r)
-			}
-			origDirector := rp.Director
-			rp.Director = func(req *http.Request) {
-				origDirector(req)
-				req.Host = target.Host
-				req.Header.Del(HeaderProtocol)
-				req.Header.Del(HeaderAuthToken)
-				req.Header.Del(HeaderTimestamp)
-				req.Header.Del(HeaderNonce)
+			rp := &httputil.ReverseProxy{
+				Rewrite: func(pr *httputil.ProxyRequest) {
+					pr.SetURL(target)
+					pr.Out.Host = target.Host
+					// TR-13: Strip all legacy and disguised auth headers, proxy/IP headers,
+					// and request body without calling SetXForwarded() so neither credentials
+					// nor real client IPs leak to CoverUpstream.
+					pr.Out.Header.Del(HeaderProtocol)
+					pr.Out.Header.Del(HeaderAuthToken)
+					pr.Out.Header.Del(HeaderTimestamp)
+					pr.Out.Header.Del(HeaderNonce)
+					pr.Out.Header.Del("Authorization")
+					pr.Out.Header.Del("X-Request-Id")
+					pr.Out.Header.Del("Cookie")
+					pr.Out.Header.Del("X-Forwarded-For")
+					pr.Out.Header.Del("Forwarded")
+					pr.Out.Header.Del("X-Real-Ip")
+					pr.Out.Method = http.MethodGet
+					pr.Out.Body = http.NoBody
+					pr.Out.GetBody = nil
+					pr.Out.ContentLength = 0
+					pr.Out.TransferEncoding = nil
+				},
+				Transport: &http.Transport{
+					DialContext:           netutil.NewNoMPTCPDialer(4 * time.Second).DialContext,
+					ResponseHeaderTimeout: 5 * time.Second,
+					IdleConnTimeout:       30 * time.Second,
+				},
+				ErrorHandler: func(w http.ResponseWriter, r *http.Request, _ error) {
+					serveDefaultCover(w, r)
+				},
 			}
 			return rp
 		}

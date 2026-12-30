@@ -25,10 +25,11 @@ func cfScale(dst []byte, c byte)              { fec.Scale(dst, c) }
 // Empirically cuts Gilbert-Elliott bursty LTE p99 by 5.4x (488.8ms -> 90.1ms) at HALF the overhead (12.5% vs 25%)!
 
 const (
-	rlncWinSize      = 16   // Overlapping causal sliding window (covers last 16 systematic frames)
-	rlncEmitEvery    = 8    // 1 repair packet every 8 systematic frames = 12.5% overhead
-	rlncMaxFrameSize = 4096 // Protect latency-sensitive small/medium frames & bursts (<=4KB)
-	rlncMaxActiveEqs = 32   // Retain up to 32 active linear equations for overlapping burst decoding
+	rlncWinSize      = 16                    // Overlapping causal sliding window (covers last 16 systematic frames)
+	rlncEmitEvery    = 8                     // 1 repair packet every 8 systematic frames = 12.5% overhead
+	rlncMaxFrameSize = 4096                  // Protect latency-sensitive small/medium frames & bursts (<=4KB)
+	rlncMaxVecLen    = rlncMaxFrameSize + 19 // CF-04: canonical serialized muxFrame ceiling (4115B)
+	rlncMaxActiveEqs = 32                    // Retain up to 32 active linear equations for overlapping burst decoding
 	rlncSlidingMagic = byte('S')
 )
 
@@ -168,6 +169,7 @@ type rlcEq struct {
 	id       uint32
 	unknowns map[uint64]byte // memberSeq -> non-zero GF(2^8) coeff
 	rhs      []byte
+	dirty    bool // CF-04: false once component proved rank-deficient until modified by new eq/systematic frame
 }
 
 // rlncDecoder caches recently received systematic frames and algebraically solves overlapping
@@ -213,6 +215,7 @@ func (d *rlncDecoder) substituteLocked(seq uint64, vec []byte) {
 			}
 			cfAddMul(eq.rhs[:len(vec)], c, vec)
 			delete(eq.unknowns, seq)
+			eq.dirty = true
 		}
 	}
 }
@@ -242,22 +245,46 @@ func (d *rlncDecoder) ObserveParity(raw []byte) []muxFrame {
 	w := int(raw[5])
 	vecLen := int(binary.BigEndian.Uint16(raw[6:8]))
 	hdrLen := 8 + w*8
-	if w <= 0 || w > 32 || vecLen < 19 || len(raw) < hdrLen+vecLen {
+	// CF-04: Unconditionally cap w <= rlncWinSize (16) and vecLen <= rlncMaxVecLen (4115).
+	if w <= 0 || w > rlncWinSize || vecLen < 19 || vecLen > rlncMaxVecLen || len(raw) < hdrLen+vecLen {
 		return nil
+	}
+
+	// Reject zero or duplicate member sequence numbers within the same parity packet.
+	var memberSeqs [rlncWinSize]uint64
+	for j := 0; j < w; j++ {
+		seq := binary.BigEndian.Uint64(raw[8+j*8 : 16+j*8])
+		if seq == 0 {
+			return nil
+		}
+		for k := 0; k < j; k++ {
+			if memberSeqs[k] == seq {
+				return nil
+			}
+		}
+		memberSeqs[j] = seq
 	}
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
+	// CF-04: Deduplicate repairID against active equations to block repeated-rid RREF amplification.
+	for _, existing := range d.eqs {
+		if existing.id == rid {
+			return nil
+		}
+	}
+
 	eq := &rlcEq{
 		id:       rid,
 		unknowns: make(map[uint64]byte, 4),
 		rhs:      make([]byte, vecLen),
+		dirty:    true,
 	}
 	copy(eq.rhs, raw[hdrLen:hdrLen+vecLen])
 
 	for j := 0; j < w; j++ {
-		seq := binary.BigEndian.Uint64(raw[8+j*8 : 16+j*8])
+		seq := memberSeqs[j]
 		c := rlcSlidingCoeff(rid, seq)
 		if vec, ok := d.sysCache[seq]; ok {
 			if len(vec) > len(eq.rhs) {
@@ -369,19 +396,109 @@ func (d *rlncDecoder) solveAllLocked() []muxFrame {
 			if nUnk < 2 || nUnk > 8 || mEq < nUnk {
 				continue
 			}
+			anyDirty := false
+			for _, ei := range compEqs {
+				if d.eqs[ei].dirty {
+					anyDirty = true
+					break
+				}
+			}
+			if !anyDirty {
+				continue
+			}
 			unkList := make([]uint64, nUnk)
 			for s, idx := range unkSet {
 				unkList[idx] = s
 			}
-			maxLen := 0
-			for _, ei := range compEqs {
-				if len(d.eqs[ei].rhs) > maxLen {
-					maxLen = len(d.eqs[ei].rhs)
+
+			// CF-04: Zero-allocation coefficient-only GF(2^8) RREF pre-check!
+			// Never allocate payload matrix B or run GF(2^8) payload work on rank-deficient / unsolvable components.
+			var aOnly [rlncMaxActiveEqs][8]byte
+			var basisIdx [rlncMaxActiveEqs]int
+			if mEq > rlncMaxActiveEqs {
+				mEq = rlncMaxActiveEqs
+			}
+			for r := 0; r < mEq; r++ {
+				ei := compEqs[r]
+				basisIdx[r] = ei
+				for s, c := range d.eqs[ei].unknowns {
+					aOnly[r][unkSet[s]] = c
 				}
 			}
-			A := make([][]byte, mEq)
-			B := make([][]byte, mEq)
-			for r, ei := range compEqs {
+			rank := 0
+			for col := 0; col < nUnk && rank < mEq; col++ {
+				piv := -1
+				for r := rank; r < mEq; r++ {
+					if aOnly[r][col] != 0 {
+						piv = r
+						break
+					}
+				}
+				if piv < 0 {
+					continue
+				}
+				if piv != rank {
+					aOnly[rank], aOnly[piv] = aOnly[piv], aOnly[rank]
+					basisIdx[rank], basisIdx[piv] = basisIdx[piv], basisIdx[rank]
+				}
+				inv := cfInv(aOnly[rank][col])
+				if inv != 1 {
+					for c := col; c < nUnk; c++ {
+						aOnly[rank][c] = cfMul(aOnly[rank][c], inv)
+					}
+				}
+				for r := 0; r < mEq; r++ {
+					if r == rank || aOnly[r][col] == 0 {
+						continue
+					}
+					f := aOnly[r][col]
+					for c := col; c < nUnk; c++ {
+						aOnly[r][c] ^= cfMul(f, aOnly[rank][c])
+					}
+				}
+				rank++
+			}
+			solvable := false
+			for r := 0; r < rank; r++ {
+				nzCount := 0
+				nzCol := -1
+				for c := 0; c < nUnk; c++ {
+					if aOnly[r][c] != 0 {
+						nzCount++
+						nzCol = c
+					}
+				}
+				if nzCount == 1 && aOnly[r][nzCol] == 1 {
+					if _, already := d.sysCache[unkList[nzCol]]; !already {
+						solvable = true
+						break
+					}
+				}
+			}
+			if !solvable {
+				for _, ei := range compEqs {
+					d.eqs[ei].dirty = false
+				}
+				continue
+			}
+
+			// Solve strictly on the `rank` (<= nUnk <= 8) linearly independent basis rows!
+			maxLen := 0
+			for r := 0; r < rank; r++ {
+				if l := len(d.eqs[basisIdx[r]].rhs); l > maxLen {
+					maxLen = l
+				}
+			}
+			if maxLen > rlncMaxVecLen {
+				for _, ei := range compEqs {
+					d.eqs[ei].dirty = false
+				}
+				continue
+			}
+			A := make([][]byte, rank)
+			B := make([][]byte, rank)
+			for r := 0; r < rank; r++ {
+				ei := basisIdx[r]
 				row := make([]byte, nUnk)
 				for s, c := range d.eqs[ei].unknowns {
 					row[unkSet[s]] = c
@@ -391,11 +508,11 @@ func (d *rlncDecoder) solveAllLocked() []muxFrame {
 				A[r] = row
 				B[r] = rhs
 			}
-			// Reduced Row Echelon Form (RREF) over GF(2^8)
+			// Reduced Row Echelon Form (RREF) over GF(2^8) on the minimal basis (<= 8 rows)
 			pivRow := 0
-			for col := 0; col < nUnk && pivRow < mEq; col++ {
+			for col := 0; col < nUnk && pivRow < rank; col++ {
 				piv := -1
-				for r := pivRow; r < mEq; r++ {
+				for r := pivRow; r < rank; r++ {
 					if A[r][col] != 0 {
 						piv = r
 						break
@@ -415,7 +532,7 @@ func (d *rlncDecoder) solveAllLocked() []muxFrame {
 					}
 					cfScale(B[pivRow], inv)
 				}
-				for r := 0; r < mEq; r++ {
+				for r := 0; r < rank; r++ {
 					if r == pivRow || A[r][col] == 0 {
 						continue
 					}
@@ -428,7 +545,7 @@ func (d *rlncDecoder) solveAllLocked() []muxFrame {
 				pivRow++
 			}
 			// Extract any uniquely solved rows (single non-zero entry == 1)!
-			for r := 0; r < mEq; r++ {
+			for r := 0; r < rank; r++ {
 				nzCount := 0
 				nzCol := -1
 				for c := 0; c < nUnk; c++ {
@@ -454,6 +571,9 @@ func (d *rlncDecoder) solveAllLocked() []muxFrame {
 			if progress {
 				d.compactEqsLocked()
 				break
+			}
+			for _, ei := range compEqs {
+				d.eqs[ei].dirty = false
 			}
 		}
 		if !progress {

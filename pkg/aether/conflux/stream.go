@@ -2,7 +2,9 @@ package conflux
 
 import (
 	"encoding/binary"
+	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"sync"
@@ -100,6 +102,7 @@ func newStream(sess *Session, id uint32, target string, fromRemote bool) *Stream
 		sess:            sess,
 		id:              id,
 		ConnectTarget:   target,
+		accepted:        !fromRemote, // CF-07: locally-initiated streams are already owned locally, never eligible for acceptCh
 		txNextSeq:       1,
 		txPeerMaxOffset: initPeerWin,
 		rxNext:          1,
@@ -115,6 +118,31 @@ func newStream(sess *Session, id uint32, target string, fromRemote bool) *Stream
 
 // ZeroRTTTarget exposes the embedded 0-RTT CONNECT destination on server-accepted streams.
 func (st *Stream) ZeroRTTTarget() string { return st.ConnectTarget }
+
+// SessionID returns the hex-encoded Conflux session ID owning this stream,
+// enabling per-session isolation in downstream UDP/TCP quota trackers (CO-04).
+func (st *Stream) SessionID() string {
+	if st == nil || st.sess == nil {
+		return ""
+	}
+	return st.sess.IDHex
+}
+
+// SessionIDBytes returns the raw 16-byte Conflux session ID owning this stream.
+func (st *Stream) SessionIDBytes() [16]byte {
+	if st == nil || st.sess == nil {
+		return [16]byte{}
+	}
+	return st.sess.ID
+}
+
+// UserID returns the authenticated per-user ID of the owning Conflux session, if any.
+func (st *Stream) UserID() ([8]byte, bool) {
+	if st == nil || st.sess == nil {
+		return [8]byte{}, false
+	}
+	return st.sess.UserID()
+}
 
 // RxBufferedBytes returns the exact payload bytes currently buffered in this stream's RX queues.
 func (st *Stream) RxBufferedBytes() int64 {
@@ -156,9 +184,26 @@ func (st *Stream) rxHardCapBytes() int64 {
 	return c
 }
 
+// releaseCountedSlabLocked releases the backing slab reserved for an out-of-order non-data frame
+// when it is drained and dropped from rxBufMap (CF-12). Caller MUST hold st.rxMu.
+func (st *Stream) releaseCountedSlabLocked(nf muxFrame) {
+	slab := frameSlabBytes(nf)
+	if slab <= 0 {
+		return
+	}
+	st.rxSlabBytes -= slab
+	if st.rxSlabBytes < 0 {
+		st.rxSlabBytes = 0
+	}
+	st.sess.releaseRxSlab(slab)
+}
+
 func (st *Stream) appendRxFrameLocked(nf muxFrame, alreadyCounted bool) (woke bool, exceededCap bool) {
 	switch nf.cmd {
 	case cmdSYN:
+		if alreadyCounted {
+			st.releaseCountedSlabLocked(nf)
+		}
 		nf.release()
 		return false, false
 	case cmdSYNData:
@@ -244,11 +289,17 @@ func (st *Stream) appendRxFrameLocked(nf muxFrame, alreadyCounted bool) (woke bo
 		nf.release()
 		return false, false
 	case cmdFIN:
+		if alreadyCounted {
+			st.releaseCountedSlabLocked(nf)
+		}
 		nf.release()
 		st.rxClosed = true
 		st.rxEOFSeen = true
 		return true, false
 	case cmdRST:
+		if alreadyCounted {
+			st.releaseCountedSlabLocked(nf)
+		}
 		nf.release()
 		st.rxClosed = true
 		if !st.rxEOFSeen {
@@ -256,6 +307,9 @@ func (st *Stream) appendRxFrameLocked(nf muxFrame, alreadyCounted bool) (woke bo
 		}
 		return true, false
 	default:
+		if alreadyCounted {
+			st.releaseCountedSlabLocked(nf)
+		}
 		nf.release()
 		return false, false
 	}
@@ -364,9 +418,15 @@ func (st *Stream) onPeerWindowUpdate(consumed uint64, win uint32) {
 		win = minReceiveWindow
 	}
 	newMax := consumed + uint64(win)
+	if newMax < consumed {
+		newMax = math.MaxUint64 // CF-13: guard uint64 wraparound
+	}
 	st.txWinMu.Lock()
 	if !st.txPeerWinSeen {
 		st.txPeerWinSeen = true
+		if newMax < st.txSentBytes {
+			newMax = st.txSentBytes // CF-13: never shrink initial window below already-sent bytes
+		}
 		st.txPeerMaxOffset = newMax
 		st.txWinCond.Broadcast()
 	} else if newMax > st.txPeerMaxOffset {
@@ -665,7 +725,7 @@ func (st *Stream) Write(p []byte) (int, error) {
 	if synPend {
 		maxFirst := maxMuxPayload - 2 - len(synTarget)
 		if maxFirst < 1 {
-			maxFirst = 1
+			return 0, fmt.Errorf("conflux syn target length %d exceeds max %d", len(synTarget), maxMuxPayload-3)
 		}
 		want := len(p)
 		if want > maxFirst {
@@ -798,6 +858,10 @@ func (st *Stream) Write(p []byte) (int, error) {
 }
 
 func (st *Stream) CloseWrite() error {
+	return st.closeWriteBounded(150 * time.Millisecond)
+}
+
+func (st *Stream) closeWriteBounded(waitTimeout time.Duration) error {
 	st.txMu.Lock()
 	if st.txClosed {
 		st.txMu.Unlock()
@@ -832,9 +896,15 @@ func (st *Stream) CloseWrite() error {
 	st.sess.wakeTxWaiters()
 
 	if needSYN {
-		_ = st.sess.enqueueReliable(cmdSYN, st.id, synSeq, []byte(target), nil, nil)
+		if err := st.sess.enqueueReliableBounded(cmdSYN, st.id, synSeq, []byte(target), nil, waitTimeout); err != nil {
+			_ = st.sess.dispatchControlFrame(muxFrame{cmd: cmdRST, streamID: st.id})
+			return nil
+		}
 	}
-	_ = st.sess.enqueueReliable(cmdFIN, st.id, finSeq, nil, nil, nil)
+	if err := st.sess.enqueueReliableBounded(cmdFIN, st.id, finSeq, nil, nil, waitTimeout); err != nil {
+		// CF-05: Fall back to non-blocking cmdRST when unacked ring stays full past bounded wait.
+		_ = st.sess.dispatchControlFrame(muxFrame{cmd: cmdRST, streamID: st.id})
+	}
 	return nil
 }
 
@@ -905,12 +975,14 @@ func (st *Stream) drainRxLocked(reset bool) int64 {
 
 func (st *Stream) Close() error {
 	st.closeOnce.Do(func() {
-		_ = st.CloseWrite()
+		// CF-05: Release RX buffers and remove stream slot BEFORE attempting bounded CloseWrite
+		// so a full unacked ring can never pin RX slabs or stream slots during teardown.
 		discarded := st.drainRxLocked(true)
 		if discarded > 0 {
 			st.sess.onRxBytesConsumed(discarded, true)
 		}
 		st.sess.removeStream(st.id)
+		_ = st.closeWriteBounded(150 * time.Millisecond)
 	})
 	return nil
 }

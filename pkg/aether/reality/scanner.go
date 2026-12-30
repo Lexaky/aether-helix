@@ -97,15 +97,61 @@ type ScanOptions struct {
 	MaxHosts              int           // Max IPs to probe when scanning a CIDR/IP neighborhood (default 32)
 	Candidates            []string      // Optional explicit host:port candidate list to probe instead of/in addition to CIDR
 	SkipCertVerifyForTest bool          // ONLY for local loopback unit tests with self-signed mock donors (default false)
+	AllowPrivateForTest   bool          // ONLY for local loopback unit tests: disables post-DNS SSRF filter (default false, RL-06)
 }
 
 // VerifyDonorTLS13H2 connects to addr using TLS 1.3 with ALPN ["h2", "http/1.1"] and verifies
-// that the host is a genuine TLS 1.3 + H2 donor with a valid non-expired certificate.
+// that the host is a genuine TLS 1.3 + H2 donor with a valid non-expired WebPKI certificate.
 func VerifyDonorTLS13H2(ctx context.Context, addr, sni string) DonorCandidate {
-	return verifyDonorTLS13H2Internal(ctx, addr, sni, false)
+	return verifyDonorTLS13H2Internal(ctx, addr, sni, false, false)
 }
 
-func verifyDonorTLS13H2Internal(ctx context.Context, addr, sni string, skipVerifyForTest bool) DonorCandidate {
+// VerifyDonorTLS13H2AllowPrivate is identical to VerifyDonorTLS13H2 with an explicit
+// allowPrivate toggle for local loopback unit tests (RL-06).
+func VerifyDonorTLS13H2AllowPrivate(ctx context.Context, addr, sni string, allowPrivate bool) DonorCandidate {
+	return verifyDonorTLS13H2Internal(ctx, addr, sni, false, allowPrivate)
+}
+
+// selectDiscoveredDonorSNI selects a valid DNS hostname from leaf's SANs verified via Go's
+// stdlib x509.Certificate.VerifyHostname (RL-08). Non-wildcard DNS SANs are preferred first;
+// single-label wildcards (*.example.com) are verified using a synthetic subdomain ("www.")
+// instead of naive "*." stripping. Returns "" if no valid DNS SAN exists.
+func selectDiscoveredDonorSNI(leaf *x509.Certificate) string {
+	if leaf == nil {
+		return ""
+	}
+	// Pass 1: prefer explicit non-wildcard DNS SANs validated by stdlib VerifyHostname.
+	for _, raw := range leaf.DNSNames {
+		dn := strings.ToLower(strings.TrimSpace(raw))
+		if dn == "" || strings.HasPrefix(dn, "*") || net.ParseIP(dn) != nil {
+			continue
+		}
+		if leaf.VerifyHostname(dn) == nil {
+			return dn
+		}
+	}
+	// Pass 2: RFC 6125 single-label wildcard DNS SANs verified with a synthetic label.
+	for _, raw := range leaf.DNSNames {
+		dn := strings.ToLower(strings.TrimSpace(raw))
+		if !strings.HasPrefix(dn, "*.") {
+			continue
+		}
+		base := strings.TrimPrefix(dn, "*.")
+		if base == "" || !strings.Contains(base, ".") || strings.Contains(base, "*") || net.ParseIP(base) != nil {
+			continue
+		}
+		candHost := "www." + base
+		if leaf.VerifyHostname(candHost) == nil {
+			return candHost
+		}
+	}
+	return ""
+}
+
+func verifyDonorTLS13H2Internal(ctx context.Context, addr, sni string, skipVerifyForTest, allowPrivateForTest bool) DonorCandidate {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	cand := DonorCandidate{Addr: addr, SNI: sni}
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -129,7 +175,7 @@ func verifyDonorTLS13H2Internal(ctx context.Context, addr, sni string, skipVerif
 	}
 
 	t0 := time.Now()
-	d := netutil.NewNoMPTCPDialer(2500 * time.Millisecond)
+	d := netutil.NewSafeNoMPTCPDialer(2500*time.Millisecond, allowPrivateForTest)
 	raw, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		cand.Err = err
@@ -190,15 +236,28 @@ func verifyDonorTLS13H2Internal(ctx context.Context, addr, sni string, skipVerif
 		cand.CertIssuer = leaf.Issuer.CommonName
 		cand.CertNotAfter = leaf.NotAfter
 		if cand.SNI == "" {
-			if len(leaf.DNSNames) > 0 {
-				cand.SNI = strings.TrimPrefix(leaf.DNSNames[0], "*.")
-			} else if leaf.Subject.CommonName != "" {
-				cand.SNI = strings.TrimPrefix(leaf.Subject.CommonName, "*.")
+			cand.SNI = selectDiscoveredDonorSNI(leaf)
+			if cand.SNI == "" && skipVerifyForTest {
+				// Test-only fallback for self-signed mock certificates that omit DNS SANs.
+				if len(leaf.DNSNames) > 0 {
+					cand.SNI = leaf.DNSNames[0]
+				} else if leaf.Subject.CommonName != "" {
+					cand.SNI = leaf.Subject.CommonName
+				}
 			}
 		}
-		if !skipVerifyForTest && sni == "" && cand.SNI != "" {
-			// Verify the discovered leaf certificate chain against system roots for the discovered SNI.
-			if err := verifyDiscoveredCertChain(st.PeerCertificates, cand.SNI); err != nil {
+		if !skipVerifyForTest {
+			if sni == "" {
+				// RL-08: Fail closed whenever a discovered certificate lacks a valid DNS SAN.
+				if cand.SNI == "" {
+					cand.Err = errors.New("donor certificate missing valid DNS SAN/CN")
+					return cand
+				}
+				if err := verifyDiscoveredCertChain(st.PeerCertificates, cand.SNI); err != nil {
+					cand.Err = err
+					return cand
+				}
+			} else if err := leaf.VerifyHostname(sni); err != nil {
 				cand.Err = err
 				return cand
 			}
@@ -228,6 +287,12 @@ func verifyDiscoveredCertChain(certs []*x509.Certificate, sni string) error {
 	if len(certs) == 0 {
 		return errors.New("empty cert chain")
 	}
+	if strings.TrimSpace(sni) == "" {
+		return errors.New("empty donor hostname")
+	}
+	if err := certs[0].VerifyHostname(sni); err != nil {
+		return err
+	}
 	intermediates := x509.NewCertPool()
 	for _, c := range certs[1:] {
 		intermediates.AddCert(c)
@@ -243,6 +308,9 @@ func verifyDiscoveredCertChain(certs []*x509.Certificate, sni string) error {
 // in the same /24 subnet or CIDR (and/or explicit candidate list), filtering strictly to valid
 // TLS 1.3 + HTTP/2 donors and sorting results by ascending latency.
 func ScanNearbyDonors(ctx context.Context, targetCIDRorIP string, opts ScanOptions) []DonorCandidate {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if opts.Port <= 0 {
 		opts.Port = 443
 	}
@@ -313,7 +381,7 @@ func ScanNearbyDonors(ctx context.Context, targetCIDRorIP string, opts ScanOptio
 			defer func() { <-sem }()
 			pctx, cancel := context.WithTimeout(ctx, opts.Timeout)
 			defer cancel()
-			cand := verifyDonorTLS13H2Internal(pctx, addr, sni, opts.SkipCertVerifyForTest)
+			cand := verifyDonorTLS13H2Internal(pctx, addr, sni, opts.SkipCertVerifyForTest, opts.AllowPrivateForTest)
 			if cand.Valid {
 				mu.Lock()
 				results = append(results, cand)
@@ -424,8 +492,9 @@ type DonorPoolOptions struct {
 	ProbeFunc        func(addr, sni string) (*DonorProfile, error)
 	CooldownBase     time.Duration // Initial backoff when a donor fails/rate-limits (default 30s)
 	CooldownMax      time.Duration // Maximum exponential backoff cooldown (default 15m)
-	FailureThreshold int           // Failures within FailureWindow before triggering rotation (default 5)
-	FailureWindow    time.Duration // Sliding time window for counting donor failures (default 60s)
+	FailureThreshold    int           // Failures within FailureWindow before triggering rotation (default 5)
+	FailureWindow       time.Duration // Sliding time window for counting donor failures (default 60s)
+	AllowPrivateForTest bool          // ONLY for local loopback unit tests: disables post-DNS SSRF filter in default ProbeFunc (RL-06)
 }
 
 // DonorPool manages a thread-safe rotating pool of TLS 1.3 + H2 0x1301 ParityCompatible
@@ -472,7 +541,10 @@ func NewDonorPool(candidates []string, opts ...DonorPoolOptions) *DonorPool {
 		cfg = opts[0]
 	}
 	if cfg.ProbeFunc == nil {
-		cfg.ProbeFunc = ProbeDonorProfile
+		allowPriv := cfg.AllowPrivateForTest
+		cfg.ProbeFunc = func(addr, sni string) (*DonorProfile, error) {
+			return probeDonorProfile(addr, sni, allowPriv)
+		}
 	}
 	if cfg.CooldownBase <= 0 {
 		cfg.CooldownBase = defaultDonorCooldownBase
@@ -594,6 +666,45 @@ func (p *DonorPool) SNIs() []string {
 		}
 	}
 	return out
+}
+
+// LookupDonorForSNI returns the exact configured DonorPool host:port matching sni
+// (strictly against configured pool entries — never untrusted client input, RL-03).
+func (p *DonorPool) LookupDonorForSNI(sni string) (string, bool) {
+	if p == nil {
+		return "", false
+	}
+	target := strings.ToLower(strings.TrimSpace(sni))
+	if target == "" || net.ParseIP(target) != nil {
+		return "", false
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	// Pass 1: exact match against configured entry SNI or probed profile SNI.
+	for _, e := range p.entries {
+		if strings.ToLower(strings.TrimSpace(e.SNI)) == target {
+			return e.Addr, true
+		}
+		if e.Profile != nil && strings.ToLower(strings.TrimSpace(e.Profile.SNI)) == target {
+			return e.Addr, true
+		}
+	}
+	// Pass 2: exact or wildcard match against probed certificate CN/DNSNames.
+	for _, e := range p.entries {
+		if e.Profile == nil {
+			continue
+		}
+		if cn := strings.ToLower(strings.TrimSpace(e.Profile.CertCN)); cn != "" && matchSNIPattern(target, cn) {
+			return e.Addr, true
+		}
+		for _, dn := range e.Profile.CertDNSNames {
+			pat := strings.ToLower(strings.TrimSpace(dn))
+			if pat != "" && matchSNIPattern(target, pat) {
+				return e.Addr, true
+			}
+		}
+	}
+	return "", false
 }
 
 // Active returns the currently selected donor address, SNI, and cached DonorProfile.

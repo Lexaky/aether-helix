@@ -25,10 +25,11 @@ const DefaultPaddingSchemeRaw = `stop=8
 7=260-940`
 
 const (
-	maxPaddingSchemeBytes = 4096
-	maxPaddingStop        = 64
-	maxPaddingTokens      = 32
-	maxPaddingChunkSize   = 16384
+	maxPaddingSchemeBytes      = 4096
+	maxPaddingStop             = 64
+	maxPaddingTokens           = 32
+	maxPaddingChunkSize        = 16384
+	maxTotalPaddingSchemeBytes = 256 * 1024 // TR-16: cap total worst-case waste padding across all rules
 )
 
 type paddingToken struct {
@@ -78,6 +79,7 @@ func ParsePaddingScheme(raw string) (*PaddingScheme, error) {
 	var normLines []string
 	stop := 0
 	hasStop := false
+	totalMaxBytes := 0
 	rules := make(map[int][]paddingToken)
 
 	for _, line := range lines {
@@ -129,6 +131,10 @@ func ParsePaddingScheme(raw string) (*PaddingScheme, error) {
 			hi, err2 := strconv.Atoi(strings.TrimSpace(hiStr))
 			if err1 != nil || err2 != nil || lo < 0 || hi < lo || hi > maxPaddingChunkSize {
 				return nil, fmt.Errorf("anytls_tcp: invalid size range %q in packet %d", p, pktIdx)
+			}
+			totalMaxBytes += hi
+			if totalMaxBytes > maxTotalPaddingSchemeBytes {
+				return nil, fmt.Errorf("anytls_tcp: padding scheme total size %d exceeds cap %d", totalMaxBytes, maxTotalPaddingSchemeBytes)
 			}
 			toks = append(toks, paddingToken{minSize: lo, maxSize: hi})
 			normParts = append(normParts, fmt.Sprintf("%d-%d", lo, hi))

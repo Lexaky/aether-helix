@@ -63,6 +63,9 @@ func (e *fecEncoder) SetGroupSize(k int) {
 // AddData feeds one data packet into the active FEC block. When K packets have been accumulated,
 // it returns (groupID, encodedParityBytes, true) and resets for the next block.
 func (e *fecEncoder) AddData(subSeq uint32, data []byte) (uint32, []byte, bool) {
+	if len(data) == 0 || len(data) > maxUDPPayload {
+		return 0, nil, false
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -134,6 +137,9 @@ func newFECDecoder(capSize int) *fecDecoder {
 }
 
 func (d *fecDecoder) RecordData(subSeq uint32, data []byte) {
+	if len(data) == 0 || len(data) > maxUDPPayload {
+		return
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if _, exists := d.recent[subSeq]; exists {
@@ -172,8 +178,13 @@ func (d *fecDecoder) Recover(parityWire []byte) (uint32, []byte, bool) {
 	for i := 0; i < k; i++ {
 		subSeqs[i] = binary.BigEndian.Uint32(parityWire[off : off+4])
 		origLens[i] = int(binary.BigEndian.Uint16(parityWire[off+4 : off+6]))
-		if origLens[i] > maxLen {
+		if origLens[i] <= 0 || origLens[i] > maxLen || origLens[i] > maxUDPPayload {
 			return 0, nil, false
+		}
+		for j := 0; j < i; j++ {
+			if subSeqs[j] == subSeqs[i] {
+				return 0, nil, false
+			}
 		}
 		off += 6
 	}
@@ -204,10 +215,16 @@ func (d *fecDecoder) Recover(parityWire []byte) (uint32, []byte, bool) {
 		if j == missingIdx {
 			continue
 		}
+		if len(have[j]) != origLens[j] || len(have[j]) > len(acc) {
+			return 0, nil, false
+		}
 		fec.AddMul(acc[:len(have[j])], byte(j+1), have[j])
 	}
 	inv := fec.Inv(byte(missingIdx + 1))
 	fec.Scale(acc, inv)
+	if origLens[missingIdx] <= 0 || origLens[missingIdx] > len(acc) {
+		return 0, nil, false
+	}
 	recovered := acc[:origLens[missingIdx]]
 	d.RecordData(subSeqs[missingIdx], recovered)
 	return subSeqs[missingIdx], recovered, true

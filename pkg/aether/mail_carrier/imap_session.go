@@ -2,6 +2,7 @@ package mail_carrier
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/base64"
@@ -230,6 +231,10 @@ func dialRawConn(ctx context.Context, cfg Config) (net.Conn, error) {
 		return nil, err
 	}
 	if cfg.UsePlainTCP {
+		if !isLoopbackHost(cfg.ServerAddr) {
+			_ = raw.Close()
+			return nil, fmt.Errorf("mail_carrier: UsePlainTCP refused for non-loopback host %q", cfg.ServerAddr)
+		}
 		return raw, nil
 	}
 
@@ -270,16 +275,70 @@ func (a ctxDialerAdapter) DialContext(ctx context.Context, network, addr string)
 	return a.fn(ctx, network, addr)
 }
 
+type bufferedConn struct {
+	net.Conn
+	r io.Reader
+}
+
+func (b *bufferedConn) Read(p []byte) (int, error) {
+	return b.r.Read(p)
+}
+
+func redactURLString(raw string) string {
+	schemeEnd := strings.Index(raw, "://")
+	rest := raw
+	prefix := ""
+	if schemeEnd >= 0 {
+		prefix = raw[:schemeEnd+3]
+		rest = raw[schemeEnd+3:]
+	}
+	slashIdx := strings.IndexByte(rest, '/')
+	authority := rest
+	suffix := ""
+	if slashIdx >= 0 {
+		authority = rest[:slashIdx]
+		suffix = rest[slashIdx:]
+	}
+	if atIdx := strings.LastIndexByte(authority, '@'); atIdx >= 0 {
+		return prefix + "[REDACTED]@" + authority[atIdx+1:] + suffix
+	}
+	return raw
+}
+
+func redactProxyErr(rawURL string, err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	if rawURL != "" {
+		redacted := redactURLString(rawURL)
+		if redacted != rawURL {
+			msg = strings.ReplaceAll(msg, rawURL, redacted)
+		}
+	}
+	// Defensive: also mask any quoted URL containing user:pass@ inside url.Error.
+	if strings.Contains(msg, "@") && strings.Contains(msg, "://") {
+		parts := strings.Split(msg, "\"")
+		for i := range parts {
+			if strings.Contains(parts[i], "://") && strings.Contains(parts[i], "@") {
+				parts[i] = redactURLString(parts[i])
+			}
+		}
+		msg = strings.Join(parts, "\"")
+	}
+	return errors.New(msg)
+}
+
 func dialViaProxy(ctx context.Context, rawProxyURL, targetAddr string, baseDial func(ctx context.Context, network, addr string) (net.Conn, error)) (net.Conn, error) {
 	u, err := url.Parse(rawProxyURL)
 	if err != nil {
-		return nil, fmt.Errorf("invalid mail proxy url: %w", err)
+		return nil, fmt.Errorf("invalid mail proxy url: %w", redactProxyErr(rawProxyURL, err))
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "socks5", "socks5h":
 		d, err := proxy.FromURL(u, ctxDialerAdapter{fn: baseDial})
 		if err != nil {
-			return nil, fmt.Errorf("socks5 proxy init: %w", err)
+			return nil, fmt.Errorf("socks5 proxy init: %w", redactProxyErr(rawProxyURL, err))
 		}
 		if cd, ok := d.(proxy.ContextDialer); ok {
 			return cd.DialContext(ctx, "tcp", targetAddr)
@@ -322,20 +381,35 @@ func dialViaProxy(ctx context.Context, rawProxyURL, targetAddr string, baseDial 
 			cred := base64.StdEncoding.EncodeToString([]byte(u.User.Username() + ":" + pwd))
 			req.Header.Set("Proxy-Authorization", "Basic "+cred)
 		}
+		// TR-15: Bind ctx deadline & cancellation around HTTP CONNECT exchange and preserve buffered bytes.
+		stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
+		if dl, ok := ctx.Deadline(); ok {
+			_ = conn.SetDeadline(dl)
+		} else {
+			_ = conn.SetDeadline(time.Now().Add(defaultDialTimeout))
+		}
 		if err := req.Write(conn); err != nil {
+			stopCancel()
 			_ = conn.Close()
 			return nil, fmt.Errorf("http proxy CONNECT write: %w", err)
 		}
 		br := bufio.NewReader(conn)
 		resp, err := http.ReadResponse(br, req)
+		stopCancel()
 		if err != nil {
 			_ = conn.Close()
 			return nil, fmt.Errorf("http proxy CONNECT read: %w", err)
 		}
 		_ = resp.Body.Close()
+		_ = conn.SetDeadline(time.Time{})
 		if resp.StatusCode != http.StatusOK {
 			_ = conn.Close()
 			return nil, fmt.Errorf("http proxy CONNECT rejected: %s", resp.Status)
+		}
+		if buffered := br.Buffered(); buffered > 0 {
+			peeked, _ := br.Peek(buffered)
+			bufCopy := append([]byte(nil), peeked...)
+			return &bufferedConn{Conn: conn, r: io.MultiReader(bytes.NewReader(bufCopy), conn)}, nil
 		}
 		return conn, nil
 	default:
@@ -508,7 +582,7 @@ func (s *imapSession) resolveFolders(ctx context.Context, isServer bool) (txFold
 		return draftsFolder, draftsFolder, true, nil
 	}
 
-	c2sName, s2cName := dedicatedFolderNames(s.cfg.Channel)
+	c2sName, s2cName := dedicatedFolderNamesForConfig(s.cfg)
 	ensureFolder := func(name string) (string, bool) {
 		if actual, ok := existing[strings.ToLower(name)]; ok {
 			return actual, true
@@ -616,7 +690,10 @@ func (s *imapSession) fetchDraftsStream(
 	stop := context.AfterFunc(fctx, func() { _ = s.Close() })
 	defer stop()
 
-	bodySec := &imap.FetchItemBodySection{Peek: true}
+	bodySec := &imap.FetchItemBodySection{
+		Peek:    true,
+		Partial: &imap.SectionPartial{Offset: 0, Size: int64(maxMIMECodedBytes) + 1},
+	}
 	fetchOpts := &imap.FetchOptions{
 		UID:         true,
 		Flags:       true,
@@ -632,32 +709,64 @@ func (s *imapSession) fetchDraftsStream(
 			if msgData == nil {
 				break
 			}
-			m, merr := msgData.Collect()
-			if merr != nil {
-				_ = fetchCmd.Close()
-				return localMin, localMax, localCount, fmt.Errorf("imap UID FETCH item: %w", merr)
+			// TR-06: Stream items with msgData.Next() + io.LimitReader instead of unbounded msgData.Collect(),
+			// so a hostile IMAP server ignoring Partial cannot OOM the process.
+			var (
+				uid     imap.UID
+				flags   []imap.Flag
+				rawBody []byte
+			)
+			for {
+				item := msgData.Next()
+				if item == nil {
+					break
+				}
+				switch it := item.(type) {
+				case imapclient.FetchItemDataUID:
+					uid = it.UID
+				case imapclient.FetchItemDataFlags:
+					flags = it.Flags
+				case imapclient.FetchItemDataBodySection:
+					if it.Literal == nil {
+						continue
+					}
+					if it.Literal.Size() > int64(maxMIMECodedBytes) {
+						_ = fetchCmd.Close()
+						_ = s.Close()
+						return localMin, localMax, localCount, fmt.Errorf("imap UID FETCH body literal %d exceeds limit %d", it.Literal.Size(), maxMIMECodedBytes)
+					}
+					data, rerr := io.ReadAll(io.LimitReader(it.Literal, int64(maxMIMECodedBytes)+1))
+					if rerr != nil {
+						_ = fetchCmd.Close()
+						return localMin, localMax, localCount, fmt.Errorf("imap UID FETCH body read: %w", rerr)
+					}
+					if len(data) > maxMIMECodedBytes {
+						_ = fetchCmd.Close()
+						_ = s.Close()
+						return localMin, localMax, localCount, fmt.Errorf("imap UID FETCH body exceeds limit %d", maxMIMECodedBytes)
+					}
+					if len(rawBody) == 0 || it.MatchCommand(bodySec) {
+						rawBody = data
+					}
+				}
 			}
-			if m == nil || m.UID == 0 || m.UID < minUID || hasDeletedFlag(m.Flags) {
+			if uid == 0 || uid < minUID || hasDeletedFlag(flags) {
 				continue
 			}
-			if _, seen := skipUIDs[m.UID]; seen {
+			if _, seen := skipUIDs[uid]; seen {
 				continue
 			}
-			if localMin == 0 || m.UID < localMin {
-				localMin = m.UID
+			if localMin == 0 || uid < localMin {
+				localMin = uid
 			}
-			if m.UID > localMax {
-				localMax = m.UID
-			}
-			rawBody := m.FindBodySection(bodySec)
-			if len(rawBody) == 0 && len(m.BodySection) > 0 {
-				rawBody = m.BodySection[0].Bytes
+			if uid > localMax {
+				localMax = uid
 			}
 			if len(rawBody) == 0 {
 				continue
 			}
 			localCount++
-			if onDraft != nil && !onDraft(fetchedDraft{UID: m.UID, Body: rawBody}) {
+			if onDraft != nil && !onDraft(fetchedDraft{UID: uid, Body: rawBody}) {
 				_ = fetchCmd.Close()
 				return localMin, localMax, localCount, nil
 			}
@@ -669,21 +778,28 @@ func (s *imapSession) fetchDraftsStream(
 	}
 
 	// Fast path: dedicated folder after * EXISTS with no open UID gap -> zero UID SEARCH RTT!
+	// TR-06: Cap directRange to maxFetchBatchUIDs=48 so a mailbox burst never triggers an unbounded FETCH.
 	if directRange && subjectFilter == "" {
 		var uidRange imap.UIDSet
 		startUID := minUID
 		if startUID == 0 {
 			startUID = 1
 		}
-		uidRange.AddRange(startUID, 0) // RFC 3501 minUID:*
+		endUID := startUID + imap.UID(maxFetchBatchUIDs) - 1
+		if endUID < startUID {
+			endUID = 0
+		}
+		uidRange.AddRange(startUID, endUID)
 		lmin, lmax, lc, derr := streamSet(uidRange)
-		if derr == nil {
+		if derr == nil && lc > 0 {
 			return lmin, lmax, lc, nil
 		}
-		// Only fall back to UID SEARCH on an IMAP protocol NO/BAD error; hard socket errors return immediately.
-		var imapErr *imap.Error
-		if !errors.As(derr, &imapErr) {
-			return lmin, lmax, lc, derr
+		if derr != nil {
+			// Only fall back to UID SEARCH on an IMAP protocol NO/BAD error; hard socket errors return immediately.
+			var imapErr *imap.Error
+			if !errors.As(derr, &imapErr) {
+				return lmin, lmax, lc, derr
+			}
 		}
 	}
 

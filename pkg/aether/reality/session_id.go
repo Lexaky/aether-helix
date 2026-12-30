@@ -5,12 +5,21 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"golang.org/x/crypto/chacha20poly1305"
 	"lukechampine.com/blake3"
 	"proto-lab/pkg/fep"
 	"time"
 )
+
+var o1DummySecret string
+
+func init() {
+	var b [32]byte
+	_, _ = rand.Read(b[:])
+	o1DummySecret = hex.EncodeToString(b[:])
+}
 
 func deriveKey(psk string) [32]byte {
 	return blake3.Sum256([]byte("aether-reality-key-v1:" + psk))
@@ -369,12 +378,15 @@ func verifyO1UserSessionIDWithFlags(
 
 	sec, found := lookup(uid)
 	if !found || sec == "" || uid == ([8]byte{}) {
-		// Equalize work between miss and bad-tag hit to avoid micro-timing side-channel.
-		var dummyKey [32]byte
+		// Equalize work between miss and bad-tag hit to avoid micro-timing side-channel (CR-07):
+		// execute full deriveO1UserAuthKey + ChaCha20-Poly1305 Open with per-boot random dummy secret.
+		dummyKey := deriveO1UserAuthKey(o1DummySecret, ss, chRandom, uid)
 		if daead, err := chacha20poly1305.New(dummyKey[:]); err == nil {
 			var sink [8]byte
 			_, _ = daead.Open(sink[:0], nonce, sid[8:32], fullAAD)
+			clear(sink[:])
 		}
+		clear(dummyKey[:])
 		return AuthNone, [8]byte{}, "", 0, false
 	}
 

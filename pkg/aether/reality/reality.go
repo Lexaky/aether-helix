@@ -38,9 +38,11 @@ const (
 	OSProfileAndroid = "android"
 
 	defaultMaxConcurrentFallbacks = 64
+	defaultMaxFallbacksPerIP      = 4
 	defaultMaxConcurrentSniffs    = 256
 	defaultMaxSniffsPerIP         = 32
 	defaultFallbackIdleTimeout    = 30 * time.Second
+	defaultFallbackWriteTimeout   = 5 * time.Second
 	defaultFallbackMaxLifetime    = 120 * time.Second
 	defaultFallbackHalfCloseGrace = 2 * time.Second
 	defaultParityRefreshMin       = 6 * time.Hour
@@ -49,7 +51,7 @@ const (
 	defaultWarmTTLMin             = 15 * time.Second
 	defaultWarmTTLMax             = 25 * time.Second
 	defaultFirstByteSniffTimeout  = 1800 * time.Millisecond
-	defaultChunkSniffTimeout      = 1500 * time.Millisecond
+	defaultChunkSniffTimeout      = 1200 * time.Millisecond
 	defaultMaxTotalSniffTimeout   = 3000 * time.Millisecond
 )
 
@@ -112,11 +114,17 @@ type ListenerOptions struct {
 	AutoScanDonor          bool                                                                  // If true and primary donor fails, probe DonorPool / DonorList / DefaultDonors for clean TLS1.3+H2 donor
 	ParityRefreshInterval  time.Duration                                                         // Parity recalibration & rotation interval (default randomized 6-12h)
 	MaxConcurrentFallbacks int                                                                   // Semaphore limit for concurrent Zero-Parse fallback splices (default 64)
+	MaxFallbacksPerIP      int                                                                   // Per-IP / per-/24 (IPv4) / per-/56 (IPv6) concurrent fallback cap (default 4, RL-07)
 	MaxConcurrentSniffs    int                                                                   // Semaphore limit for concurrent pre-auth ClientHello sniffs (default 256)
 	MaxSniffsPerIP         int                                                                   // Per-source-IP concurrent pre-auth sniff cap (default 32)
 	FallbackIdleTimeout    time.Duration                                                         // Per-splice idle read/write timeout (default 30s)
 	FallbackMaxLifetime    time.Duration                                                         // Hard max lifetime of a fallback splice (default 120s)
+	FirstByteSniffTimeout  time.Duration                                                         // Pre-splice wait before transparently forwarding idle 0-byte conns to donor (default 1800ms, RL-04)
 	SkipInitialProbe       bool                                                                  // Skip synchronous initial donor probe (useful for fast startup / isolated unit tests)
+	AllowPrivateDonorForTest bool                                                                // ONLY for local loopback unit tests: disables post-DNS SSRF IP filter on donor dials (default false, RL-06)
+	UserSNIValidator       func(userID [8]byte, sni string) bool                                 // Optional Block-A-Mole (R7) per-user SNI subset enforcement (RL-02); false -> silent donor fallback
+	AllowBridgeRelay       func(userID [8]byte, hasUser bool) bool                               // Optional predicate authorizing FlagBridgeRelay=0x01 on direct auth (default nil -> ignore FlagBridgeRelay, XV-CP-03/RL-14)
+	BridgeRelayPSK         string                                                                // Optional dedicated Hop-2 bridge PSK automatically authorized to assert FlagBridgeRelay (XV-CP-03/RL-14)
 	SigningKeyRSA          crypto.Signer                                                         // Optional persistent RSA-2048 signing key so certpin stays stable for RSA donors across restarts
 	AllowedSNIs            []string                                                              // Optional additional SNIs permitted for authenticated Reality handshakes
 	DisableTrafficProbe    bool                                                                  // Disable background CenShaper per-donor HTTP/2 traffic profiling

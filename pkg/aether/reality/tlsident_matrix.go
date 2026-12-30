@@ -395,8 +395,8 @@ func RunDeterministicTLSidentMatrix(ctx context.Context) (TLSidentMatrixReport, 
 			continue
 		}
 
-		// Probe donor profile using exact production ProbeDonorProfile
-		prof, perr := ProbeDonorProfile(donorAddr, sp.SNI)
+		// Probe local loopback mock donor profile (allowPrivate=true strictly for offline matrix mock)
+		prof, perr := ProbeDonorProfileAllowPrivate(donorAddr, sp.SNI, true)
 		if perr != nil || prof == nil {
 			res.Error = fmt.Sprintf("ProbeDonorProfile: %v", perr)
 			stopDonor()
@@ -422,10 +422,10 @@ func RunDeterministicTLSidentMatrix(ctx context.Context) (TLSidentMatrixReport, 
 				report.Stacks = append(report.Stacks, res)
 				continue
 			}
-			pool := NewDonorPool([]string{donorAddr, liveGoodAddr})
+			pool := NewDonorPool([]string{donorAddr, liveGoodAddr}, DonorPoolOptions{AllowPrivateForTest: true})
 			pickedAddr, _, _, ok := pool.ProbeAndSelectInitial(nil)
 			// Also test active demotion if non-parity donor were somehow active
-			pool2 := NewDonorPool([]string{donorAddr, liveGoodAddr})
+			pool2 := NewDonorPool([]string{donorAddr, liveGoodAddr}, DonorPoolOptions{AllowPrivateForTest: true})
 			_, activeOK := pool2.ProbeActive()
 			stopLiveGood()
 			res.DemotedAutomatically = !res.ParityCompatible && ok && pickedAddr == liveGoodAddr && !activeOK
@@ -462,8 +462,9 @@ func RunDeterministicTLSidentMatrix(ctx context.Context) (TLSidentMatrixReport, 
 		cert, _ := GenerateParityCert(sp.SNI, prof)
 
 		rl := NewListenerWithOptions(rlRawLn, cert, psk, donorAddr, nil, ListenerOptions{
-			ServerStaticSeed:    seed,
-			DisableTrafficProbe: true,
+			ServerStaticSeed:         seed,
+			DisableTrafficProbe:      true,
+			AllowPrivateDonorForTest: true,
 		})
 		// Wait briefly for initial donor parity probe to settle
 		dl := time.Now().Add(2 * time.Second)

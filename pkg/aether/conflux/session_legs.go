@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"proto-lab/pkg/aether/carrier"
 	"proto-lab/pkg/aether/helix_crypto"
 	"time"
@@ -19,6 +20,8 @@ func (s *Session) AddClientLeg(raw io.ReadWriteCloser, carrierName string, allow
 	return s.attachClientLegMode(raw, carrierName, false, allowZeroRTT)
 }
 
+// resolveLegCB resolves outer channel binding walking Unwrap/NetConn/UnderlyingConn
+// wrappers for full parity with helix_crypto.resolveChannelBinding (CF-15).
 func resolveLegCB(raw io.ReadWriteCloser, opts helix_crypto.Options) []byte {
 	if len(opts.ChannelBinding) > 0 {
 		return opts.ChannelBinding
@@ -28,12 +31,49 @@ func resolveLegCB(raw io.ReadWriteCloser, opts helix_crypto.Options) []byte {
 			return cb
 		}
 	}
-	if p, ok := raw.(helix_crypto.ChannelBindingProvider); ok {
-		if cb, err := p.HelixChannelBinding(); err == nil && len(cb) > 0 {
-			return cb
+	cur := any(raw)
+	for depth := 0; cur != nil && depth < 8; depth++ {
+		if p, ok := cur.(helix_crypto.ChannelBindingProvider); ok {
+			if cb, err := p.HelixChannelBinding(); err == nil && len(cb) > 0 {
+				return cb
+			}
 		}
+		if u, ok := cur.(interface{ Unwrap() io.ReadWriteCloser }); ok {
+			nxt := u.Unwrap()
+			if nxt == cur {
+				break
+			}
+			cur = nxt
+			continue
+		}
+		if u, ok := cur.(interface{ NetConn() net.Conn }); ok {
+			nxt := u.NetConn()
+			if nxt == cur {
+				break
+			}
+			cur = nxt
+			continue
+		}
+		if u, ok := cur.(interface{ UnderlyingConn() net.Conn }); ok {
+			nxt := u.UnderlyingConn()
+			if nxt == cur {
+				break
+			}
+			cur = nxt
+			continue
+		}
+		break
 	}
 	return nil
+}
+
+// isAnonymousOuterCarrier reports carriers where outer per-user AuthenticatedUser() is absent
+// (ZTB bridge, Mail, anonymous relays), so HLR6 0-RTT must be skipped for HLXA sessions (XV-CP-05).
+func isAnonymousOuterCarrier(name string) bool {
+	if isHighLatencyMailCarrier(name) || name == "imap" || name == "censorless" || name == "storage" || name == "ztb" {
+		return true
+	}
+	return len(name) >= 4 && name[:4] == "ztb-"
 }
 
 func encodeAttachV2(sid [16]byte, lastRx uint64, rxConsumed uint64, streamWin uint32, sessWin uint32, padLen int) []byte {
@@ -180,10 +220,17 @@ func (s *Session) attachClientLegMode(raw io.ReadWriteCloser, carrierName string
 	s.legMu.Unlock()
 
 	forceFull := s.forceFullHandshake.Swap(false)
-	use0RTT := allowZeroRTT && !forceFull && hasRes && (legsSoFar%uint64(s.cfg.PQRefreshEvery) != 0)
+	isHLXA := s.opts.AnonPQUserID != ([8]byte{})
+	// XV-CP-05: Skip HLR6 0-RTT on HLXA sessions over bridge/mail/anonymous carriers (or after a prior
+	// HLR6 failure) because HLR6 masks with userSecret while outer per-user auth is absent; use folded 1-RTT directly.
+	skipZeroRTT := isHLXA && (isAnonymousOuterCarrier(carrierName) || s.disableZeroRTTForAnonPQ.Load())
+	use0RTT := allowZeroRTT && !forceFull && !skipZeroRTT && hasRes && (legsSoFar%uint64(s.cfg.PQRefreshEvery) != 0)
 	if use0RTT {
 		hs, err := helix_crypto.ClientResume0RTT(raw, s.psk, s.ID, resSecret, s.opts)
 		if err != nil {
+			if isHLXA {
+				s.disableZeroRTTForAnonPQ.Store(true)
+			}
 			_ = raw.Close()
 			return err
 		}
@@ -209,9 +256,17 @@ func (s *Session) attachClientLegMode(raw io.ReadWriteCloser, carrierName string
 		attachTag = helix_crypto.ComputeAttachTag(masterSecret, s.ID, attachNonce[:], legCB)
 	}
 
-	// Fold authenticated opAttachV2 directly into HLX9/HLC9 ClientHello so secondary legs
+	// Fold authenticated opAttachV2 directly into HLX9/HLC9/HLXA ClientHello so secondary legs
 	// prove SessionMaster in 1 RTT without a standalone post-handshake attach round-trip.
 	hsOpts := s.opts
+	var usedAnonPQEpoch uint64
+	if hsOpts.AnonPQUserID != ([8]byte{}) {
+		// XV-CP-01: Dynamically pull live (epoch, ek) from AnonPQProvider or UpdateAnonPQKey instead of frozen s.opts!
+		ep, ek := s.currentAnonPQKey()
+		hsOpts.AnonPQEpoch = ep
+		hsOpts.AnonPQEK = ek
+		usedAnonPQEpoch = ep
+	}
 	hsOpts.HandshakePayload = encodeAttachV2Auth(
 		s.ID,
 		s.lastContiguousRx(),
@@ -226,6 +281,21 @@ func (s *Session) attachClientLegMode(raw io.ReadWriteCloser, carrierName string
 	hs, err := helix_crypto.ClientHandshake(raw, s.psk, hsOpts)
 	if err != nil {
 		_ = raw.Close()
+		if usedAnonPQEpoch > 0 {
+			// XV-CP-01: Clear stale cached epoch on HLXA dial failure (e.g. ErrAnonPQEpochUnknown)
+			// and notify caller/FailoverManager so retry falls back cleanly instead of infinite loop!
+			s.anonPQMu.Lock()
+			if s.anonPQEpoch == usedAnonPQEpoch {
+				s.anonPQEpoch = 0
+				s.anonPQEK = nil
+				s.anonPQCleared = true
+			}
+			onErr := s.onAnonPQError
+			s.anonPQMu.Unlock()
+			if onErr != nil {
+				onErr(usedAnonPQEpoch, err)
+			}
+		}
 		return err
 	}
 	if s.IsClosed() {
@@ -432,6 +502,13 @@ func (s *Session) registerLegWithPendingRes(hs *helix_crypto.Stream, carrierName
 		old.closeDone()
 		_ = old.hs.Close()
 	}
+	if len(toClose) > 0 {
+		s.txMu.Lock()
+		for _, old := range toClose {
+			s.clearUnackedLegIDLocked(old.id)
+		}
+		s.txMu.Unlock()
+	}
 
 	if wasEmpty || replaceAll {
 		s.txMu.Lock()
@@ -595,6 +672,9 @@ func (s *Session) removeLegNoRequeue(legID uint64) {
 		s.bandit.Remove(removed.id)
 		removed.closeDone()
 		_ = removed.hs.Close()
+		s.txMu.Lock()
+		s.clearUnackedLegIDLocked(removed.id)
+		s.txMu.Unlock()
 		s.wakeBulkTx()
 		if !s.IsClosed() && (s.rxSessionConsumed.Load() > 0 || s.activeStreamCount.Load() > 0) {
 			s.winSyncNeeded.Store(true)
@@ -635,9 +715,13 @@ func (s *Session) removeLeg(legID uint64, broken bool) {
 		_ = removed.hs.Close()
 		if broken {
 			s.txMu.Lock()
+			s.clearUnackedLegIDLocked(removed.id)
 			s.requeueUnackedLocked()
 			s.txMu.Unlock()
 		} else {
+			s.txMu.Lock()
+			s.clearUnackedLegIDLocked(removed.id)
+			s.txMu.Unlock()
 			s.wakeBulkTx()
 		}
 		// CODE-P0-3: Any cmdWindowUpdate queued on the dying leg may be lost -> trigger window re-sync!

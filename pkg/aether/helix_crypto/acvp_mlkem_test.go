@@ -217,7 +217,10 @@ func TestACVPMLKEM768CorruptedCiphertextImplicitRejectionAndNoReplayPollution(t 
 	if err != nil {
 		t.Fatalf("gen cliPQ: %v", err)
 	}
-	ekWire := KemeleonEncodeEK768(cliPQ.EncapsulationKey().Bytes())
+	ekWire, err := KemeleonEncodeEK768Checked(cliPQ.EncapsulationKey().Bytes())
+	if err != nil {
+		t.Fatalf("KemeleonEncodeEK768Checked: %v", err)
+	}
 	pqWire, err := MarshalPQMaskedIdentity(pqID)
 	if err != nil {
 		t.Fatalf("MarshalPQMaskedIdentity: %v", err)

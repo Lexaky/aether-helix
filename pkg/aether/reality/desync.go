@@ -150,7 +150,9 @@ func (d *desyncConn) Write(p []byte) (int, error) {
 	if d.done.Load() {
 		return d.Conn.Write(p)
 	}
-	d.done.Store(true)
+	// LIFO defer order: store done=true strictly AFTER all desync fragments finish writing
+	// and BEFORE releasing d.wMu, preventing concurrent Write interleaving (RL-13).
+	defer d.done.Store(true)
 
 	switch d.mode {
 	case DesyncTLSRecSoft:
@@ -242,6 +244,9 @@ func writeAll(c net.Conn, b []byte) error {
 		n, err := c.Write(b)
 		if err != nil {
 			return err
+		}
+		if n <= 0 {
+			return io.ErrShortWrite
 		}
 		b = b[n:]
 	}

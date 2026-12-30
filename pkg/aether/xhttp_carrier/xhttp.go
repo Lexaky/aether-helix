@@ -60,30 +60,39 @@ const (
 
 // ServerOptions configures the Helix-XHTTP server handler.
 type ServerOptions struct {
-	BasePath         string                                     // URL prefix (default "/api/v2/xhttp")
-	ServerStaticPub  []byte                                     // 32B server static pubkey for O(1) masked-UserID unmasking
-	ServerStaticPriv *ecdh.PrivateKey                           // Optional server static X25519 private key for R4-wire PQ Bearer auth
-	AnonPQRing       *helix_crypto.AnonPQKeyRing                // Optional epoch-rotated ML-KEM-768 ring for R4-wire PQ Bearer auth
-	UserLookup       func(userID [8]byte) (string, bool)        // Optional O(1) per-user secret lookup
-	CoverHandler     http.Handler                               // Cover site served to unauthenticated probes/scanners
-	ReplayCache      *fep.ReplayCache                           // Optional shared ReplayCache (checked strictly AFTER MAC)
-	MaxSessions      int
-	SessionIdle      time.Duration
+	BasePath             string                              // URL prefix (default "/api/v2/xhttp")
+	ServerStaticPub      []byte                              // 32B server static pubkey for O(1) masked-UserID unmasking
+	ServerStaticPriv     *ecdh.PrivateKey                    // Optional server static X25519 private key for R4-wire PQ Bearer auth
+	PrevServerStaticPub  []byte                              // Optional previous 32B server static pubkey during key rotation (CR-11)
+	PrevServerStaticPriv *ecdh.PrivateKey                    // Optional previous server static X25519 private key during key rotation (CR-11)
+	AnonPQRing           *helix_crypto.AnonPQKeyRing         // Optional epoch-rotated ML-KEM-768 ring for R4-wire PQ Bearer auth
+	RequireR4            bool                                // Reject legacy non-R4 Bearer tokens when AnonPQRing is enabled (TR-10)
+	RequireActionBinding bool                                // Reject legacy v1 tokens lacking Method/route/seq binding (TR-10)
+	UserLookup           func(userID [8]byte) (string, bool) // Optional O(1) per-user secret lookup
+	CoverHandler         http.Handler                        // Cover site served to unauthenticated probes/scanners
+	ReplayCache          *fep.ReplayCache                    // Optional shared ReplayCache (checked strictly AFTER MAC)
+	MaxSessions          int
+	SessionIdle          time.Duration
 }
 
 // Server implements the server side of Helix-XHTTP (mount on http.ServeMux or behind Caddy/Nginx/Cloudflare).
 type Server struct {
-	psk              string
-	basePath         string
-	serverStaticPub  []byte
-	serverStaticPriv *ecdh.PrivateKey
-	anonPQRing       *helix_crypto.AnonPQKeyRing
-	userLookup       func([8]byte) (string, bool)
-	cover            http.Handler
-	rc               *fep.ReplayCache
-	maxSessions      int
-	sessionIdle      time.Duration
-	onStream         func(io.ReadWriteCloser)
+	psk                  string
+	basePath             string
+	serverStaticPub      []byte
+	serverStaticPriv     *ecdh.PrivateKey
+	prevServerStaticPub  []byte
+	prevServerStaticPriv *ecdh.PrivateKey
+	anonPQRing           *helix_crypto.AnonPQKeyRing
+	requireR4            bool
+	requireActionBinding bool
+	dummySecret          string
+	userLookup           func([8]byte) (string, bool)
+	cover                http.Handler
+	rc                   *fep.ReplayCache
+	maxSessions          int
+	sessionIdle          time.Duration
+	onStream             func(io.ReadWriteCloser)
 
 	mu        sync.Mutex
 	sessions  map[string]*serverSession
@@ -141,35 +150,53 @@ func (s *serverSession) AuthenticatedUser() ([8]byte, string, bool) {
 	return s.userID, s.userSecret, s.hasUser
 }
 
+// drainUpOOOLocked moves any contiguous out-of-order chunks starting at s.upNext into s.upBuf
+// whenever buffer headroom permits (TR-09: prevents stranded upOOO[upNext] upload deadlocks).
+func (s *serverSession) drainUpOOOLocked() bool {
+	drained := false
+	for {
+		nxt, ok := s.upOOO[s.upNext]
+		if !ok {
+			break
+		}
+		if s.upBuf.Len() > 0 && s.upBuf.Len()+len(nxt) > defaultMaxPipeBytes {
+			break
+		}
+		delete(s.upOOO, s.upNext)
+		s.upOOOBytes -= len(nxt)
+		if s.upOOOBytes < 0 {
+			s.upOOOBytes = 0
+		}
+		_, _ = s.upBuf.Write(nxt)
+		s.upNext++
+		drained = true
+	}
+	return drained
+}
+
 func (s *serverSession) pushUpload(seq uint64, body []byte) error {
-	s.lastActUnix.Store(time.Now().Unix())
+	// XV-NC-01: Ignore 0-byte POST /u/ bodies before refreshing s.lastActUnix so stalled
+	// pre-handshake sessions cannot keep themselves alive indefinitely without sending data.
+	if len(body) == 0 {
+		return nil
+	}
 	s.upMu.Lock()
 	defer s.upMu.Unlock()
 	if s.upClosed {
 		return io.ErrClosedPipe
 	}
+	s.lastActUnix.Store(time.Now().Unix())
+	s.drainUpOOOLocked()
 	if seq < s.upNext {
 		return nil // duplicate POST retry -> idempotent 200 OK
 	}
 	if seq == s.upNext {
-		if s.upBuf.Len()+len(body) > defaultMaxPipeBytes {
+		if s.upBuf.Len() > 0 && s.upBuf.Len()+len(body) > defaultMaxPipeBytes {
 			return errors.New("xhttp upload buffer full")
 		}
 		_, _ = s.upBuf.Write(body)
 		s.upNext++
-		for {
-			nxt, ok := s.upOOO[s.upNext]
-			if !ok {
-				break
-			}
-			if s.upBuf.Len()+len(nxt) > defaultMaxPipeBytes {
-				break
-			}
-			delete(s.upOOO, s.upNext)
-			s.upOOOBytes -= len(nxt)
-			_, _ = s.upBuf.Write(nxt)
-			s.upNext++
-		}
+		s.drainUpOOOLocked()
 		s.upCond.Broadcast()
 		return nil
 	}
@@ -194,14 +221,23 @@ func (s *serverSession) pushUpload(seq uint64, body []byte) error {
 func (s *serverSession) Read(p []byte) (int, error) {
 	s.upMu.Lock()
 	defer s.upMu.Unlock()
+	s.drainUpOOOLocked()
 	for s.upBuf.Len() == 0 {
 		if s.upClosed {
 			return 0, io.EOF
 		}
 		s.upCond.Wait()
+		s.drainUpOOOLocked()
 	}
-	s.lastActUnix.Store(time.Now().Unix())
-	return s.upBuf.Read(p)
+	n, err := s.upBuf.Read(p)
+	// TR-09: Immediately promote any waiting in-order upOOO chunks once upBuf frees space.
+	if s.drainUpOOOLocked() {
+		s.upCond.Broadcast()
+	}
+	if n > 0 {
+		s.lastActUnix.Store(time.Now().Unix())
+	}
+	return n, err
 }
 
 func (s *serverSession) attachDownlink(w http.ResponseWriter, fl http.Flusher) bool {
@@ -221,13 +257,31 @@ func (s *serverSession) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	// Wait briefly if packet-up arrived slightly before stream-down GET!
+	// TR-17: Fast-path avoids per-Write time.After allocation once downReady is closed;
+	// cold-path uses an explicitly stopped timer.
 	select {
 	case <-s.downReady:
-	case <-s.downDone:
-		return 0, io.ErrClosedPipe
-	case <-time.After(8 * time.Second):
-		return 0, errors.New("xhttp downlink stream timeout")
+	default:
+		timer := time.NewTimer(8 * time.Second)
+		select {
+		case <-s.downReady:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		case <-s.downDone:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			return 0, io.ErrClosedPipe
+		case <-timer.C:
+			return 0, errors.New("xhttp downlink stream timeout")
+		}
 	}
 
 	s.downMu.Lock()
@@ -305,23 +359,54 @@ func NewServer(psk string, opts ServerOptions, onStream func(io.ReadWriteCloser)
 			_, _ = w.Write([]byte("<!doctype html><html><body><h1>Edge Service Ready</h1></body></html>"))
 		})
 	}
+	var dummyRaw [32]byte
+	_, _ = rand.Read(dummyRaw[:])
+	prevPub := append([]byte(nil), opts.PrevServerStaticPub...)
+	if len(prevPub) != 32 && opts.PrevServerStaticPriv != nil {
+		prevPub = append([]byte(nil), opts.PrevServerStaticPriv.PublicKey().Bytes()...)
+	}
 	s := &Server{
-		psk:              psk,
-		basePath:         bp,
-		serverStaticPub:  append([]byte(nil), opts.ServerStaticPub...),
-		serverStaticPriv: opts.ServerStaticPriv,
-		anonPQRing:       opts.AnonPQRing,
-		userLookup:       opts.UserLookup,
-		cover:            cover,
-		rc:               rc,
-		maxSessions:      maxSess,
-		sessionIdle:      idle,
-		onStream:         onStream,
-		sessions:         make(map[string]*serverSession),
-		closed:           make(chan struct{}),
+		psk:                  psk,
+		basePath:             bp,
+		serverStaticPub:      append([]byte(nil), opts.ServerStaticPub...),
+		serverStaticPriv:     opts.ServerStaticPriv,
+		prevServerStaticPub:  prevPub,
+		prevServerStaticPriv: opts.PrevServerStaticPriv,
+		anonPQRing:           opts.AnonPQRing,
+		requireR4:            opts.RequireR4,
+		requireActionBinding: opts.RequireActionBinding,
+		dummySecret:          hex.EncodeToString(dummyRaw[:]),
+		userLookup:           opts.UserLookup,
+		cover:                cover,
+		rc:                   rc,
+		maxSessions:          maxSess,
+		sessionIdle:          idle,
+		onStream:             onStream,
+		sessions:             make(map[string]*serverSession),
+		closed:               make(chan struct{}),
 	}
 	go s.gcLoop()
 	return s
+}
+
+// KickUser immediately terminates all active XHTTP sessions belonging to uid (XV-CP-02).
+func (s *Server) KickUser(uid [8]byte) int {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	var kicked []*serverSession
+	for id, ss := range s.sessions {
+		if ss.hasUser && ss.userID == uid {
+			kicked = append(kicked, ss)
+			delete(s.sessions, id)
+		}
+	}
+	s.mu.Unlock()
+	for _, ss := range kicked {
+		_ = ss.Close()
+	}
+	return len(kicked)
 }
 
 // BasePath returns the normalized XHTTP route prefix (e.g. "/api/v2/xhttp").
@@ -409,6 +494,25 @@ func computeXHTTPMAC(secret, sidHex string, ts int64, nonceHex, encUIDHex string
 	return hex.EncodeToString(h.Sum(nil)[:16])
 }
 
+// computeXHTTPMACV2 binds r.Method, route (/s/ vs /u/), and upload seq via action into the MAC (TR-10).
+func computeXHTTPMACV2(secret, sidHex string, ts int64, nonceHex, encUIDHex, action string) string {
+	sk := blake3.Sum256([]byte("helix-xhttp-key-v80:" + secret))
+	h := blake3.New(32, sk[:])
+	_, _ = h.Write([]byte("helix-xhttp-mac-v82:"))
+	_, _ = h.Write([]byte(action))
+	_, _ = h.Write([]byte(":"))
+	_, _ = h.Write([]byte(sidHex))
+	_, _ = h.Write([]byte(":"))
+	_, _ = h.Write([]byte(strconv.FormatInt(ts, 10)))
+	_, _ = h.Write([]byte(":"))
+	_, _ = h.Write([]byte(strings.ToLower(nonceHex)))
+	if encUIDHex != "" {
+		_, _ = h.Write([]byte(":"))
+		_, _ = h.Write([]byte(strings.ToLower(encUIDHex)))
+	}
+	return hex.EncodeToString(h.Sum(nil)[:16])
+}
+
 func computeXHTTPR4Nonce(sidHex string, ts int64, nonceHex string) [32]byte {
 	h := blake3.New(32, nil)
 	_, _ = h.Write([]byte("helix-xhttp-r4-nonce-v82:"))
@@ -422,7 +526,27 @@ func computeXHTTPR4Nonce(sidHex string, ts int64, nonceHex string) [32]byte {
 	return out
 }
 
+// computeXHTTPR4NonceV2 binds r.Method, route (/s/ vs /u/), and seq via action into the R4 PQ nonce (TR-10).
+func computeXHTTPR4NonceV2(sidHex string, ts int64, nonceHex, action string) [32]byte {
+	h := blake3.New(32, nil)
+	_, _ = h.Write([]byte("helix-xhttp-r4-nonce-v83:"))
+	_, _ = h.Write([]byte(action))
+	_, _ = h.Write([]byte(":"))
+	_, _ = h.Write([]byte(sidHex))
+	_, _ = h.Write([]byte(":"))
+	_, _ = h.Write([]byte(strconv.FormatInt(ts, 10)))
+	_, _ = h.Write([]byte(":"))
+	_, _ = h.Write([]byte(strings.ToLower(nonceHex)))
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
 func buildAuthHeaders(hdr http.Header, sidHex, secret string, userID [8]byte, multiUser bool, spub []byte, anonPQEpoch uint64, anonPQEK []byte) {
+	buildAuthHeadersForAction(hdr, "", sidHex, secret, userID, multiUser, spub, anonPQEpoch, anonPQEK)
+}
+
+func buildAuthHeadersForAction(hdr http.Header, action, sidHex, secret string, userID [8]byte, multiUser bool, spub []byte, anonPQEpoch uint64, anonPQEK []byte) {
 	ts := time.Now().Unix()
 	var nb [16]byte
 	_, _ = rand.Read(nb[:])
@@ -435,13 +559,20 @@ func buildAuthHeaders(hdr http.Header, sidHex, secret string, userID [8]byte, mu
 		if srvPub, err := ecdh.X25519().NewPublicKey(spub); err == nil {
 			if cliX, err := ecdh.X25519().GenerateKey(rand.Reader); err == nil {
 				if ephemSS, err := cliX.ECDH(srvPub); err == nil {
-					r4Nonce := computeXHTTPR4Nonce(sidHex, ts, nonceHex)
+					var r4Nonce [32]byte
+					prefix := "r4."
+					if action != "" {
+						r4Nonce = computeXHTTPR4NonceV2(sidHex, ts, nonceHex, action)
+						prefix = "r4v2."
+					} else {
+						r4Nonce = computeXHTTPR4Nonce(sidHex, ts, nonceHex)
+					}
 					if pqID, err := helix_crypto.SealAnonymousAKEMIdentityPQ(
 						userID, []byte(secret), ephemSS, cliX.PublicKey().Bytes(), spub,
 						anonPQEpoch, anonPQEK, r4Nonce[:],
 					); err == nil {
 						if wire, err := helix_crypto.MarshalPQMaskedIdentityWithPub(pqID, cliX.PublicKey().Bytes()); err == nil {
-							tok = "r4." + base64.RawURLEncoding.EncodeToString(wire)
+							tok = prefix + base64.RawURLEncoding.EncodeToString(wire)
 						}
 					}
 					clear(ephemSS)
@@ -457,10 +588,19 @@ func buildAuthHeaders(hdr http.Header, sidHex, secret string, userID [8]byte, mu
 				encUID[i] = userID[i] ^ mask[i]
 			}
 			encUIDHex := hex.EncodeToString(encUID[:])
-			mac := computeXHTTPMAC(secret, sidHex, ts, nonceHex, encUIDHex)
-			tok = encUIDHex + "." + mac
+			if action != "" {
+				mac := computeXHTTPMACV2(secret, sidHex, ts, nonceHex, encUIDHex, action)
+				tok = "v2." + encUIDHex + "." + mac
+			} else {
+				mac := computeXHTTPMAC(secret, sidHex, ts, nonceHex, encUIDHex)
+				tok = encUIDHex + "." + mac
+			}
 		} else {
-			tok = computeXHTTPMAC(secret, sidHex, ts, nonceHex, "")
+			if action != "" {
+				tok = "v2." + computeXHTTPMACV2(secret, sidHex, ts, nonceHex, "", action)
+			} else {
+				tok = computeXHTTPMAC(secret, sidHex, ts, nonceHex, "")
+			}
 		}
 	}
 
@@ -472,7 +612,94 @@ func buildAuthHeaders(hdr http.Header, sidHex, secret string, userID [8]byte, mu
 	hdr.Set("Accept", "*/*")
 }
 
-func (s *Server) authenticateRequest(r *http.Request, sidHex string) (uid [8]byte, secret string, hasUser bool, ok bool) {
+func (s *Server) openR4Token(b64Wire string, r4Nonce [32]byte) ([8]byte, string, bool) {
+	rawWire, berr := base64.RawURLEncoding.DecodeString(b64Wire)
+	if berr != nil {
+		return [8]byte{}, "", false
+	}
+	pqID, ephemPubBytes, perr := helix_crypto.UnmarshalPQMaskedIdentityWithPub(rawWire)
+	if perr != nil {
+		return [8]byte{}, "", false
+	}
+	ephemPub, eerr := ecdh.X25519().NewPublicKey(ephemPubBytes)
+	if eerr != nil {
+		return [8]byte{}, "", false
+	}
+	tryKey := func(priv *ecdh.PrivateKey, pub []byte) ([8]byte, string, bool) {
+		if priv == nil || len(pub) != 32 {
+			return [8]byte{}, "", false
+		}
+		ephemSS, derr := priv.ECDH(ephemPub)
+		if derr != nil {
+			return [8]byte{}, "", false
+		}
+		defer clear(ephemSS)
+		var resolvedSec string
+		gotUID, valid := helix_crypto.OpenAnonymousAKEMIdentityPQ(
+			pqID, s.anonPQRing, ephemSS, ephemPubBytes, pub, r4Nonce[:],
+			func(cand [8]byte) ([]byte, bool) {
+				sec, found := s.userLookup(cand)
+				if !found || sec == "" {
+					return nil, false
+				}
+				resolvedSec = sec
+				return []byte(sec), true
+			},
+		)
+		if !valid || resolvedSec == "" {
+			return [8]byte{}, "", false
+		}
+		return gotUID, resolvedSec, true
+	}
+	if uid, sec, ok := tryKey(s.serverStaticPriv, s.serverStaticPub); ok {
+		return uid, sec, true
+	}
+	// CR-11: Dual-key grace fallback using PrevServerStaticPriv during server static key rotation.
+	if s.prevServerStaticPriv != nil {
+		return tryKey(s.prevServerStaticPriv, s.prevServerStaticPub)
+	}
+	return [8]byte{}, "", false
+}
+
+func (s *Server) verifyMaskedUserMAC(encUIDHex, gotMAC, sidHex string, ts int64, nonceHex, action string, v2 bool) ([8]byte, string, bool) {
+	encBytes, derr := hex.DecodeString(encUIDHex)
+	if derr != nil || len(encBytes) != 8 {
+		return [8]byte{}, "", false
+	}
+	checkWithPub := func(spub []byte) ([8]byte, string, bool) {
+		var candUID [8]byte
+		mask := computeXHTTPUserMask(spub, sidHex, nonceHex)
+		for i := 0; i < 8; i++ {
+			candUID[i] = encBytes[i] ^ mask[i]
+		}
+		sec, found := s.userLookup(candUID)
+		// CR-07: Always run constant-time MAC computation even on unknown UID to close timing oracle!
+		useSec := sec
+		if !found || useSec == "" {
+			useSec = s.dummySecret
+		}
+		var wantMAC string
+		if v2 {
+			wantMAC = computeXHTTPMACV2(useSec, sidHex, ts, nonceHex, encUIDHex, action)
+		} else {
+			wantMAC = computeXHTTPMAC(useSec, sidHex, ts, nonceHex, encUIDHex)
+		}
+		match := subtle.ConstantTimeCompare([]byte(gotMAC), []byte(wantMAC)) == 1
+		if !found || sec == "" || !match {
+			return [8]byte{}, "", false
+		}
+		return candUID, sec, true
+	}
+	if uid, sec, ok := checkWithPub(s.serverStaticPub); ok {
+		return uid, sec, true
+	}
+	if len(s.prevServerStaticPub) == 32 {
+		return checkWithPub(s.prevServerStaticPub)
+	}
+	return [8]byte{}, "", false
+}
+
+func (s *Server) authenticateRequest(r *http.Request, sidHex, action string) (uid [8]byte, secret string, hasUser bool, ok bool) {
 	auth := strings.TrimSpace(r.Header.Get("Authorization"))
 	if !strings.HasPrefix(auth, "Bearer ") {
 		return uid, "", false, false
@@ -495,7 +722,7 @@ func (s *Server) authenticateRequest(r *http.Request, sidHex string) (uid [8]byt
 		}
 	}
 	ts, err := strconv.ParseInt(tsStr, 10, 64)
-	if err != nil {
+	if err != nil || ts <= 0 {
 		return uid, "", false, false
 	}
 	diff := time.Now().Unix() - ts
@@ -504,75 +731,71 @@ func (s *Server) authenticateRequest(r *http.Request, sidHex string) (uid [8]byt
 	}
 
 	isR4Auth := false
-	const expectedR4TokLen = 3 + 1536 // "r4." + RawURLEncoding(1152B PQMaskedIdentityWithPub)
-	if strings.HasPrefix(tok, "r4.") && len(tok) == expectedR4TokLen && s.anonPQRing != nil && s.serverStaticPriv != nil && s.userLookup != nil && len(s.serverStaticPub) == 32 {
-		rawWire, berr := base64.RawURLEncoding.DecodeString(tok[3:])
-		if berr != nil {
-			return [8]byte{}, "", false, false
-		}
-		pqID, ephemPubBytes, perr := helix_crypto.UnmarshalPQMaskedIdentityWithPub(rawWire)
-		if perr != nil {
-			return [8]byte{}, "", false, false
-		}
-		ephemPub, eerr := ecdh.X25519().NewPublicKey(ephemPubBytes)
-		if eerr != nil {
-			return [8]byte{}, "", false, false
-		}
-		ephemSS, derr := s.serverStaticPriv.ECDH(ephemPub)
-		if derr != nil {
-			return [8]byte{}, "", false, false
-		}
-		defer clear(ephemSS)
-		r4Nonce := computeXHTTPR4Nonce(sidHex, ts, nonceHex)
-		var resolvedSec string
-		gotUID, valid := helix_crypto.OpenAnonymousAKEMIdentityPQ(
-			pqID, s.anonPQRing, ephemSS, ephemPubBytes, s.serverStaticPub, r4Nonce[:],
-			func(cand [8]byte) ([]byte, bool) {
-				sec, found := s.userLookup(cand)
-				if !found || sec == "" {
-					return nil, false
-				}
-				resolvedSec = sec
-				return []byte(sec), true
-			},
-		)
-		if !valid || resolvedSec == "" {
+	const rawR4B64Len = 1536 // RawURLEncoding(1152B PQMaskedIdentityWithPub)
+	if strings.HasPrefix(tok, "r4v2.") && len(tok) == 5+rawR4B64Len && s.anonPQRing != nil && (s.serverStaticPriv != nil || s.prevServerStaticPriv != nil) && s.userLookup != nil {
+		r4Nonce := computeXHTTPR4NonceV2(sidHex, ts, nonceHex, action)
+		gotUID, resolvedSec, valid := s.openR4Token(tok[5:], r4Nonce)
+		if !valid {
 			return [8]byte{}, "", false, false
 		}
 		uid = gotUID
 		secret = resolvedSec
 		hasUser = true
 		isR4Auth = true
-	} else if dot := strings.IndexByte(tok, '.'); dot == 16 && s.userLookup != nil {
-		encUIDHex := tok[:16]
-		gotMAC := tok[17:]
-		encBytes, derr := hex.DecodeString(encUIDHex)
-		if derr != nil || len(encBytes) != 8 {
-			return uid, "", false, false
-		}
-		mask := computeXHTTPUserMask(s.serverStaticPub, sidHex, nonceHex)
-		for i := 0; i < 8; i++ {
-			uid[i] = encBytes[i] ^ mask[i]
-		}
-		sec, found := s.userLookup(uid)
-		if !found || sec == "" {
+	} else if !s.requireActionBinding && strings.HasPrefix(tok, "r4.") && len(tok) == 3+rawR4B64Len && s.anonPQRing != nil && (s.serverStaticPriv != nil || s.prevServerStaticPriv != nil) && s.userLookup != nil {
+		r4Nonce := computeXHTTPR4Nonce(sidHex, ts, nonceHex)
+		gotUID, resolvedSec, valid := s.openR4Token(tok[3:], r4Nonce)
+		if !valid {
 			return [8]byte{}, "", false, false
 		}
-		wantMAC := computeXHTTPMAC(sec, sidHex, ts, nonceHex, encUIDHex)
-		if subtle.ConstantTimeCompare([]byte(gotMAC), []byte(wantMAC)) != 1 {
-			return [8]byte{}, "", false, false
-		}
-		secret = sec
+		uid = gotUID
+		secret = resolvedSec
 		hasUser = true
+		isR4Auth = true
+	} else if s.requireR4 {
+		// TR-10: RequireR4 blocks fallback to CDN-unmaskable encUIDHex.MAC or legacy PSK tokens!
+		return [8]byte{}, "", false, false
+	} else if strings.HasPrefix(tok, "v2.") {
+		rest := tok[3:]
+		if dot := strings.IndexByte(rest, '.'); dot == 16 && s.userLookup != nil {
+			gotUID, resolvedSec, valid := s.verifyMaskedUserMAC(rest[:16], rest[17:], sidHex, ts, nonceHex, action, true)
+			if !valid {
+				return [8]byte{}, "", false, false
+			}
+			uid = gotUID
+			secret = resolvedSec
+			hasUser = true
+		} else {
+			if s.psk == "" {
+				return uid, "", false, false
+			}
+			wantMAC := computeXHTTPMACV2(s.psk, sidHex, ts, nonceHex, "", action)
+			if subtle.ConstantTimeCompare([]byte(rest), []byte(wantMAC)) != 1 {
+				return uid, "", false, false
+			}
+			secret = s.psk
+		}
+	} else if !s.requireActionBinding {
+		if dot := strings.IndexByte(tok, '.'); dot == 16 && s.userLookup != nil {
+			gotUID, resolvedSec, valid := s.verifyMaskedUserMAC(tok[:16], tok[17:], sidHex, ts, nonceHex, "", false)
+			if !valid {
+				return [8]byte{}, "", false, false
+			}
+			uid = gotUID
+			secret = resolvedSec
+			hasUser = true
+		} else {
+			if s.psk == "" {
+				return uid, "", false, false
+			}
+			wantMAC := computeXHTTPMAC(s.psk, sidHex, ts, nonceHex, "")
+			if subtle.ConstantTimeCompare([]byte(tok), []byte(wantMAC)) != 1 {
+				return uid, "", false, false
+			}
+			secret = s.psk
+		}
 	} else {
-		if s.psk == "" {
-			return uid, "", false, false
-		}
-		wantMAC := computeXHTTPMAC(s.psk, sidHex, ts, nonceHex, "")
-		if subtle.ConstantTimeCompare([]byte(tok), []byte(wantMAC)) != 1 {
-			return uid, "", false, false
-		}
-		secret = s.psk
+		return [8]byte{}, "", false, false
 	}
 
 	// AUD-04: ReplayCache updated strictly AFTER MAC/R4 authentication succeeds!
@@ -635,7 +858,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.Method == http.MethodGet && len(parts) == 2 && parts[0] == "s" && len(parts[1]) == 32:
 		sidHex := parts[1]
-		uid, sec, hasUser, ok := s.authenticateRequest(r, sidHex)
+		uid, sec, hasUser, ok := s.authenticateRequest(r, sidHex, "GET:s")
 		if !ok {
 			s.cover.ServeHTTP(w, r)
 			return
@@ -680,7 +903,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.cover.ServeHTTP(w, r)
 			return
 		}
-		uid, sec, hasUser, ok := s.authenticateRequest(r, sidHex)
+		uid, sec, hasUser, ok := s.authenticateRequest(r, sidHex, "POST:u:"+strconv.FormatUint(seq, 10))
 		if !ok {
 			s.cover.ServeHTTP(w, r)
 			return
@@ -688,6 +911,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		body, rerr := io.ReadAll(io.LimitReader(r.Body, defaultMaxPostBytes+1))
 		if rerr != nil || len(body) > defaultMaxPostBytes {
 			http.Error(w, "payload too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		// XV-NC-01: Ignore 0-byte POST /u/ bodies so attackers cannot pin sessions or refresh
+		// lastActUnix indefinitely without delivering actual protocol payload bytes.
+		if len(body) == 0 {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
 			return
 		}
 		ss, _, err := s.getOrCreateSession(sidHex, uid, sec, hasUser)
@@ -729,10 +961,36 @@ type DialOptions struct {
 	ServerStaticPub    []byte                                                            // Server 32B static pubkey (used for UserID masking)
 	AnonPQEpoch        uint64                                                            // Optional R4-wire epoch ID from SignedServerStatement
 	AnonPQEK           []byte                                                            // Optional R4-wire 1184B ML-KEM-768 anonymity EK from SignedServerStatement
+	AnonPQProvider     func() (uint64, []byte, bool)                                     // Optional dynamic R4-wire epoch/EK provider (XV-CP-01)
 	DialContext        func(ctx context.Context, network, addr string) (net.Conn, error) // Optional custom TCP dialer
-	InsecureSkipVerify bool                                                              // ONLY for local self-signed mock CDN tests!
-	UsePlainHTTP       bool                                                              // Optional plain HTTP/1.1 mode for local origin tests
+	InsecureSkipVerify bool                                                              // ONLY for local self-signed mock CDN tests (loopback-only)!
+	UsePlainHTTP       bool                                                              // Optional plain HTTP/1.1 mode for local origin tests (loopback-only)!
 	HandshakeTimeout   time.Duration                                                     // Default 10s
+}
+
+// ClientOptions is an alias for DialOptions for caller convenience.
+type ClientOptions = DialOptions
+
+func isLoopbackHost(addr string) bool {
+	host := strings.TrimSpace(addr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func resolveAnonPQ(opts DialOptions) (uint64, []byte) {
+	if opts.AnonPQProvider != nil {
+		if ep, ek, ok := opts.AnonPQProvider(); ok && ep > 0 && len(ek) == mlkem.EncapsulationKeySize768 {
+			return ep, ek
+		}
+	}
+	return opts.AnonPQEpoch, opts.AnonPQEK
 }
 
 func randomPaddingQuery() string {
@@ -817,7 +1075,11 @@ func makeChromeUTLSHTTPClient(opts DialOptions, sni string) (*http.Client, func(
 	if opts.UsePlainHTTP {
 		tr := &http.Transport{
 			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				raw, err := dialBase(ctx, network, dialAddr(addr))
+				target := dialAddr(addr)
+				if !isLoopbackHost(target) {
+					return nil, fmt.Errorf("xhttp: UsePlainHTTP refused for non-loopback host %q", target)
+				}
+				raw, err := dialBase(ctx, network, target)
 				if err != nil {
 					return nil, err
 				}
@@ -828,7 +1090,11 @@ func makeChromeUTLSHTTPClient(opts DialOptions, sni string) (*http.Client, func(
 	}
 
 	dialTLS := func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
-		raw, err := dialBase(ctx, network, dialAddr(addr))
+		target := dialAddr(addr)
+		if opts.InsecureSkipVerify && !isLoopbackHost(target) {
+			return nil, fmt.Errorf("xhttp: InsecureSkipVerify refused for non-loopback host %q", target)
+		}
+		raw, err := dialBase(ctx, network, target)
 		if err != nil {
 			return nil, err
 		}
@@ -907,6 +1173,18 @@ func Dial(ctx context.Context, opts DialOptions) (io.ReadWriteCloser, error) {
 	if downHost == "" {
 		downHost = upHost
 	}
+	// TR-11: Reject test-only InsecureSkipVerify / UsePlainHTTP on non-loopback targets.
+	if opts.InsecureSkipVerify || opts.UsePlainHTTP {
+		checkUp := upHost
+		checkDown := downHost
+		if ip := strings.TrimSpace(opts.DialIP); ip != "" {
+			checkUp = ip
+			checkDown = ip
+		}
+		if !isLoopbackHost(checkUp) || !isLoopbackHost(checkDown) {
+			return nil, fmt.Errorf("xhttp: InsecureSkipVerify/UsePlainHTTP only permitted on loopback hosts (up=%q down=%q)", checkUp, checkDown)
+		}
+	}
 	upSNI := strings.TrimSpace(opts.SNI)
 	if upSNI == "" {
 		if h, _, err := net.SplitHostPort(upHost); err == nil {
@@ -952,7 +1230,8 @@ func Dial(ctx context.Context, opts DialOptions) (io.ReadWriteCloser, error) {
 	if downSNI != "" {
 		req.Host = downSNI
 	}
-	buildAuthHeaders(req.Header, sidHex, opts.PSK, opts.UserID, opts.MultiUserAuth, opts.ServerStaticPub, opts.AnonPQEpoch, opts.AnonPQEK)
+	pqEp, pqEK := resolveAnonPQ(opts)
+	buildAuthHeadersForAction(req.Header, "GET:s", sidHex, opts.PSK, opts.UserID, opts.MultiUserAuth, opts.ServerStaticPub, pqEp, pqEK)
 
 	hsTimeout := opts.HandshakeTimeout
 	if hsTimeout <= 0 {
@@ -1080,7 +1359,8 @@ func (c *clientStream) Write(p []byte) (int, error) {
 			req.Host = c.upSNI
 		}
 		req.Header.Set("Content-Type", "application/octet-stream")
-		buildAuthHeaders(req.Header, c.sidHex, c.opts.PSK, c.opts.UserID, c.opts.MultiUserAuth, c.opts.ServerStaticPub, c.opts.AnonPQEpoch, c.opts.AnonPQEK)
+		pqEp, pqEK := resolveAnonPQ(c.opts)
+		buildAuthHeadersForAction(req.Header, "POST:u:"+strconv.FormatUint(seq, 10), c.sidHex, c.opts.PSK, c.opts.UserID, c.opts.MultiUserAuth, c.opts.ServerStaticPub, pqEp, pqEK)
 
 		cli := c.getUploadClient()
 		resp, err := cli.Do(req)

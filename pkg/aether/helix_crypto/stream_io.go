@@ -57,7 +57,13 @@ func (s *Stream) writeFrameLockedMode(flags byte, payload []byte, padLen int, fl
 	}
 
 	wirePtr := frameBufPool.Get().(*[]byte)
-	defer frameBufPool.Put(wirePtr)
+	writtenLen := 0
+	defer func() {
+		if writtenLen > 0 {
+			clear((*wirePtr)[:writtenLen])
+		}
+		frameBufPool.Put(wirePtr)
+	}()
 
 	// Track 3A SPQR-Helix: whenever padding slack >= 70B, piggyback a 70B ML-KEM-768 erasure shard at 0B wire burst!
 	var spqrShard []byte
@@ -71,6 +77,7 @@ func (s *Stream) writeFrameLockedMode(flags byte, payload []byte, padLen int, fl
 	// Zero-Alloc In-Place AEAD: write plaintext directly at wire[2:] and Seal in-place!
 	plainLen := plainMetaSize + len(payload) + padLen
 	wire := (*wirePtr)[:wireLenSize+plainLen]
+	writtenLen = wireLenSize + plainLen + chacha20poly1305.Overhead + ctxTagSize
 	plain := wire[wireLenSize : wireLenSize+plainLen]
 	plain[0] = flags
 	binary.BigEndian.PutUint16(plain[1:3], uint16(padLen))
@@ -439,22 +446,34 @@ func (s *Stream) WriteBufferedEarly(p []byte, shapeEarly bool) (int, error) {
 }
 
 func (s *Stream) writeViaPacerOrDirect(p []byte, flushAtEnd bool, shapeEarly bool) (int, error) {
-	if s.pacer != nil && s.pacer.IsActive() {
-		n, err := s.pacer.Enqueue(p)
-		if err == nil {
-			return n, nil
+	if s.pacer != nil {
+		if s.pacer.IsActive() {
+			n, err := s.pacer.Enqueue(p)
+			if err == nil {
+				return n, nil
+			}
+			if !errors.Is(err, errPacerBypass) {
+				return n, err
+			}
+			p = p[n:]
+			// CR-04: Wait for drainBypass completion BEFORE acquiring s.wMu (no reordering, no AB/BA deadlock)!
+			<-s.pacer.bypassDone
+			if perr := s.pacer.Err(); perr != nil {
+				return n, perr
+			}
+			if len(p) == 0 {
+				return n, nil
+			}
+			s.wMu.Lock()
+			m, werr := s.writeModeLocked(p, flushAtEnd, shapeEarly)
+			s.wMu.Unlock()
+			return n + m, werr
 		}
-		if !errors.Is(err, errPacerBypass) {
-			return n, err
+		// CR-04: Pacer already exited to bypass; wait for drainBypass completion BEFORE acquiring s.wMu!
+		<-s.pacer.bypassDone
+		if perr := s.pacer.Err(); perr != nil {
+			return 0, perr
 		}
-		p = p[n:]
-		if len(p) == 0 {
-			return n, nil
-		}
-		s.wMu.Lock()
-		m, werr := s.writeModeLocked(p, flushAtEnd, shapeEarly)
-		s.wMu.Unlock()
-		return n + m, werr
 	}
 	s.wMu.Lock()
 	defer s.wMu.Unlock()
@@ -463,9 +482,17 @@ func (s *Stream) writeViaPacerOrDirect(p []byte, flushAtEnd bool, shapeEarly boo
 
 // Flush flushes any buffered outbound Helix frames to the underlying carrier.
 func (s *Stream) Flush() error {
-	if s.pacer != nil && s.pacer.IsActive() {
-		if err := s.pacer.Flush(); err != nil {
-			return err
+	if s.pacer != nil {
+		if s.pacer.IsActive() {
+			if err := s.pacer.Flush(); err != nil {
+				return err
+			}
+		}
+		if !s.pacer.IsActive() {
+			<-s.pacer.bypassDone
+			if perr := s.pacer.Err(); perr != nil {
+				return perr
+			}
 		}
 	}
 	s.wMu.Lock()
@@ -480,8 +507,15 @@ func (s *Stream) Flush() error {
 }
 
 func (s *Stream) Write(p []byte) (int, error) {
-	if s.pacer != nil && s.pacer.IsActive() {
-		return s.writeViaPacerOrDirect(p, true, false)
+	if s.pacer != nil {
+		if s.pacer.IsActive() {
+			return s.writeViaPacerOrDirect(p, true, false)
+		}
+		// CR-04: Wait for drainBypass completion BEFORE acquiring s.wMu!
+		<-s.pacer.bypassDone
+		if perr := s.pacer.Err(); perr != nil {
+			return 0, perr
+		}
 	}
 	s.wMu.Lock()
 	defer s.wMu.Unlock()
@@ -668,12 +702,27 @@ func (s *Stream) Read(p []byte) (int, error) {
 	}
 
 	bodyPtr := frameBufPool.Get().(*[]byte)
-	defer frameBufPool.Put(bodyPtr)
+	maxBodyUsed := 0
+	defer func() {
+		// CR-16: Zeroize pooled RX buffer before returning it to frameBufPool.
+		if maxBodyUsed > 0 {
+			clear((*bodyPtr)[:maxBodyUsed])
+		}
+		frameBufPool.Put(bodyPtr)
+	}()
 
 	minCipherLen := plainMetaSize + chacha20poly1305.Overhead + ctxTagSize
 	maxCipherLen := maxCellSize - wireLenSize
+	const maxConsecutiveCoverCells = 64
+	const maxConsecutiveControlFrames = 128
+	consecutiveCover := 0
+	consecutiveControl := 0
 
 	for {
+		// CR-16: Enforce symmetric rxSeq cap matching TX maxSeqPerEpoch!
+		if s.rxSeq >= maxSeqPerEpoch {
+			return 0, s.failRxLocked(ErrEpochExhausted)
+		}
 		if _, err := io.ReadFull(s.br, s.rxLenBuf[:]); err != nil {
 			return 0, err
 		}
@@ -683,10 +732,14 @@ func (s *Stream) Read(p []byte) (int, error) {
 		if cipherLen < minCipherLen || cipherLen > maxCipherLen {
 			return 0, s.failRxLocked(fmt.Errorf("helix invalid cipherLen %d (seq=%d)", cipherLen, s.rxSeq))
 		}
+		if cipherLen > maxBodyUsed {
+			maxBodyUsed = cipherLen
+		}
 
 		body := (*bodyPtr)[:cipherLen]
 		if _, err := io.ReadFull(s.br, body); err != nil {
-			return 0, err
+			// CR-16: Latch fail-closed once frame header was consumed and body read failed mid-frame.
+			return 0, s.failRxLocked(err)
 		}
 
 		if s.morpher != nil {
@@ -697,7 +750,8 @@ func (s *Stream) Read(p []byte) (int, error) {
 			s.morpher.ObserveInbound(wireLenSize+cipherLen, obsNow)
 		}
 
-		nonce := fillFrameNonce(&s.rxNonce, s.cipherID, s.rxEpoch, s.rxSeq)
+		frameSeq := s.rxSeq
+		nonce := fillFrameNonce(&s.rxNonce, s.cipherID, s.rxEpoch, frameSeq)
 		copy(s.rxAAD[0:12], nonce[:12])
 		binary.BigEndian.PutUint16(s.rxAAD[12:14], uint16(cipherLen))
 
@@ -727,6 +781,10 @@ func (s *Stream) Read(p []byte) (int, error) {
 		rawFlags := plain[0]
 		hasSPQR := (rawFlags & flagSPQRMask) != 0
 		flags := rawFlags &^ flagSPQRMask
+		// CR-16: Sequence slot maxSeqPerEpoch-1 is reserved strictly for flagRatchet.
+		if flags != flagRatchet && frameSeq >= maxSeqPerEpoch-1 {
+			return 0, s.failRxLocked(ErrEpochExhausted)
+		}
 		padLen := int(binary.BigEndian.Uint16(plain[1:3]))
 		if plainMetaSize+padLen > len(plain) {
 			return 0, s.failRxLocked(errors.New("helix v5 invalid padLen"))
@@ -758,9 +816,19 @@ func (s *Stream) Read(p []byte) (int, error) {
 		data := plain[plainMetaSize : len(plain)-padLen]
 
 		if flags == flagCover {
+			consecutiveCover++
+			consecutiveControl++
+			if consecutiveCover > maxConsecutiveCoverCells || consecutiveControl > maxConsecutiveControlFrames {
+				return 0, s.failRxLocked(ErrTooManyCoverCells)
+			}
 			continue
 		}
 		if flags == flagPrekeyReplenish {
+			consecutiveCover = 0
+			consecutiveControl++
+			if consecutiveControl > maxConsecutiveControlFrames {
+				return 0, s.failRxLocked(ErrTooManyCoverCells)
+			}
 			if e, perr := ParsePrekeyEntry(data); perr == nil && s.opts.PrekeyPool != nil {
 				s.opts.PrekeyPool.Add(e)
 				s.PrekeysRecv.Add(1)
@@ -768,12 +836,25 @@ func (s *Stream) Read(p []byte) (int, error) {
 			continue
 		}
 		if flags == flagRatchet {
+			consecutiveCover = 0
+			consecutiveControl++
+			if consecutiveControl > maxConsecutiveControlFrames {
+				return 0, s.failRxLocked(ErrTooManyCoverCells)
+			}
 			if err := s.handleRxRatchetLocked(data); err != nil {
 				return 0, err
 			}
 			continue
 		}
+		// CR-16: Strictly reject unknown/unrecognized frame flags fail-closed!
+		if flags != flagData {
+			return 0, s.failRxLocked(fmt.Errorf("helix v5 unknown frame flags 0x%02x", flags))
+		}
 		if len(data) == 0 {
+			consecutiveControl++
+			if consecutiveControl > maxConsecutiveControlFrames {
+				return 0, s.failRxLocked(ErrTooManyCoverCells)
+			}
 			continue
 		}
 		s.TotalRxBytes.Add(int64(len(data)))

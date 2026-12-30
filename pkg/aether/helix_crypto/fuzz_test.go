@@ -3,8 +3,12 @@ package helix_crypto
 import (
 	"bytes"
 	"crypto/mlkem"
+	"encoding/binary"
 	"io"
 	"testing"
+	"time"
+
+	"proto-lab/pkg/fep"
 )
 
 // FuzzHelixFrameDecode fuzzes Helix v7.5 frame decoding, length-unmasking, 256-bit Bellare-Hoang CTX
@@ -132,5 +136,169 @@ func FuzzSPQRShardDecode(f *testing.F) {
 		}
 		srvBraid.Wipe()
 		cliBraid.Wipe()
+	})
+}
+
+// FuzzServerHandshakeMulti exercises ServerHandshakeOrResumeMulti across arbitrary pre-auth
+// byte streams targeting HLX9, HLC9, HLXB, HLXA, HLR7, HLR6, and retired legacy paths (CR-16 P0).
+func FuzzServerHandshakeMulti(f *testing.F) {
+	const psk = "fuzz-helix-server-handshake-multi-psk"
+	seed := bytes.Repeat([]byte{0x41}, 32)
+	prevSeed := bytes.Repeat([]byte{0x42}, 32)
+	spub, _ := DeriveServerStaticPubFromSeed(seed)
+	ring, err := NewAnonPQKeyRing(2)
+	if err != nil {
+		f.Fatalf("NewAnonPQKeyRing: %v", err)
+	}
+	defer ring.Close()
+	ep1, ek1, _ := ring.Active()
+
+	var sid [16]byte
+	copy(sid[:], bytes.Repeat([]byte{0x77}, 16))
+	var resSec [32]byte
+	copy(resSec[:], bytes.Repeat([]byte{0x88}, 32))
+	aliceUID := [8]byte{0xA1, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}
+
+	// Seed 1: valid HLR7 wire frame
+	{
+		var buf bytes.Buffer
+		st, cerr := ClientResume0RTT(&nopWriteCloser{&buf}, psk, sid, resSec, Options{
+			ServerStaticPub:     spub,
+			DisableCellQuantize: true,
+			DisableSPQR:         true,
+		})
+		if cerr == nil {
+			_ = st.Close()
+			f.Add(append([]byte(nil), buf.Bytes()...))
+		}
+	}
+	// Seed 2: valid HLR6 legacy wire frame
+	{
+		var buf bytes.Buffer
+		st, cerr := ClientResume0RTT(&nopWriteCloser{&buf}, psk, sid, resSec, Options{
+			ServerStaticPub:     spub,
+			PreferLegacyHLR6:    true,
+			DisableCellQuantize: true,
+			DisableSPQR:         true,
+		})
+		if cerr == nil {
+			_ = st.Close()
+			f.Add(append([]byte(nil), buf.Bytes()...))
+		}
+	}
+	// Seed 3: valid HLXB Flight-1 prefix
+	{
+		var nonce [32]byte
+		var pre [15]byte
+		copy(pre[0:4], magicV76XWing)
+		binary.BigEndian.PutUint64(pre[4:12], uint64(time.Now().Unix()))
+		binary.BigEndian.PutUint16(pre[12:14], 64)
+		pre[14] = cipherAES256GCM
+		pskKey := derivePSKKey(psk)
+		mask := blake3XOF(pskKey[:], 15, []byte("helix-obfukem-c2s-v5"), nonce[:])
+		wire := make([]byte, 47)
+		copy(wire[:32], nonce[:])
+		xorBytes(wire[32:47], pre[:], mask)
+		f.Add(wire)
+	}
+	_ = ep1
+	_ = ek1
+	f.Add([]byte{})
+	f.Add(make([]byte, 47))
+	f.Add(bytes.Repeat([]byte{0xFF}, 128))
+	f.Add(bytes.Repeat([]byte{0x55}, 1280))
+
+	pkStore := NewPrekeyStore(16)
+	lookupRes := func(id [16]byte) ([][32]byte, bool) {
+		if id == sid {
+			return [][32]byte{resSec}, true
+		}
+		return nil, false
+	}
+	lookupUser := func(uid [8]byte) (string, bool) {
+		if uid == aliceUID {
+			return psk, true
+		}
+		return "", false
+	}
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		rc := fep.NewReplayCacheWithConfig(64, time.Minute)
+		st, _, _, err := ServerHandshakeOrResumeMulti(
+			&nopReadCloser{bytes.NewReader(data)},
+			psk,
+			rc,
+			lookupRes,
+			Options{
+				ServerStaticSeed:     seed,
+				PrevServerStaticSeed: prevSeed,
+				AnonPQRing:           ring,
+				AnonUserLookup:       lookupUser,
+				PrekeyStore:          pkStore,
+				DisableCellQuantize:  true,
+				DisableSPQR:          true,
+			},
+		)
+		if err == nil && st != nil {
+			_ = st.Close()
+		}
+	})
+}
+
+// FuzzOpenStatelessPacket fuzzes stateless XChaCha20-Poly1305 + 256-bit Bellare-Hoang CMT-4
+// packet verification & decryption against arbitrary malformed wire inputs (CR-16 P0).
+func FuzzOpenStatelessPacket(f *testing.F) {
+	var key [32]byte
+	for i := range key {
+		key[i] = byte(0x30 + i)
+	}
+	aad := []byte("helix-fuzz-stateless-aad")
+	if wire, err := SealStatelessPacket(key, []byte("hello-stateless-fuzz"), aad); err == nil {
+		f.Add(wire, aad)
+		mutCMT := append([]byte(nil), wire...)
+		mutCMT[StatelessNonceSize] ^= 0x01
+		f.Add(mutCMT, aad)
+		mutTag := append([]byte(nil), wire...)
+		mutTag[len(mutTag)-1] ^= 0x80
+		f.Add(mutTag, aad)
+	}
+	f.Add([]byte{}, []byte{})
+	f.Add(make([]byte, StatelessNonceSize+StatelessCMTSize+StatelessTagSize-1), aad)
+	f.Add(bytes.Repeat([]byte{0xAA}, 128), aad)
+
+	f.Fuzz(func(t *testing.T, wire, fuzzAAD []byte) {
+		_, _ = OpenStatelessPacket(key, wire, fuzzAAD)
+	})
+}
+
+// FuzzParsePrekeyEntry fuzzes N1 one-time ML-KEM-768 prekey deserialization and FIPS 203
+// encapsulation-key modulus validation (CR-09 + CR-16 P0).
+func FuzzParsePrekeyEntry(f *testing.F) {
+	if dk, err := mlkem.GenerateKey768(); err == nil {
+		var id [PrekeyIDSize]byte
+		id[0] = 0x42
+		valid := SerializePrekeyEntry(PrekeyEntry{ID: id, EK: dk.EncapsulationKey().Bytes()})
+		f.Add(valid)
+		// Mutate first coefficient to >= 3329 (0xFFF = 4095)
+		badMod := append([]byte(nil), valid...)
+		badMod[PrekeyIDSize] = 0xFF
+		badMod[PrekeyIDSize+1] |= 0x0F
+		f.Add(badMod)
+	}
+	f.Add([]byte{})
+	f.Add(make([]byte, PrekeyIDSize+mlkem.EncapsulationKeySize768))
+	f.Add(bytes.Repeat([]byte{0xFF}, PrekeyIDSize+mlkem.EncapsulationKeySize768))
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		e, err := ParsePrekeyEntry(data)
+		if err != nil {
+			return
+		}
+		if len(e.EK) != mlkem.EncapsulationKeySize768 {
+			t.Fatalf("ParsePrekeyEntry returned invalid EK len %d", len(e.EK))
+		}
+		if _, err := mlkem.NewEncapsulationKey768(e.EK); err != nil {
+			t.Fatalf("ParsePrekeyEntry accepted invalid FIPS 203 ML-KEM-768 EK: %v", err)
+		}
 	})
 }

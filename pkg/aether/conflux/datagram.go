@@ -412,20 +412,36 @@ func (s *Session) SendDatagram(flowID uint32, payload []byte, dupSmall bool) err
 		enqueuedAtNs: nowNs,
 	}
 
+	// CF-02: Retain the duplicate reference BEFORE handing f to leg1 so leg1's txLegLoop
+	// can never drop refs 1->0 and return *bp/pb to process-global sync.Pools before dupF.retain().
+	var dupF muxFrame
+	hasDupRef := false
+	if leg2 != nil {
+		dupF = f
+		dupF.retain()
+		hasDupRef = true
+	}
+
 	sentPrimary := leg1.tryEnqueueDatagram(f)
 	if !sentPrimary {
-		if leg2 != nil && leg2.tryEnqueueDatagram(f) {
-			sentPrimary = true
-			leg2 = nil
+		if hasDupRef {
+			f.release()
+			hasDupRef = false
+			if leg2.tryEnqueueDatagram(dupF) {
+				sentPrimary = true
+				leg2 = nil
+			} else {
+				dupF.release()
+				s.DatagramsDroppedAQM.Add(1)
+				return nil
+			}
 		} else {
 			f.release()
 			s.DatagramsDroppedAQM.Add(1)
 			return nil
 		}
 	}
-	if sentPrimary && leg2 != nil {
-		dupF := f
-		dupF.retain()
+	if hasDupRef {
 		if leg2.tryEnqueueDatagram(dupF) {
 			s.DatagramsDuplicated.Add(1)
 		} else {

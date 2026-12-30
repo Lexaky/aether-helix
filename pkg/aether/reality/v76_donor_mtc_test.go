@@ -128,7 +128,7 @@ func TestV76ProbeDonorTrafficProfileAgainstLocalH2Server(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 
-	tp, err := ProbeDonorTrafficProfile(ctx, addr, "donor-h2.local", 3)
+	tp, err := ProbeDonorTrafficProfileAllowPrivate(ctx, addr, "donor-h2.local", 3, true)
 	if err != nil {
 		t.Fatalf("ProbeDonorTrafficProfile failed: %v", err)
 	}

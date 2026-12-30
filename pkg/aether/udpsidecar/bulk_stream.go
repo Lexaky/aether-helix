@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,6 +29,10 @@ const (
 	bulkMinRTO          = 40 * time.Millisecond
 	bulkMaxRTO          = 1200 * time.Millisecond
 	bulkAckInterval     = 12 * time.Millisecond
+	bulkMaxRxReadyBytes = 2 << 20 // 2 MiB RX buffer backpressure cap (TR-04)
+	bulkMaxRxOOOBytes   = 2 << 20 // 2 MiB out-of-order RX cap (TR-04)
+	bulkDefaultMaxRetx  = 15      // Max RTO retransmissions before closing dead stream (TR-04)
+	bulkDefaultIdleTO   = 60 * time.Second
 )
 
 type bulkTxSlot struct {
@@ -50,6 +55,10 @@ type BulkConfig struct {
 	DisableRLCC   bool           // Optional: force legacy fixed Brutal formula instead of adaptive CC
 	DisableSWRLNC bool           // Optional: force legacy block-only FEC instead of Hybrid SW-RLNC
 	Controller    RateController // Optional custom RateController (defaults to NewOlympusController)
+	MaxRetries    int            // Optional max RTO retries before closing dead stream (default 15)
+	IdleTimeout   time.Duration  // Optional idle timeout before closing stream (default 60s)
+	MaxRxBytes    int            // Optional rxReady backpressure byte cap (default 2 MiB)
+	OnClose       func()         // Optional callback invoked once upon stream Close()
 }
 
 // BulkStream implements a lossless, ordered io.ReadWriteCloser over an unreliable UDP packet transport
@@ -65,10 +74,17 @@ type BulkStream struct {
 	hybridFEC     *HybridFECController
 	rlncDec       *SWRLNCDecoder
 	rlcc          RateController
+	maxRetries    int
+	idleTimeout   time.Duration
+	maxRxBytes    int
+	onClose       func()
+	lastActNs     atomic.Int64
 
 	// TX state
 	txMu          sync.Mutex
 	txCond        *sync.Cond
+	writeDeadline atomic.Int64 // unix nanos, 0 = none
+	writeTimer    *time.Timer
 	nextTxSeq     uint32 // starts at 1
 	txBase        uint32 // oldest unacked seq
 	unacked       map[uint32]*bulkTxSlot
@@ -81,15 +97,18 @@ type BulkStream struct {
 	paceNextNs    int64
 
 	// RX state
-	rxMu       sync.Mutex
-	rxCond     *sync.Cond
-	rxNext     uint32 // next contiguous seq expected (starts at 1)
-	rxOOO      map[uint32][]byte
-	rxReady    bytes.Buffer
-	rxTotal    atomic.Uint64
-	rxLostEst  atomic.Uint64
-	rxMaxSeen  uint32
-	ackDirty   atomic.Bool
+	rxMu         sync.Mutex
+	rxCond       *sync.Cond
+	readDeadline atomic.Int64 // unix nanos, 0 = none
+	readTimer    *time.Timer
+	rxNext       uint32 // next contiguous seq expected (starts at 1)
+	rxOOO        map[uint32][]byte
+	rxOOOBytes   int
+	rxReady      bytes.Buffer
+	rxTotal      atomic.Uint64
+	rxLostEst    atomic.Uint64
+	rxMaxSeen    uint32
+	ackDirty     atomic.Bool
 
 	// Telemetry
 	PktsSent      atomic.Int64
@@ -111,6 +130,18 @@ func NewBulkStream(flowID uint32, cfg BulkConfig, sendRaw func(pktType byte, flo
 	if mbps > 500 {
 		mbps = 500
 	}
+	maxRetx := cfg.MaxRetries
+	if maxRetx <= 0 {
+		maxRetx = bulkDefaultMaxRetx
+	}
+	idleTO := cfg.IdleTimeout
+	if idleTO <= 0 {
+		idleTO = bulkDefaultIdleTO
+	}
+	maxRx := cfg.MaxRxBytes
+	if maxRx <= 0 {
+		maxRx = bulkMaxRxReadyBytes
+	}
 	bs := &BulkStream{
 		flowID:        flowID,
 		sendRaw:       sendRaw,
@@ -121,6 +152,10 @@ func NewBulkStream(flowID uint32, cfg BulkConfig, sendRaw func(pktType byte, flo
 		fecDec:        newFECDecoder(256),
 		hybridFEC:     NewHybridFECController(),
 		rlncDec:       NewSWRLNCDecoder(256),
+		maxRetries:    maxRetx,
+		idleTimeout:   idleTO,
+		maxRxBytes:    maxRx,
+		onClose:       cfg.OnClose,
 		nextTxSeq:     1,
 		txBase:        1,
 		unacked:       make(map[uint32]*bulkTxSlot, 128),
@@ -128,6 +163,7 @@ func NewBulkStream(flowID uint32, cfg BulkConfig, sendRaw func(pktType byte, flo
 		rxOOO:         make(map[uint32][]byte, 128),
 		closed:        make(chan struct{}),
 	}
+	bs.lastActNs.Store(time.Now().UnixNano())
 	if !cfg.DisableRLCC {
 		if cfg.Controller != nil {
 			bs.rlcc = cfg.Controller
@@ -177,6 +213,66 @@ func (b *BulkStream) FECMode() HybridFECMode {
 	return b.hybridFEC.Mode()
 }
 
+// SetDeadline sets both read and write deadlines associated with the stream.
+func (b *BulkStream) SetDeadline(t time.Time) error {
+	if err := b.SetReadDeadline(t); err != nil {
+		return err
+	}
+	return b.SetWriteDeadline(t)
+}
+
+// SetReadDeadline sets the deadline for future Read calls and any currently-blocked Read call.
+func (b *BulkStream) SetReadDeadline(t time.Time) error {
+	b.rxMu.Lock()
+	if b.readTimer != nil {
+		b.readTimer.Stop()
+		b.readTimer = nil
+	}
+	if t.IsZero() {
+		b.readDeadline.Store(0)
+	} else {
+		b.readDeadline.Store(t.UnixNano())
+		d := time.Until(t)
+		if d <= 0 {
+			b.rxCond.Broadcast()
+		} else {
+			b.readTimer = time.AfterFunc(d, func() {
+				b.rxMu.Lock()
+				b.rxCond.Broadcast()
+				b.rxMu.Unlock()
+			})
+		}
+	}
+	b.rxMu.Unlock()
+	return nil
+}
+
+// SetWriteDeadline sets the deadline for future Write calls and any currently-blocked Write call.
+func (b *BulkStream) SetWriteDeadline(t time.Time) error {
+	b.txMu.Lock()
+	if b.writeTimer != nil {
+		b.writeTimer.Stop()
+		b.writeTimer = nil
+	}
+	if t.IsZero() {
+		b.writeDeadline.Store(0)
+	} else {
+		b.writeDeadline.Store(t.UnixNano())
+		d := time.Until(t)
+		if d <= 0 {
+			b.txCond.Broadcast()
+		} else {
+			b.writeTimer = time.AfterFunc(d, func() {
+				b.txMu.Lock()
+				b.txCond.Broadcast()
+				b.txMu.Unlock()
+			})
+		}
+	}
+	b.txMu.Unlock()
+	return nil
+}
+
 func (b *BulkStream) paceWait(pktBytes int) error {
 	rate := b.EffectiveRateBps()
 	if rate <= 0 {
@@ -187,6 +283,9 @@ func (b *BulkStream) paceWait(pktBytes int) error {
 		return nil
 	}
 	now := time.Now().UnixNano()
+	if dl := b.writeDeadline.Load(); dl > 0 && now >= dl {
+		return os.ErrDeadlineExceeded
+	}
 	b.txMu.Lock()
 	if b.paceNextNs < now-int64(4*time.Millisecond) {
 		b.paceNextNs = now
@@ -196,9 +295,21 @@ func (b *BulkStream) paceWait(pktBytes int) error {
 	b.txMu.Unlock()
 
 	if waitNs > 150_000 { // only sleep when >= 0.15ms to avoid timer jitter overhead
+		if dl := b.writeDeadline.Load(); dl > 0 {
+			rem := dl - now
+			if rem <= 0 {
+				return os.ErrDeadlineExceeded
+			}
+			if waitNs > rem {
+				waitNs = rem
+			}
+		}
 		t := time.NewTimer(time.Duration(waitNs))
 		select {
 		case <-t.C:
+			if dl := b.writeDeadline.Load(); dl > 0 && time.Now().UnixNano() >= dl {
+				return os.ErrDeadlineExceeded
+			}
 		case <-b.closed:
 			t.Stop()
 			return io.ErrClosedPipe
@@ -218,6 +329,9 @@ func (b *BulkStream) Write(p []byte) (int, error) {
 			return written, io.ErrClosedPipe
 		default:
 		}
+		if dl := b.writeDeadline.Load(); dl > 0 && time.Now().UnixNano() >= dl {
+			return written, os.ErrDeadlineExceeded
+		}
 		end := written + bulkMaxChunkBytes
 		if end > len(p) {
 			end = len(p)
@@ -234,6 +348,10 @@ func (b *BulkStream) Write(p []byte) (int, error) {
 				return written, io.ErrClosedPipe
 			default:
 			}
+			if dl := b.writeDeadline.Load(); dl > 0 && time.Now().UnixNano() >= dl {
+				b.txMu.Unlock()
+				return written, os.ErrDeadlineExceeded
+			}
 			b.txCond.Wait()
 		}
 		seq := b.nextTxSeq
@@ -245,6 +363,7 @@ func (b *BulkStream) Write(p []byte) (int, error) {
 		}
 		b.unacked[seq] = slot
 		b.txMu.Unlock()
+		b.lastActNs.Store(time.Now().UnixNano())
 
 		if err := b.paceWait(len(chunk) + wireHeaderLen + aeadTagLen); err != nil {
 			return written, err
@@ -285,21 +404,83 @@ func (b *BulkStream) Write(p []byte) (int, error) {
 	return written, nil
 }
 
+func (b *BulkStream) drainRxOOOLocked() (advanced bool, rxFloor uint32) {
+	for {
+		nextChunk, ok := b.rxOOO[b.rxNext]
+		if !ok {
+			break
+		}
+		if b.rxReady.Len() > 0 && b.rxReady.Len()+len(nextChunk) > b.maxRxBytes {
+			break
+		}
+		delete(b.rxOOO, b.rxNext)
+		b.rxOOOBytes -= len(nextChunk)
+		if b.rxOOOBytes < 0 {
+			b.rxOOOBytes = 0
+		}
+		_, _ = b.rxReady.Write(nextChunk)
+		b.rxNext++
+		advanced = true
+	}
+	return advanced, b.rxNext
+}
+
 func (b *BulkStream) Read(p []byte) (int, error) {
 	b.rxMu.Lock()
-	defer b.rxMu.Unlock()
+	adv0, floor0 := b.drainRxOOOLocked()
 	for b.rxReady.Len() == 0 {
+		if dl := b.readDeadline.Load(); dl > 0 && time.Now().UnixNano() >= dl {
+			b.rxMu.Unlock()
+			if adv0 && b.rlncDec != nil {
+				b.rlncDec.AdvanceDeliveryFloor(floor0)
+			}
+			return 0, os.ErrDeadlineExceeded
+		}
 		if b.peerEOF.Load() {
+			b.rxMu.Unlock()
+			if adv0 && b.rlncDec != nil {
+				b.rlncDec.AdvanceDeliveryFloor(floor0)
+			}
 			return 0, io.EOF
 		}
 		select {
 		case <-b.closed:
+			b.rxMu.Unlock()
+			if adv0 && b.rlncDec != nil {
+				b.rlncDec.AdvanceDeliveryFloor(floor0)
+			}
 			return 0, io.EOF
 		default:
 		}
 		b.rxCond.Wait()
+		if a, f := b.drainRxOOOLocked(); a {
+			adv0 = true
+			floor0 = f
+		}
 	}
-	return b.rxReady.Read(p)
+	wasHigh := b.rxReady.Len() >= b.maxRxBytes*3/4
+	n, err := b.rxReady.Read(p)
+	adv1, floor1 := b.drainRxOOOLocked()
+	nowLow := b.rxReady.Len() <= b.maxRxBytes/2
+	b.rxMu.Unlock()
+
+	if n > 0 {
+		b.lastActNs.Store(time.Now().UnixNano())
+	}
+	if adv1 {
+		b.ackDirty.Store(true)
+		if b.rlncDec != nil {
+			b.rlncDec.AdvanceDeliveryFloor(floor1)
+		}
+	} else if adv0 {
+		b.ackDirty.Store(true)
+		if b.rlncDec != nil {
+			b.rlncDec.AdvanceDeliveryFloor(floor0)
+		}
+	} else if wasHigh && nowLow {
+		b.ackDirty.Store(true)
+	}
+	return n, err
 }
 
 // HandlePacket ingests an incoming decrypted bulk UDP packet (Data, FEC, ACK, or Close).
@@ -332,9 +513,10 @@ func (b *BulkStream) HandlePacket(pkt Packet) {
 }
 
 func (b *BulkStream) onDataPacket(seq uint32, data []byte) {
-	if seq == 0 {
+	if seq == 0 || len(data) > maxUDPPayload {
 		return
 	}
+	b.lastActNs.Store(time.Now().UnixNano())
 	if b.fecDec != nil {
 		b.fecDec.RecordData(seq, data)
 	}
@@ -363,18 +545,25 @@ func (b *BulkStream) onDataPacket(seq uint32, data []byte) {
 		return
 	}
 	if seq == b.rxNext {
+		// TR-04: Enforce rxReady byte backpressure cap. If rxReady is full, defer advancing
+		// rxNext so buildAckPayload freezes cumAck and naturally throttles the sender!
+		if b.rxReady.Len() > 0 && b.rxReady.Len()+len(data) > b.maxRxBytes {
+			if _, dup := b.rxOOO[seq]; !dup && len(b.rxOOO) < bulkMaxWindowPkts*2 && b.rxOOOBytes+len(data) <= bulkMaxRxOOOBytes {
+				cp := make([]byte, len(data))
+				copy(cp, data)
+				b.rxOOO[seq] = cp
+				b.rxOOOBytes += len(cp)
+			}
+			b.rxMu.Unlock()
+			for _, rp := range cascaded {
+				b.FECRecovered.Add(1)
+				b.onDataPacket(rp.Seq, rp.Data)
+			}
+			return
+		}
 		_, _ = b.rxReady.Write(data)
 		b.rxNext++
-		for {
-			nextChunk, ok := b.rxOOO[b.rxNext]
-			if !ok {
-				break
-			}
-			delete(b.rxOOO, b.rxNext)
-			_, _ = b.rxReady.Write(nextChunk)
-			b.rxNext++
-		}
-		rxFloor := b.rxNext
+		_, rxFloor := b.drainRxOOOLocked()
 		b.rxCond.Broadcast()
 		b.rxMu.Unlock()
 		if b.rlncDec != nil {
@@ -385,11 +574,12 @@ func (b *BulkStream) onDataPacket(seq uint32, data []byte) {
 			b.onDataPacket(rp.Seq, rp.Data)
 		}
 		return
-	} else if len(b.rxOOO) < bulkMaxWindowPkts*2 {
+	} else if b.rxReady.Len() < b.maxRxBytes && len(b.rxOOO) < bulkMaxWindowPkts*2 && b.rxOOOBytes+len(data) <= bulkMaxRxOOOBytes {
 		if _, dup := b.rxOOO[seq]; !dup {
 			cp := make([]byte, len(data))
 			copy(cp, data)
 			b.rxOOO[seq] = cp
+			b.rxOOOBytes += len(cp)
 		}
 	}
 	b.rxMu.Unlock()
@@ -403,9 +593,13 @@ func (b *BulkStream) buildAckPayload() []byte {
 	b.rxMu.Lock()
 	cumAck := b.rxNext - 1
 	var sack uint64
-	for bit := uint32(0); bit < 64; bit++ {
-		if _, ok := b.rxOOO[b.rxNext+1+bit]; ok {
-			sack |= uint64(1) << bit
+	// TR-04: Only advertise SACK headroom when rxReady still has buffer capacity;
+	// when rxReady is saturated, freeze both cumAck and SACK so sender window stalls cleanly.
+	if b.rxReady.Len() < b.maxRxBytes {
+		for bit := uint32(0); bit < 64; bit++ {
+			if _, ok := b.rxOOO[b.rxNext+1+bit]; ok {
+				sack |= uint64(1) << bit
+			}
 		}
 	}
 	tot := b.rxTotal.Load()
@@ -432,6 +626,7 @@ func (b *BulkStream) onAckPacket(payload []byte) {
 	if len(payload) < 14 {
 		return
 	}
+	b.lastActNs.Store(time.Now().UnixNano())
 	cumAck := binary.BigEndian.Uint32(payload[0:4])
 	sack := binary.BigEndian.Uint64(payload[4:12])
 	lossPM := int32(binary.BigEndian.Uint16(payload[12:14]))
@@ -552,6 +747,12 @@ func (b *BulkStream) maintenanceLoop() {
 		case <-b.closed:
 			return
 		case <-t.C:
+			now := time.Now()
+			// TR-04: Close idle streams so zombie BulkStreams cannot pin slots forever.
+			if b.idleTimeout > 0 && now.UnixNano()-b.lastActNs.Load() > int64(b.idleTimeout) {
+				_ = b.Close()
+				return
+			}
 			if b.ackDirty.Swap(false) {
 				_ = b.sendRaw(pktBulkACK, b.flowID, 0, b.buildAckPayload())
 			}
@@ -562,11 +763,15 @@ func (b *BulkStream) maintenanceLoop() {
 			if rto > bulkMaxRTO {
 				rto = bulkMaxRTO
 			}
-			now := time.Now()
 			var due []*bulkTxSlot
+			maxRetxExceeded := false
 			b.txMu.Lock()
 			for _, slot := range b.unacked {
 				if now.Sub(slot.sentAt) >= rto {
+					if slot.retries >= b.maxRetries {
+						maxRetxExceeded = true
+						break
+					}
 					slot.sentAt = now
 					slot.retries++
 					due = append(due, slot)
@@ -576,6 +781,10 @@ func (b *BulkStream) maintenanceLoop() {
 				}
 			}
 			b.txMu.Unlock()
+			if maxRetxExceeded {
+				_ = b.Close()
+				return
+			}
 			for _, slot := range due {
 				_ = b.sendRaw(pktBulkData, b.flowID, slot.seq, slot.data)
 				b.PktsRetx.Add(1)
@@ -590,11 +799,22 @@ func (b *BulkStream) Close() error {
 		_ = b.sendRaw(pktBulkClose, b.flowID, 0, nil)
 		close(b.closed)
 		b.txMu.Lock()
+		if b.writeTimer != nil {
+			b.writeTimer.Stop()
+			b.writeTimer = nil
+		}
 		b.txCond.Broadcast()
 		b.txMu.Unlock()
 		b.rxMu.Lock()
+		if b.readTimer != nil {
+			b.readTimer.Stop()
+			b.readTimer = nil
+		}
 		b.rxCond.Broadcast()
 		b.rxMu.Unlock()
+		if b.onClose != nil {
+			b.onClose()
+		}
 	})
 	return nil
 }

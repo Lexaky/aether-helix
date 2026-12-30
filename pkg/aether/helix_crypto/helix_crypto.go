@@ -37,7 +37,8 @@ const (
 	magicV5    = "HLX5" // Retired legacy 1-RTT magic (rejected fail-closed)
 	magicResV5 = "HLR5" // Retired legacy 0-RTT magic (rejected fail-closed)
 	magicV51   = "HLX6" // Retired legacy 1-RTT magic (rejected fail-closed)
-	magicRes51 = "HLR6" // Active 0-RTT resumption: N1 One-Time ML-KEM Seed + CPU-Adaptive Cipher + O(1) 256-bit CTX
+	magicRes51 = "HLR6" // Legacy grace 0-RTT resumption (accepted by server unless DisableLegacyHLR6Grace)
+	magicRes83 = "HLR7" // Canonical v8.3 0-RTT resumption: srvStaticPub-masked prefix + PQLint legMaster + ssES0/ssPQ0 ratcheted resSecret (CR-09 / XV-CP-05)
 
 	cipherAES256GCM        byte = 0x01
 	cipherChaCha20Poly1305 byte = 0x02
@@ -92,6 +93,9 @@ var (
 	ErrCompactRequiresEKM = errors.New("helix_crypto: HLC9 compact handshake requires >=32B RFC 5705 EKM channel binding")
 	// ErrCompactRequiresOuterPQ is returned when HLC9 compact handshake is attempted over a classical outer TLS key exchange.
 	ErrCompactRequiresOuterPQ = errors.New("helix_crypto: HLC9 compact handshake requires post-quantum outer TLS key exchange")
+	// ErrTooManyCoverCells is returned fail-closed when a peer sends excessive consecutive cover cells
+	// without making forward progress (CR-16 DoS hardening).
+	ErrTooManyCoverCells = errors.New("helix_crypto: consecutive cover-cell limit exceeded")
 	// ErrV76CanonicalRequired is an alias preserved for callers checking canonical HLX9/HLC9 enforcement.
 	ErrV76CanonicalRequired = ErrLegacyHandshakeDisabled
 )
@@ -153,16 +157,20 @@ type Options struct {
 	EnableScheduleDriven bool
 	ScheduleConfig       morph.ScheduleConfig
 
-	// R4-wire ("HLXA"): Post-Quantum Forward-Secret Anonymous Multi-User Handshake.
+	// R4-wire ("HLXB" default, "HLXA" legacy grace): Post-Quantum Forward-Secret Anonymous Multi-User Handshake.
 	// Client sets (AnonPQUserID, AnonPQEpoch, AnonPQEK) learned from Ed25519 SignedServerStatement;
 	// Server sets (AnonPQRing, AnonUserLookup, OnUserAuthenticated) to identify users in O(1)
 	// without exposing UserID in classical outer Reality SessionID or XHTTP headers.
-	AnonPQUserID        [8]byte
-	AnonPQEpoch         uint64
-	AnonPQEK            []byte
-	AnonPQRing          *AnonPQKeyRing
-	AnonUserLookup      func(uid [8]byte) (string, bool)
-	OnUserAuthenticated func(uid [8]byte, userSecret string) error
+	AnonPQUserID           [8]byte
+	AnonPQEpoch            uint64
+	AnonPQEK               []byte
+	AnonPQRing             *AnonPQKeyRing
+	AnonUserLookup         func(uid [8]byte) (string, bool)
+	OnUserAuthenticated    func(uid [8]byte, userSecret string) error
+	PreferLegacyHLXA       bool // CR-01: opt-in fallback to legacy "HLXA" wire format for rolling upgrades
+	DisableLegacyHLXAGrace bool // CR-01: server-side strict mode rejecting legacy "HLXA" and requiring "HLXB"
+	PreferLegacyHLR6       bool // CR-09: opt-in fallback to legacy "HLR6" 0-RTT format for rolling upgrades
+	DisableLegacyHLR6Grace bool // CR-09: server-side strict mode rejecting legacy "HLR6" and requiring "HLR7"
 
 	// Internal handoff from handshake to newStream so st.morpher is immutable before pacer start.
 	initialMorpher *morph.StreamMorpher

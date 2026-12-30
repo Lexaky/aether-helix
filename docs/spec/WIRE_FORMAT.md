@@ -15,7 +15,7 @@ Deterministic test vectors: [test_vectors.json](test_vectors.json) (verified by 
 | Layer 3: Helix H14 Record Framing (AEAD + AES-HP + 256-bit CTX    |
 |          + optional SPQR v2 70B PQ-PCS erasure shards)            |
 +-------------------------------------------------------------------+
-| Layer 2: Canonical Helix Handshake (HLX9 | HLC9 | HLR6 0-RTT)     |
+| Layer 2: Canonical Helix Handshake (HLX9 | HLC9 | HLXB | HLR7 0-RTT) |
 +-------------------------------------------------------------------+
 | Layer 1: Outer Carrier (Reality TLS 1.3 w/ Chrome 133 uTLS + EKM  |
 |          OR HTTPS/H2 CDN XHTTP origin)                            |
@@ -47,6 +47,7 @@ All canonical v8.1 derivations use `blake3KeyedLenPrefixed(key[32], domain, part
 BLAKE3-LP(key, domain, p_1, ..., p_k) =
   BLAKE3_keyed_256(key,
       u32be(len(domain)) || domain ||
+      u32be(k)           ||
       u32be(len(p_1))    || p_1    ||
       ...
       u32be(len(p_k))    || p_k)
@@ -73,24 +74,28 @@ In per-user multi-account mode (`pkg/aether/users`), each user has an independen
 
 ---
 
-## 4. Layer 2: Canonical Handshakes (`HLX9`, `HLC9`, `HLR6`)
+## 4. Layer 2: Canonical Handshakes (`HLX9`, `HLC9`, `HLXB`, `HLR7` + `HLXA`/`HLR6` Grace)
 
-Retired legacy handshakes (`HLX5`, `HLR5`, `HLX6`, `HLX7`, `HLX8`, `HLC8`) are rejected **fail-closed** (`ErrLegacyHandshakeDisabled` / `ErrPDKDisabled`).
+Retired legacy handshakes (`HLX5`, `HLR5`, `HLX6`, `HLX7`, `HLX8`, `HLC8`) are rejected **fail-closed** (`ErrLegacyHandshakeDisabled` / `ErrPDKDisabled`). Servers accept canonical `HLXB` and `HLR7` while retaining rolling-upgrade grace support for `HLXA` and `HLR6` (disableable via `DisableLegacyHLXAGrace` / `DisableLegacyHLR6Grace`).
 
 ### 4.1 Common Client Flight-1 Prefix (47 bytes)
 
 ```text
 [0..31]  cliNonce    (32B CSPRNG)
-[32..46] maskedHdr   (15B = plainHdr XOR BLAKE3_XOF(pskKey, 15, "helix-obfukem-c2s-v5", cliNonce))
+[32..46] maskedHdr   (15B):
+           - PSK-masked ("HLX9" | "HLC9" | grace "HLR6"):
+               plainHdr XOR BLAKE3_XOF(pskKey, 15, "helix-obfukem-c2s-v5", cliNonce)
+           - Server-static-masked ("HLR7"):
+               plainHdr XOR BLAKE3_XOF(srvStaticPub, 15, "helix-hlr7-hdr-v83", cliNonce)
 
 plainHdr (15B):
-  [0..3]   magic      ("HLX9" | "HLC9" | "HLR6")
-  [4..11]  unix_ts    (u64be seconds; rejected if |now - unix_ts| > 60s)
+  [0..3]   magic      ("HLX9" | "HLC9" | "HLR7" | grace "HLR6")
+  [4..11]  unix_ts    (u64be positive seconds; rejected if ts <= 0 or |now - ts| > 60s, overflow-safe)
   [12..13] hsPad      (u16be padding bytes; max 2048B)
   [14]     cipherByte:
              - For HLX9/HLC9: bit 7 = flagHSAppData (0x80), bits 0..6 = cipherID
                               (0x01 AES-256-GCM | 0x02 ChaCha20-Poly1305 | 0x03 XChaCha20-Poly1305)
-             - For HLR6:      bit 0 = hasPQPrekey, bits 4..7 = cipherID
+             - For HLR7/HLR6: bit 0 = hasPQPrekey, bits 1..3 MUST be 0 (reserved), bits 4..7 = cipherID
 ```
 
 ### 4.2 `HLX9` — Full 1-RTT Canonical X-Wing Handshake
@@ -157,19 +162,34 @@ resSecret  = BLAKE3-LP(master, "helix-resume-hlc9", th)
 srvConfirm = BLAKE3-LP(master, "helix-srv-cmt4-hlc9", c2sKey, s2cKey, th)
 ```
 
-### 4.4 `HLR6` — 0-RTT Resumption with N1 One-Time Prekeys
+### 4.4 `HLR7` (Canonical) & `HLR6` (Grace) — 0-RTT Resumption with N1 One-Time Prekeys
+
+**`HLR7` (v8.3 Canonical, CR-09 + XV-CP-05):** Masks the 15-byte header and 32-byte `cliPubX0` using `srvStaticPub` (supporting §7.6 `PrevServerStaticSeed` fallback) and masks `bodyPlain` (`sessionID`, optional `prekeyID`/`ctPQ0`, and `hsPad`) using ephemeral-static `ssES0 = X25519(cliX0, srvStaticPub)` so multi-user `HLXB`/`HLXA` sessions resume cleanly over transports without outer `AuthenticatedUser` (ZTB v2 Bridge, Mail carrier, `DisableLegacyPSK`), while hiding `sessionID` from other users holding `srvStaticPub`:
 
 ```text
-plain (63 [+ 8 + 1088 if hasPQPrekey] + hsPad bytes):
-  [0..14]   plainHdr ("HLR6", unix_ts, hsPad, hasPQPrekey | (cipherID << 4))
-  [15..30]  sessionID  (16B Conflux SessionID)
-  [31..62]  cliPubX0   (32B fresh ephemeral X25519)
-  [63..70]  prekeyID   (8B, optional when hasPQPrekey == 1)
-  [71..1158] ctPQ0     (1088B ML-KEM-768 ciphertext to one-time prekey, optional)
-  [..]      random pad (hsPad bytes)
+Flight 1 (Client -> Server):
+  [0..31]           cliNonce       (32B CSPRNG)
+  [32..46]          maskedPreHdr   = prePlain("HLR7", unix_ts, hsPad, hasPQPrekey|(cipherID<<4))
+                                     XOR BLAKE3_XOF(srvStaticPub, 15, "helix-hlr7-hdr-v83", cliNonce)
+  [47..78]          maskedCliPubX0 = cliPubX0 XOR BLAKE3_XOF(srvStaticPub, 32, "helix-hlr7-pubx-v83", cliNonce)
+  [79..79+bodyLen)  maskedBody     = bodyPlain(sessionID(16B) [|| prekeyID(8B) || ctPQ0(1088B)] || pad(hsPad))
+                                     XOR BLAKE3_XOF(ssES0, bodyLen, "helix-hlr7-body-v83", cliNonce, cliPubX0, srvStaticPub)
+  [..+32B]          ticketAuth     = BLAKE3-LP(resSecret, "helix-0rtt-auth-v83",
+                                       ssES0, ssPQ0, ctPQ0, prekeyID, ekPQ0, cliPubX0, srvStaticPub,
+                                       u8(hasPQPrekey), prePlain, bodyPlain, cliNonce, cb)
+
+HLR7 Key Schedule (PQLint-bound + FS/PCS ratcheted):
+  legMaster = BLAKE3-LP(resSecret, "helix-0rtt-master-v83",
+                ssES0, ssPQ0, ctPQ0, prekeyID, ekPQ0, cliPubX0, srvStaticPub,
+                u8(hasPQPrekey), sessionID, cliNonce, cb)
+  c2sKey    = BLAKE3-LP(legMaster, "helix-0rtt-c2s-v83", cliNonce)
+  s2cKey    = BLAKE3-LP(legMaster, "helix-0rtt-s2c-v83", cliNonce)
+  nextRes   = BLAKE3-LP(legMaster, "helix-0rtt-next-v83", resSecret, ssES0, ssPQ0, cliNonce)
 ```
 
-Server peeks the one-time prekey without consuming it, checks `ticketAuth` against up to 4 recent `resSecretRing` candidates in constant time, and **only after authentication succeeds** atomically consumes/zeros the prekey seed and records `cliNonce[0:16]` in `ReplayCache`.
+- Reserved bits `0x0E` in `prePlain[14]` MUST be zero; `ParsePrekeyEntry` and `ClientResume0RTT` strictly validate `ML-KEM-768` coefficients `< 3329` via `mlkem.NewEncapsulationKey768` (fail-closed, never silent classical downgrade).
+- Server peeks the one-time prekey (`DecapsulatePeekForSessionWithEK`) without consuming it, checks `ticketAuth` against up to 4 recent `resSecretRing` candidates in constant time, and **only after authentication succeeds** atomically consumes/zeros the prekey seed and records `(cliNonce[0:16], tsSec)` in `ReplayCache.CheckAndAddTimestamped`.
+- Legacy `HLR6` (`plain = [0..14] plainHdr("HLR6") || [15..30] sessionID || [31..62] cliPubX0 || [optional prekeyID+ctPQ0] || pad`) remains accepted during rolling-upgrade grace unless `DisableLegacyHLR6Grace` is set, with §7.6 `PrevServerStaticSeed` fallback and reserved-bit rejection.
 
 ### 4.5 R4 PQ Forward-Secret Anonymous AKEM Masked-UserID (`akem_pq.go`)
 
@@ -196,18 +216,30 @@ authTag      = BLAKE3-LP(tagKey, "helix-akem-tag-pq-v82",
 1. **Canonical Wire Encodings (`akem_wire.go`, fuzzed by `FuzzPQMaskedIdentityUnmarshal`):**
    - `PQMaskedIdentityWireLen` (1120B): `[epoch(8B BE)][ctPQ(1088B)][maskedUID(8B)][authTag(16B)]`
    - `PQMaskedIdentityWithPubWireLen` (1152B): `[epoch(8B BE)][ephemPubX(32B)][ctPQ(1088B)][maskedUID(8B)][authTag(16B)]`
-2. **`HLXA` 1-RTT Anonymous PQ Multi-User Handshake (zero plaintext headers):**
+2. **`HLXB` (v8.3 Canonical, CR-01) & `HLXA` (Legacy Grace) 1-RTT Anonymous PQ Multi-User Handshake:**
    ```text
    Flight 1 (Client -> Server):
      [0..31]             cliNonce       (32B CSPRNG)
      [32..63]            maskedCliPubX  = cliPubX XOR BLAKE3-XOF(srvStaticPub, 32, "helix-hlxa-pubx-v82", cliNonce)
      [64..1183]          maskedPQID     = pqIDWire(1120B) XOR BLAKE3-XOF(ssES, 1120, "helix-hlxa-id-v82", cliNonce, cliPubX, srvStaticPub)
-     [1184..2382+hsPad]  maskedBody     = ("HLXA" || ts(8B) || hsPad(2B) || flags|cipher(1B) || ekWire(1184B) || appData+pad)
-                                           XOR BLAKE3-XOF(userPSKKey, len, "helix-hlxa-c2s-v82", cliNonce, pqID.AuthTag)
-     [..+32B]            cliAuth        = BLAKE3-LP(userPSKKey, "helix-cli-auth-hlxa",
-                                           ssES, cliPubX, srvStaticPub, pqIDWire, ekWire, plainBody, cliNonce, cb)
+     hlxbWrapKey                        = BLAKE3-LP(userPSKKey, "helix-hlxb-wrap-v83", ssPQ_anon, ssES, cliNonce, pqID.AuthTag)
+     [1184..2382+hsPad]  maskedBody     = ("HLXB" || ts(8B) || hsPad(2B) || flags|cipher(1B) || ekWire(1184B) || appData+pad)
+                                           XOR BLAKE3-XOF(hlxbWrapKey, len, "helix-hlxb-c2s-v83", cliNonce, pqID.AuthTag)
+     [..+32B]            cliAuth        = BLAKE3-LP(hlxbWrapKey, "helix-cli-auth-hlxb",
+                                           ssPQ_anon, ssES, cliPubX, srvStaticPub, pqIDWire, ekWire, plainBody, cliNonce, cb)
+
+   Flight 2 (Server -> Client, HLXB):
+     padLenMask = BLAKE3-XOF(hlxbWrapKey, 2, "helix-hlxb-s2c-padlen-v83", cliNonce, srvNonce)
+     s2cMask    = BLAKE3-XOF(hlxbWrapKey, len(srvPlain), "helix-hlxb-s2c-v83", cliNonce, srvNonce)
+     th         = BLAKE3-LP(userPSKKey, "helix-th-hlxb-v83", ssPQ_anon, cliMsg, srvHdr, maskedSrvBody, cb)
+     master     = BLAKE3-LP(userPSKKey, "helix-xwing-master-hlxb-v83",
+                    ssPQ_anon, ssPQ, ssEE, ssES, ctPQ, ekBytes, cliPubX, srvPubX, srvStaticPub, cb, th)
+     c2sKey     = BLAKE3-LP(master, "helix-c2s-hlxb-v83", th)
+     s2cKey     = BLAKE3-LP(master, "helix-s2c-hlxb-v83", th)
+     resSecret  = BLAKE3-LP(master, "helix-resume-hlxb-v83", th)
+     srvConfirm = BLAKE3-LP(master, "helix-srv-cmt4-hlxb-v83", c2sKey, s2cKey, th)
    ```
-   Server recovers `(uid, userSecret)` in O(1) via `OpenAnonymousAKEMIdentityPQ` against its epoch-rotated `AnonPQKeyRing` (auto-rotated every 6h by default, 2-epoch grace window), verifies `cliAuth` in constant time, records `cliNonce` in `ReplayCache` strictly AFTER authentication (`AUD-04`), and replies with the standard `HLX9` X-Wing ServerHello whose transcript `th` hashes the full `HLXA` Flight 1 bytes.
+   Server recovers `(uid, userSecret, ssPQ_anon)` in O(1) via `OpenAnonymousAKEMIdentityPQWithSS` against its epoch-rotated `AnonPQKeyRing` (with §7.6 `PrevServerStaticSeed` dual-key fallback and constant-time dummy verification on unknown UIDs), checks `HLXB` first and accepts legacy `HLXA` during rolling-upgrade grace (unless `DisableLegacyHLXAGrace` is set), verifies `cliAuth` in constant time, records `(cliNonce, tsSec)` in `ReplayCache.CheckAndAddTimestamped` strictly AFTER auth (`AUD-04`), and replies with the `HLXB` ServerHello. Because `hlxbWrapKey` and `master` mix `ssPQ_anon`, historical `UserID` anonymity survives simultaneous VPS seizure (`sk_s` + `users.json`) + CRQC once `dk_anon` rotates out, and Phase-0 Flight-2 observers holding a candidate `userSecret` learn zero bits.
 3. **`Helix-XHTTP` R4 PQ Bearer (`xhttp_carrier/xhttp.go`):**
    - `Authorization: Bearer r4.<RawURLEncoding(1152B PQMaskedIdentityWithPub)>` (strict exact length `1539` chars enforced before base64 allocation).
    - `r4Nonce = BLAKE3("helix-xhttp-r4-nonce-v82:" || sidHex || ":" || ts || ":" || nonceHex)` binds session ID, timestamp, and `X-Request-Id` nonce into the PQ-AKEM seal so CDN edges cannot unmask `UserID` even knowing `srvStaticPub`.
@@ -244,7 +276,7 @@ Plaintext (plainLen = 3 + len(payload) + padLen):
   - `ctxKey = BLAKE3_keyed_256(streamKey, "helix-ctx-key-v71")`
 - **Nonce:** `[4B BE epoch][8B BE seq]` (12B for AES-256-GCM / ChaCha20-Poly1305; 12B + 12 zero bytes for XChaCha20-Poly1305).
 - **AAD (14B):** `nonce[0:12] || u16be(cipherLen)`.
-- **Verification order (strict):** Unmask `cipherLen` -> verify bounds `[51 .. 16382]` -> verify 32B `ctxTag` in constant time -> open AEAD. Any authentication or framing error permanently latches `rxBroken` (sticky fail-closed).
+- **Verification order (strict):** Enforce symmetric `rxSeq < 2^28` -> unmask `cipherLen` -> verify bounds `[51 .. 16382]` -> verify 32B `ctxTag` in constant time -> open AEAD -> reject unknown `flags` (anything outside `flagData|flagRatchet|flagCover|flagPrekeyReplenish`) and enforce consecutive cover-cell ceiling (`<= 64`, `ErrTooManyCoverCells`). Any authentication, framing, or partial mid-frame read error permanently latches `rxBroken` (sticky fail-closed), and pooled RX/TX frame buffers are zeroized before reuse.
 - **Ratchet limits:** Symmetric/SPQR ratchet triggers every `64 MiB`, `120s`, or before `seq == 2^28 - 1`. `epoch` wrap fails closed with `ErrEpochExhausted`.
 - **SPQR v2 PQ-PCS Ratchet:** `ratchetKeyWithMAC(cur, epoch, pqMix, epochMAC) = BLAKE3-LP(cur, "helix-ratchet-spqr-v75", u32be(epoch), pqMix, epochMAC)`.
 
@@ -258,9 +290,10 @@ Plaintext (plainLen = 3 + len(payload) + padLen):
   ```
 - **Session Expiry Signal (`opAttachExpired = 0xA5`):** Returned by server when a client attempts to re-attach to an evicted session ID, forcing an immediate clean client session reset.
 - **Signed Server Statement (`CmdManifest = 0x0E`, R5 Hash-Chain + Witness Transparency):**
-  - Ed25519-signed JSON manifest (`Epoch` monotonic anti-rollback, alternate SNI pool, fallback endpoints, optional R4 `(anon_pq_epoch, anon_pq_ek)` epoch-rotated ML-KEM-768 anonymity key, R5 `prev_hash` 32B BLAKE3 commitment to Epoch `N-1`'s canonical payload, and backward-compatible v8.3.0 `omitempty` fields `next_spub` / `next_key_grace` for zero-downtime server static key rotation plus notice-only `latest_version` / `release_url` strictly enforcing `https://`).
+  - Ed25519-signed JSON manifest (`Epoch` monotonic anti-rollback, mandatory `IssuedAt > 0`, `ExpiresAt > IssuedAt`, bounded TTL `<= 30d`, `IssuedAt <= now + 300s`, fail-closed pinning key length checks, alternate SNI pool, fallback endpoints, optional R4 `(anon_pq_epoch, anon_pq_ek)` epoch-rotated ML-KEM-768 anonymity key, R5 `prev_hash` 32B BLAKE3 commitment to Epoch `N-1`'s canonical payload, and backward-compatible v8.3.0 `omitempty` fields `next_spub` / `next_key_grace` for zero-downtime server static key rotation plus notice-only `latest_version` / `release_url` strictly enforcing `https://`).
   - Payload hash: `ManifestPayloadHash(pay) = BLAKE3_256("helix-manifest-chain-v82:" || pay)`.
-  - Optional independent witness co-signatures (`witnesses`, capped at `<= 16`, deduplicated by 32B `WitnessPub`): Ed25519 signature over `"helix-manifest-witness-v82:" || SignerPub(32B) || Payload`.
+  - Offline-safe multi-epoch jumps (`Epoch > LastEpoch + 1`, CR-05): Under strict `RequireHashChain`, arbitrary unlinked 32B `prev_hash` values are rejected (`ErrManifestChainBroken`) unless bridged by contiguous signed intermediate `chain_links` (`ManifestChainLink{epoch, prev_hash, pay_hash, sig}`, capped at `<= 64`) linking `LastPayloadHash -> prev_hash`, OR verified by a configured trusted witness quorum (`MinWitnessQuorum >= 1`).
+  - Optional independent witness co-signatures (`witnesses`, capped at `<= 16`, deduplicated by 32B `WitnessPub`): `CoSignManifestWitness` / `CoSignManifestWitnessV2` verify the statement's primary Ed25519 signature BEFORE co-signing; v1 signs `"helix-manifest-witness-v82:" || SignerPub(32B) || Payload`, v2 signs length-prefixed `"helix-manifest-witness-v83:" || u32be(32) || SignerPub || u32be(32) || PayloadHash || u32be(|Payload|) || Payload`.
   - Same-epoch conflicting payload triggers `ErrManifestEquivocation`; broken `prev_hash` triggers `ErrManifestChainBroken`; golden vector: `signed_manifest_chain` in `docs/spec/test_vectors.json`; fuzzed by `FuzzUnmarshalSignedStatement`.
   - **v9.0 PQ Witness Aggregation Roadmap (`Dovetail`, IACR ePrint 2026/3543):** Ed25519 witness co-signatures remain the production v8.x authentication layer (short-lived manifest authenticity does not suffer from HNDL confidentiality loss, and PQLint forbids hand-rolling lattice signature schemes). For v9.0, once audited Go stdlib / `x/crypto` FIPS 204 `ML-DSA` + witness aggregation support ships, `ServerManifest.WitnessSigs` will gain a versioned `alg: "mldsa-dovetail"` path to compress `<= 16` PQ witness proofs into a single compact aggregate witness without breaking v8.x manifest parsing.
 - **Per-User / Per-Epoch k-Anonymous SNI Subsets (`R7 Block-A-Mole`, `arXiv:2606.08886`, v8.2.6):**

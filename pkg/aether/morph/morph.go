@@ -148,7 +148,20 @@ func localRandIntn(rng *randv2.ChaCha8, n int) int {
 	if n <= 1 {
 		return 0
 	}
+	if rng == nil {
+		return randIntn(n)
+	}
 	return int(uint32(rng.Uint64()) % uint32(n))
+}
+
+func clampBudgetInt(diff int64, limit int) int {
+	if diff <= 0 || limit <= 0 {
+		return 0
+	}
+	if diff > int64(limit) {
+		return limit
+	}
+	return int(diff)
 }
 
 func perturbSlotWith(rng *randv2.ChaCha8, tlsRecLen int) int {
@@ -360,10 +373,16 @@ func NewStreamMorpher(isClient bool) *StreamMorpher {
 	return NewStreamMorpherWithProfile(isClient, ProfileBalanced)
 }
 
-// NewStreamMorpherWithProfile creates a stream morpher configured for "balanced" or "daita-max".
+// NewStreamMorpherWithProfile creates a stream morpher configured for "balanced", "adaptive", or "daita-max".
 // When a live Per-Donor Traffic Profile has been published via SetActiveDonorProfile (CenShaper),
 // the morpher automatically initializes on that donor's empirical post-TLS HTTP/2 footprint.
 func NewStreamMorpherWithProfile(isClient bool, profile StealthProfile) *StreamMorpher {
+	return NewStreamMorpherWithDonorProfile(isClient, profile, ActiveDonorProfile())
+}
+
+// NewStreamMorpherWithDonorProfile creates a stream morpher bound directly to dp (when valid),
+// allowing per-listener donor traffic profiles without relying solely on the global singleton (RL-09).
+func NewStreamMorpherWithDonorProfile(isClient bool, profile StealthProfile, dp *DonorTrafficProfile) *StreamMorpher {
 	rng := newLocalChaCha8()
 	prof := NormalizeProfile(string(profile))
 	// Pick a Palette cluster uniformly from all 8 k-anonymous clusters (k=8 sites each)
@@ -376,9 +395,10 @@ func NewStreamMorpherWithProfile(isClient bool, profile StealthProfile) *StreamM
 		netGuise:  newNetGuiseBudget(prof),
 		causal:    newCausalCamouflageController(),
 	}
-	if dp := ActiveDonorProfile(); dp.Valid() {
-		m.donorProf = dp
-		m.donorTpl = dp.ToFlowTemplate()
+	if dp.Valid() {
+		cp := dp.Clone()
+		m.donorProf = cp
+		m.donorTpl = cp.ToFlowTemplate()
 		m.active = sampleTemplateFromPool(rng, []FlowTemplate{m.donorTpl})
 	} else {
 		m.active = sampleTemplateFromPool(rng, byCluster[cid])
@@ -1116,6 +1136,12 @@ func (m *StreamMorpher) NextFramePlanWithEarly(availPayload, overhead, maxPayloa
 		act.CoverTargetLen = 0
 	}
 
+	if maxPayload < 1 {
+		maxPayload = 1
+	}
+	if availPayload < 1 {
+		availPayload = 1
+	}
 	maxBulkPay := maxWireSlot - overhead
 	if maxBulkPay > maxPayload {
 		maxBulkPay = maxPayload
@@ -1144,7 +1170,15 @@ func (m *StreamMorpher) NextFramePlanWithEarly(availPayload, overhead, maxPayloa
 			ca := m.causal.Decide(availPayload, isBulk, nowNs, m.rng)
 			if ca.Active {
 				if ca.SplitChunk && chunkLen > 420 {
-					chunkLen = 220 + localRandIntn(m.rng, 260)
+					upper := min(chunkLen, maxBulkPay)
+					splitLen := 220 + localRandIntn(m.rng, 260)
+					if splitLen > upper {
+						splitLen = upper
+					}
+					if splitLen < 1 {
+						splitLen = 1
+					}
+					chunkLen = splitLen
 					splitFlush = true
 				}
 				padLen = m.clampBalancedPadLocked(chunkLen, overhead, padLen+ca.PadBytes)
@@ -1172,10 +1206,7 @@ func (m *StreamMorpher) NextFramePlanWithEarly(availPayload, overhead, maxPayloa
 			if effPay < 2048 {
 				effPay = 2048
 			}
-			ngCap := int(float64(effPay)*1.10) - int(m.cumWireBytes) - baseWire
-			if ngCap < 0 {
-				ngCap = 0
-			}
+			ngCap := clampBudgetInt(int64(float64(effPay)*1.10)-m.cumWireBytes-int64(baseWire), maxWireSlot)
 			if ngCap < maxAdd {
 				maxAdd = ngCap
 			}
@@ -1217,8 +1248,15 @@ func (m *StreamMorpher) NextFramePlanWithEarly(availPayload, overhead, maxPayloa
 		}
 	}
 
+	maxAllowedChunk := min(availPayload, maxBulkPay)
+	if maxAllowedChunk < 1 {
+		maxAllowedChunk = 1
+	}
+	if chunkLen > maxAllowedChunk {
+		chunkLen = maxAllowedChunk
+	}
 	if chunkLen < 1 {
-		chunkLen = min(availPayload, maxBulkPay)
+		chunkLen = maxAllowedChunk
 	}
 	if padLen < 0 {
 		padLen = 0
@@ -1502,7 +1540,7 @@ func (m *StreamMorpher) clampBalancedPadLocked(chunkLen, overhead, padLen int) i
 	if nextPay >= 16*1024 {
 		maxAllowedWire := int64(float64(nextPay) * 1.144)
 		minWire := m.cumWireBytes + int64(overhead+chunkLen)
-		budget := int(maxAllowedWire - minWire)
+		budget := clampBudgetInt(maxAllowedWire-minWire, maxWireSlot)
 		if budget <= 0 {
 			// DPI-P0-1: NEVER collapse tiny control frames (<=64B: opAttach/ACK/PING/PONG)
 			// to a deterministic 0B pad (87B/97B/103B/105B)! A tiny 1..24B jitter (~12B mean)
@@ -1516,10 +1554,9 @@ func (m *StreamMorpher) clampBalancedPadLocked(chunkLen, overhead, padLen int) i
 			}
 			if chunkLen <= 256 {
 				hardCeiling := int64(float64(nextPay) * 1.149)
-				slack := int(hardCeiling - minWire)
+				slack := clampBudgetInt(hardCeiling-minWire, 44)
 				if slack >= 4 {
-					capJ := min(slack, 44)
-					return 1 + localRandIntn(m.rng, capJ)
+					return 1 + localRandIntn(m.rng, slack)
 				}
 			}
 			return 0
@@ -1756,7 +1793,7 @@ func (m *StreamMorpher) clampDAITAMaxPadLocked(chunkLen, overhead, padLen int) i
 	} else {
 		maxAllowedWire := int64(float64(nextPay) * 2.33)
 		minWire := m.cumWireBytes + int64(overhead+chunkLen)
-		budget := int(maxAllowedWire - minWire)
+		budget := clampBudgetInt(maxAllowedWire-minWire, maxWireSlot)
 		if budget <= 0 {
 			// DPI-P0-1: NEVER collapse tiny control frames to deterministic 0B pad!
 			if chunkLen <= 64 {
@@ -1764,10 +1801,9 @@ func (m *StreamMorpher) clampDAITAMaxPadLocked(chunkLen, overhead, padLen int) i
 			}
 			if chunkLen <= 256 {
 				hardCeiling := int64(float64(nextPay) * 2.39)
-				slack := int(hardCeiling - minWire)
+				slack := clampBudgetInt(hardCeiling-minWire, 112)
 				if slack >= 8 {
-					capJ := min(slack, 112)
-					return 8 + localRandIntn(m.rng, capJ-7)
+					return 8 + localRandIntn(m.rng, slack-7)
 				}
 			}
 			return 0

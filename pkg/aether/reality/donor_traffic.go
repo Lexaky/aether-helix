@@ -3,6 +3,7 @@ package reality
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/asn1"
 	"encoding/binary"
@@ -83,6 +84,11 @@ func ClassifyDonorCertFormat(certTotalBytes int, leaf *x509.Certificate) string 
 	return CertFormatX509
 }
 
+func isTLS13FinishedRecordLen(n int) bool {
+	// RFC 8446 Finished: 4B hsHdr + 32B(SHA-256)/48B(SHA-384) verify_data + 1B innerType + 16B AEAD tag.
+	return n == 53 || n == 69
+}
+
 // parsePreCFServerFlight parses pre-ClientFinished TLS 1.3 ApplicationData records:
 //   - Classic 4-record flight: [EncExt, Cert, CertVerify, Finished, (in-flight tickets...)]
 //   - 2027 Multi-Record PQC Cert flight: [EncExt, CertPart1(~16KB), CertPart2, ..., CertVerify, Finished, ...]
@@ -97,10 +103,17 @@ func parsePreCFServerFlight(preCFAppDataLens []int) (certFirstLen, certTotalLen,
 	certFirstLen = preCFAppDataLens[certIdx]
 	certRecords = 1
 	for certIdx+3 < len(preCFAppDataLens) && preCFAppDataLens[certIdx] >= 15800 {
+		// Stop if certIdx is already the final full-size cert record followed immediately by
+		// CertVerify and ServerFinished (53B/69B), avoiding swallowing CertVerify on exact-16KiB certs (RL-05).
+		if isTLS13FinishedRecordLen(preCFAppDataLens[certIdx+2]) &&
+			!isTLS13FinishedRecordLen(preCFAppDataLens[certIdx+3]) &&
+			preCFAppDataLens[certIdx+1] < 15800 {
+			break
+		}
 		certIdx++
 		certTotalLen += preCFAppDataLens[certIdx]
 		certRecords++
-		if certRecords >= 4 {
+		if certRecords >= 8 {
 			break
 		}
 	}
@@ -109,6 +122,48 @@ func parsePreCFServerFlight(preCFAppDataLens []int) (certFirstLen, certTotalLen,
 		finishedLen = preCFAppDataLens[certIdx+2]
 	}
 	return certFirstLen, certTotalLen, certVerifyLen, finishedLen, certRecords
+}
+
+// targetCertDERLenForFlightBytes computes the exact single-certificate DER length needed so
+// Go's TLS 1.3 Certificate handshake flight totals `eff` encrypted record payload bytes across
+// 1..N 16 KiB records (accounting for 13B Certificate header/entry overhead + 17B AEAD+type per record, RL-05).
+func targetCertDERLenForFlightBytes(eff int) int {
+	if eff <= 300 {
+		return 0
+	}
+	const maxEncRec = 16384 + 17
+	k := (eff + maxEncRec - 1) / maxEncRec
+	if k < 1 {
+		k = 1
+	}
+	derLen := eff - 13 - 17*k
+	if k > 1 && derLen+13 <= (k-1)*16384 {
+		k--
+		derLen = eff - 13 - 17*k
+	}
+	if derLen < 0 {
+		return 0
+	}
+	return derLen
+}
+
+// certFlightRecordCount computes the exact number of TLS 1.3 encrypted 0x17 records
+// Go's crypto/tls emits for the Certificate handshake message carrying cert (RL-05).
+func certFlightRecordCount(cert tls.Certificate) int {
+	if len(cert.Certificate) == 0 {
+		return 1
+	}
+	// RFC 8446 §4.4.2 Certificate handshake message length:
+	//   4(hsHdr) + 1(reqCtxLen=0) + 3(certListLen) + sum_i(3(certLen) + len(der_i) + 2(extLen=0))
+	msgLen := 8
+	for _, der := range cert.Certificate {
+		msgLen += 5 + len(der)
+	}
+	recs := (msgLen + 16383) / 16384
+	if recs < 1 {
+		recs = 1
+	}
+	return recs
 }
 
 // EffectiveCertTargetLen returns the calibrated target TLS Certificate record/flight byte length
@@ -305,7 +360,18 @@ func (c *trafficWireTapConn) snapshot(donorAddr, sni string) *morph.DonorTraffic
 // ProbeDonorTrafficProfile performs `sampleCount` (default 3, max 5) real lightweight HTTP/2
 // (or HTTP/1.1 fallback) GET requests against the exact active Reality donor using Chrome 133
 // uTLS and captures its empirical post-TLS record-size, burst, and IAT profile (CenShaper).
+// Enforces post-DNS SSRF IP filtering via netutil.SafeDialControl (RL-06).
 func ProbeDonorTrafficProfile(ctx context.Context, donorAddr, sni string, sampleCount int) (*morph.DonorTrafficProfile, error) {
+	return probeDonorTrafficProfile(ctx, donorAddr, sni, sampleCount, false)
+}
+
+// ProbeDonorTrafficProfileAllowPrivate is identical to ProbeDonorTrafficProfile with an
+// explicit allowPrivate toggle for local loopback unit tests (RL-06).
+func ProbeDonorTrafficProfileAllowPrivate(ctx context.Context, donorAddr, sni string, sampleCount int, allowPrivate bool) (*morph.DonorTrafficProfile, error) {
+	return probeDonorTrafficProfile(ctx, donorAddr, sni, sampleCount, allowPrivate)
+}
+
+func probeDonorTrafficProfile(ctx context.Context, donorAddr, sni string, sampleCount int, allowPrivate bool) (*morph.DonorTrafficProfile, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -332,7 +398,7 @@ func ProbeDonorTrafficProfile(ctx context.Context, donorAddr, sni string, sample
 	if err != nil {
 		return nil, err
 	}
-	raw, err := netutil.NewNoMPTCPDialer(3*time.Second).DialContext(ctx, "tcp", donorAddr)
+	raw, err := netutil.NewSafeNoMPTCPDialer(3*time.Second, allowPrivate).DialContext(ctx, "tcp", donorAddr)
 	if err != nil {
 		return nil, err
 	}

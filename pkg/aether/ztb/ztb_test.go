@@ -70,14 +70,15 @@ func TestZeroTrustDomesticBridgeEndToEndPQAndDecorrelation(t *testing.T) {
 	var spyMu sync.Mutex
 	var bridgeSawPlaintext bool
 	bridge, err := Start(Config{
-		ListenAddr:   "127.0.0.1:0",
-		BridgeSNI:    "whitelisted-ru-donor.ru",
-		BridgeDonor:  donorLn.Addr().String(),
-		BridgePSK:    bridgePSK,
-		UpstreamAddr: exitRawLn.Addr().String(),
-		UpstreamSNI:  "nl-exit.example",
-		UpstreamPSK:  upstreamPSK,
-		MaxJitterMs:  4,
+		ListenAddr:      "127.0.0.1:0",
+		BridgeSNI:       "whitelisted-ru-donor.ru",
+		BridgeDonor:     donorLn.Addr().String(),
+		BridgePSK:       bridgePSK,
+		UpstreamAddr:    exitRawLn.Addr().String(),
+		UpstreamSNI:     "nl-exit.example",
+		UpstreamPSK:     upstreamPSK,
+		UpstreamCertPin: exitRL.CertPinSHA256(),
+		MaxJitterMs:     4,
 		OnInspectWire: func(b []byte) {
 			if bytes.Contains(b, []byte(secretMsg)) || bytes.Contains(b, []byte("instagram.com")) {
 				spyMu.Lock()

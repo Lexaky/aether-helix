@@ -3,11 +3,14 @@ package mail_carrier
 import (
 	"context"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
 	"strings"
 	"time"
+
+	"lukechampine.com/blake3"
 )
 
 // Provider presets for Russian whitelisted and general IMAP4rev1 mail services.
@@ -95,6 +98,7 @@ type Config struct {
 	MaxServerConns     int                                                               // Server-side DoS cap on concurrent connIDs (default 128)
 	DialContext        func(ctx context.Context, network, addr string) (net.Conn, error) // Optional custom TCP dialer (Windows TUN bypass)
 	UsePlainTCP        bool                                                              // Test-only loopback plaintext IMAP flag
+	StealthFolders     bool                                                              // Derive neutral PSK-keyed IMAP folder names instead of static Aether-C2S/S2C (TR-17)
 	TLSConfig          *tls.Config                                                       // Optional TLS config override (tests)
 	Logf               func(format string, args ...any)
 }
@@ -194,7 +198,23 @@ func (c Config) Validate() error {
 	if strings.TrimSpace(n.PSK) == "" {
 		return errors.New("mail_carrier: не указан PSK для аутентификации черновиков")
 	}
+	if n.UsePlainTCP && !isLoopbackHost(n.ServerAddr) {
+		return fmt.Errorf("mail_carrier: UsePlainTCP запрещён для не-loopback хоста %q", n.ServerAddr)
+	}
 	return nil
+}
+
+func isLoopbackHost(addr string) bool {
+	host := strings.TrimSpace(addr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func (c Config) effectiveTxWorkers(isServer bool) int {
@@ -262,4 +282,16 @@ func dedicatedFolderNames(channel string) (c2s, s2c string) {
 		return "Aether-C2S", "Aether-S2C"
 	}
 	return "Aether-" + ch + "-C2S", "Aether-" + ch + "-S2C"
+}
+
+func dedicatedFolderNamesForConfig(cfg Config) (c2s, s2c string) {
+	if !cfg.StealthFolders {
+		return dedicatedFolderNames(cfg.Channel)
+	}
+	h := blake3.New(32, nil)
+	_, _ = h.Write([]byte("mail-folder-stealth-v1:"))
+	writeLenPrefixed(h, []byte(cfg.PSK))
+	writeLenPrefixed(h, []byte(sanitizeChannel(cfg.Channel)))
+	sum := h.Sum(nil)
+	return "Notes-" + hex.EncodeToString(sum[0:4]), "Archive-" + hex.EncodeToString(sum[4:8])
 }

@@ -1038,17 +1038,57 @@ func (s *Session) processSACK(cumAck uint64, pay []byte) {
 	rackRetrans := 0
 
 	s.txMu.Lock()
+	// CF-01: Clamp cumAck and SACK ranges strictly against the highest assigned/unacked sequence
+	// and iterate with a bounded step count to completely eliminate uint64 wraparound infinite loops!
+	if s.unacked.len() == 0 {
+		s.txMu.Unlock()
+		return
+	}
+	var maxSeq uint64
+	if s.nextSeq > 1 {
+		maxSeq = s.nextSeq - 1
+	}
+	if last := s.unacked.at(s.unacked.len() - 1); last != nil && last.frame.seq > maxSeq {
+		maxSeq = last.frame.seq
+	}
+	if maxSeq == 0 || cumAck >= maxSeq {
+		s.txMu.Unlock()
+		return
+	}
+	front := s.unacked.front()
+	if front == nil {
+		s.txMu.Unlock()
+		return
+	}
+	minSeq := front.frame.seq
+	avail := maxSeq - cumAck
 	for i := 0; i < nb; i++ {
 		off := 2 + i*8
 		sOff := uint64(binary.BigEndian.Uint32(pay[off : off+4]))
 		eOff := uint64(binary.BigEndian.Uint32(pay[off+4 : off+8]))
-		if sOff == 0 || eOff < sOff {
+		if sOff == 0 || eOff < sOff || sOff > avail {
 			continue
+		}
+		if eOff > avail {
+			eOff = avail
 		}
 		if eOff-sOff > maxUnackedFrames {
 			eOff = sOff + maxUnackedFrames
 		}
-		for seq := cumAck + sOff; seq <= cumAck+eOff; seq++ {
+		startSeq := cumAck + sOff
+		endSeq := cumAck + eOff
+		if endSeq < minSeq {
+			continue
+		}
+		if startSeq < minSeq {
+			startSeq = minSeq
+		}
+		count := endSeq - startSeq + 1
+		if count > maxUnackedFrames {
+			count = maxUnackedFrames
+		}
+		for step := uint64(0); step < count; step++ {
+			seq := startSeq + step
 			e := s.unacked.bySeq(seq)
 			if e == nil {
 				continue
@@ -1255,6 +1295,10 @@ func (s *Session) rxLegLoop(al *activeLeg) {
 		// to resync resSecret or receive authenticated opAttachExpired in 1 step instead of 4 retries!
 		if !s.isServer && al.zeroRTT && !al.confirmedRx.Load() && !s.IsClosed() {
 			s.forceFullHandshake.Store(true)
+			if s.opts.AnonPQUserID != ([8]byte{}) {
+				// XV-CP-05: HLR6 0-RTT failed unconfirmed on an HLXA session -> switch to folded 1-RTT.
+				s.disableZeroRTTForAnonPQ.Store(true)
+			}
 		}
 		s.removeLeg(al.id, true)
 	}()
@@ -1385,9 +1429,12 @@ func (s *Session) rxLegLoop(al *activeLeg) {
 			continue
 		}
 		if f.cmd == cmdParity {
-			if recovered := s.rlncDec.ObserveParity(f.payload); len(recovered) > 0 {
-				for _, rf := range recovered {
-					s.ingestReceivedFrame(rf, true)
+			// CF-04 / XV-CP-03: Gate RLNC parity decoding strictly on EnableCrossPathRLNC && hasLossyLeg.
+			if s.cfg.EnableCrossPathRLNC && s.hasLossyLeg.Load() {
+				if recovered := s.rlncDec.ObserveParity(f.payload); len(recovered) > 0 {
+					for _, rf := range recovered {
+						s.ingestReceivedFrame(rf, true)
+					}
 				}
 			}
 			f.release()
@@ -1401,24 +1448,23 @@ func (s *Session) rxLegLoop(al *activeLeg) {
 			continue
 		}
 		if f.cmd == CmdManifest || f.cmd == CmdUDPMigrate {
+			// CF-08: Reject server-bound control extensions and dispatch via bounded single worker.
+			if s.isServer {
+				f.release()
+				continue
+			}
+			maxPay := maxCtrlExtManifestPayload
+			if f.cmd == CmdUDPMigrate {
+				maxPay = maxCtrlExtUDPMigratePayload
+			}
+			if len(f.payload) == 0 || len(f.payload) > maxPay {
+				f.release()
+				continue
+			}
 			cp := make([]byte, len(f.payload))
 			copy(cp, f.payload)
-			s.ctrlExtMu.Lock()
-			hp := s.ctrlExtHandler.Load()
-			if hp != nil && *hp != nil {
-				fn := *hp
-				s.ctrlExtMu.Unlock()
-				go fn(s, f.cmd, cp)
-			} else {
-				if len(s.pendingCtrlExt) < 8 {
-					s.pendingCtrlExt = append(s.pendingCtrlExt, struct {
-						cmd     byte
-						payload []byte
-					}{cmd: f.cmd, payload: cp})
-				}
-				s.ctrlExtMu.Unlock()
-			}
 			f.release()
+			s.enqueueInboundCtrlExt(f.cmd, cp)
 			continue
 		}
 		if f.seq == 0 {
@@ -1446,9 +1492,9 @@ func (s *Session) rxLegLoop(al *activeLeg) {
 			s.stepMaybenot(MaybenotEventNormalRecv, len(f.payload))
 		}
 
-		// Conditional RLNC: observe systematic frame ONLY if a lossy leg is active (BEFORE handing f to Stream.Read!)
+		// Conditional RLNC: observe systematic frame ONLY if RLNC is enabled AND a lossy leg is active (BEFORE handing f to Stream.Read!)
 		var rlncRecovered []muxFrame
-		if s.hasLossyLeg.Load() {
+		if s.cfg.EnableCrossPathRLNC && s.hasLossyLeg.Load() {
 			rlncRecovered = s.rlncDec.ObserveSystematic(f)
 		}
 		s.ingestReceivedFrame(f, false)
@@ -1544,6 +1590,16 @@ func (s *Session) deliverFramePerStream(f muxFrame) {
 	}
 
 	if f.cmd == cmdSYN || f.cmd == cmdSYNData {
+		// CF-07: Unconditionally reject inbound cmdSYN/cmdSYNData targeting locally-owned stream IDs
+		// BEFORE looking up s.streams so peers cannot hijack, mutate, or kill active local streams!
+		if s.isLocalStreamID(f.streamID) {
+			dl := frameDataLen(f)
+			f.release()
+			if dl > 0 {
+				s.onRxBytesConsumed(dl, false)
+			}
+			return
+		}
 		var target string
 		if f.cmd == cmdSYN {
 			target = string(f.payload)
@@ -1595,10 +1651,11 @@ func (s *Session) deliverFramePerStream(f muxFrame) {
 			select {
 			case s.acceptCh <- st:
 			default:
-				// AUD-13 fix #5: on acceptCh overflow, clean up stream, remove from map, and send cmdRST!
+				// CF-05 / AUD-13 fix #5: on acceptCh overflow, clean up stream, remove from map,
+				// and send NON-BLOCKING cmdRST (never block rxLegLoop in enqueueReliable!).
 				s.removeStream(st.id)
 				st.closeLocal()
-				_ = s.enqueueReliable(cmdRST, st.id, 0, nil, nil, nil)
+				_ = s.dispatchControlFrame(muxFrame{cmd: cmdRST, streamID: st.id})
 			}
 		}
 		return

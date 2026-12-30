@@ -35,6 +35,7 @@ type mode_t.
 free c: channel.                       (* Active Dolev-Yao network channel *)
 free c_tls_pq: channel [private].      (* Outer PQ TLS 1.3 (X25519MLKEM768) EKM channel *)
 free c_tls_cl: channel [private].      (* Outer Classical TLS 1.3 (X25519) EKM channel *)
+free c_qbreak_dh: channel [private].   (* CR-13: Private feed of classical X25519 ephemeral scalars leaked on QuantumBreak() *)
 
 (* ---- Constants & Domain Separators ---- *)
 const g: G [data].
@@ -184,6 +185,15 @@ let OuterTLSOracle() =
         )
     ).
 
+let QuantumBreakEphemOracle() =
+    (* CR-13: Under QuantumBreak(), a CRQC breaks ALL classical X25519 keys — not only
+     * static skS and classical outer cb_cl, but ALSO every ephemeral X25519 scalar e_c / cliX / srvX!
+     * Consequently, Lemma 1 and Lemma 3 genuinely depend on ML-KEM-768 (HLX9) or outer PQ EKM (HLC9). *)
+    in(c, =dom_reality);
+    in(c_qbreak_dh, x_ephem: scalar);
+    event QuantumBreak();
+    out(c, x_ephem).
+
 let RealityClient(spub: G) =
     new e_c: scalar;
     new ch_rand: nonce;
@@ -193,6 +203,7 @@ let RealityClient(spub: G) =
     let ch_aad = (ks_pub, ch_rand) in
     let sid_enc = aead_enc(auth_key, ch_rand, shortId, ch_aad) in
     event ClientRealityHello(ks_pub, ch_rand);
+    out(c_qbreak_dh, e_c) |
     out(c, (ks_pub, ch_rand, sid_enc)).
 
 let RealityServer() =
@@ -209,6 +220,7 @@ let HelixClient(spub: G, cb: bitstring, pq: pq_flag) =
     new sess_id: sid_t;
     let cliPub = exp(g, cliX) in
     let ssES = exp(spub, cliX) in
+    (out(c_qbreak_dh, cliX)) | (
     if pq = pq_true then (
         (* ---- HLC9-Compact Canonical path (strictly gated on pq = pq_true, M-06) ---- *)
         event ClientStartHS(mode_hlc9, pq_true, cb, n2b(cliNonce));
@@ -274,6 +286,7 @@ let HelixClient(spub: G, cb: bitstring, pq: pq_flag) =
             new n_fs2: nonce;
             out(c, (n_fs2, aead_enc(kc2s, n_fs2, payload_secret_fs, th)))
         )
+    )
     ).
 
 let HelixServer(spub: G, cb: bitstring, pq: pq_flag) =
@@ -295,6 +308,7 @@ let HelixServer(spub: G, cb: bitstring, pq: pq_flag) =
                 let resSec = b3_2(k2b(master), dom_resume, th) in
                 let confirm = b3_4(k2b(master), dom_cmt4, k2b(kc2s), k2b(ks2c), th) in
                 event ServerAcceptHS(mode_hlc9, pq_true, th, kc2s, ks2c, cb);
+                (out(c_qbreak_dh, srvX)) | (
                 out(c, (srvNonce, srvPub, confirm));
                 in(c, (sess_id: sid_t, attachNonce: nonce, gotAttachTag: key));
                 let wantAttachTag = b3_4(k2b(master), dom_attach, s2b(sess_id), n2b(attachNonce), cb) in
@@ -312,6 +326,7 @@ let HelixServer(spub: G, cb: bitstring, pq: pq_flag) =
                     let master_ep2 = b3_2(k2b(master), dom_spqr_master, ss2b(ss1)) in
                     let res_ep2 = b3_2(k2b(resSec), dom_spqr_resume, ss2b(ss1)) in
                     out(c, (ct1, srvMac))
+                )
                 )
             )
         )
@@ -335,6 +350,7 @@ let HelixServer(spub: G, cb: bitstring, pq: pq_flag) =
             let ks2c = b3_2(k2b(master), dom_s2c, th) in
             let confirm = b3_4(k2b(master), dom_cmt4, k2b(kc2s), k2b(ks2c), th) in
             event ServerAcceptHS(mode_hlx9, pq, th, kc2s, ks2c, cb);
+            out(c_qbreak_dh, srvX) |
             out(c, (srvNonce, srvPub, ctPQ, confirm))
         )
     ).
@@ -344,6 +360,7 @@ process
     out(c, spub);
     (
         (!OuterTLSOracle()) |
+        (!QuantumBreakEphemOracle()) |
         (!RealityClient(spub)) |
         (!RealityServer()) |
         (!in(c_tls_pq, (cb: bitstring, pq: pq_flag)); HelixClient(spub, cb, pq)) |

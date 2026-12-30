@@ -404,7 +404,10 @@ func TestH9KemeleonExactUniformRoundTrip(t *testing.T) {
 			t.Fatal(err)
 		}
 		ek := dk.EncapsulationKey().Bytes()
-		wire := KemeleonEncodeEK768(ek)
+		wire, err := KemeleonEncodeEK768Checked(ek)
+		if err != nil {
+			t.Fatalf("KemeleonEncodeEK768Checked: %v", err)
+		}
 		if len(wire) != 1184 {
 			t.Fatalf("expected +0B expansion (1184B), got %d", len(wire))
 		}

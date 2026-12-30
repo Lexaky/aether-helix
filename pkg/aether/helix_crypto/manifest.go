@@ -1,10 +1,10 @@
 package helix_crypto
 
 import (
-	"bytes"
 	"crypto/ed25519"
 	"crypto/mlkem"
 	"crypto/subtle"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,13 +25,19 @@ import (
 // =============================================================================
 
 const (
-	ManifestVersion       uint8 = 1
-	manifestSignDomain          = "helix-signed-statement-v81:"
-	manifestKeySeedDomain       = "helix-manifest-ed25519-v81:"
-	manifestChainDomain         = "helix-manifest-chain-v82:"
-	manifestWitnessDomain       = "helix-manifest-witness-v82:"
-	maxManifestWireBytes        = 12 * 1024
-	maxManifestWitnesses        = 16
+	ManifestVersion         uint8 = 1
+	manifestSignDomain            = "helix-signed-statement-v81:"
+	manifestKeySeedDomain         = "helix-manifest-ed25519-v81:"
+	manifestChainDomain           = "helix-manifest-chain-v82:"
+	manifestWitnessDomain         = "helix-manifest-witness-v82:"
+	manifestWitnessDomainV2       = "helix-manifest-witness-v83:"
+	manifestChainLinkDomain       = "helix-manifest-link-v83:"
+	maxManifestWireBytes          = 12 * 1024
+	maxSignedStatementWire        = maxManifestWireBytes + 8192
+	maxManifestWitnesses          = 16
+	maxManifestChainLinks         = 64
+	maxManifestTTLSeconds   int64 = 30 * 24 * 3600 // CR-05: bounded <= 30-day TTL
+	maxManifestClockSkew    int64 = 300            // CR-05: 5-minute clock skew allowance
 )
 
 var (
@@ -113,16 +119,28 @@ func CompareSemver(a, b string) int {
 
 // WitnessSignature is an independent Ed25519 transparency co-signature over (SignerPub || Payload) (R5).
 type WitnessSignature struct {
-	WitnessPub []byte `json:"wpk"` // 32B Ed25519 witness public key
-	Signature  []byte `json:"sig"` // 64B Ed25519 signature over manifestWitnessDomain || SignerPub || Payload
+	WitnessPub []byte `json:"wpk"`         // 32B Ed25519 witness public key
+	Signature  []byte `json:"sig"`         // 64B Ed25519 signature over domain-separated (SignerPub || Payload)
+	Version    uint8  `json:"v,omitempty"` // 0/1 = v82 domain||SignerPub||Payload; 2 = v83 length-prefixed domain||SignerPub||Payload
+}
+
+// ManifestChainLink records a compact signed intermediate hash-chain link connecting
+// Epoch-1's PayloadHash (PrevHash) to Epoch's PayloadHash so offline (>6h) clients
+// can verify chain continuity across multi-epoch jumps (CR-05).
+type ManifestChainLink struct {
+	Epoch       uint64 `json:"epoch"`
+	PrevHash    []byte `json:"prev_hash"` // 32B ManifestPayloadHash of Epoch-1
+	PayloadHash []byte `json:"pay_hash"`  // 32B ManifestPayloadHash of Epoch
+	Signature   []byte `json:"sig"`       // 64B Ed25519 signature by SignerPub
 }
 
 // SignedServerStatement is the wire container carried inside Conflux CmdManifest (0x0E).
 type SignedServerStatement struct {
-	SignerPub   []byte             `json:"pk"`                  // 32B Ed25519 public key
-	Payload     []byte             `json:"pay"`                 // Canonical JSON bytes of ServerManifest
-	Signature   []byte             `json:"sig"`                 // 64B Ed25519 signature over manifestSignDomain || Payload
-	WitnessSigs []WitnessSignature `json:"witnesses,omitempty"` // R5: optional independent witness co-signatures
+	SignerPub   []byte              `json:"pk"`                    // 32B Ed25519 public key
+	Payload     []byte              `json:"pay"`                   // Canonical JSON bytes of ServerManifest
+	Signature   []byte              `json:"sig"`                   // 64B Ed25519 signature over manifestSignDomain || Payload
+	WitnessSigs []WitnessSignature  `json:"witnesses,omitempty"`   // R5: optional independent witness co-signatures
+	ChainLinks  []ManifestChainLink `json:"chain_links,omitempty"` // CR-05: optional intermediate hash links for Epoch > LastEpoch+1
 }
 
 // ManifestPayloadHash computes the canonical 32-byte BLAKE3 commitment to a signed manifest payload
@@ -136,6 +154,13 @@ func ManifestPayloadHash(payload []byte) [32]byte {
 	return out
 }
 
+func manifestSignMessage(payload []byte) []byte {
+	msg := make([]byte, len(manifestSignDomain)+len(payload))
+	copy(msg, manifestSignDomain)
+	copy(msg[len(manifestSignDomain):], payload)
+	return msg
+}
+
 func manifestWitnessMessage(signerPub, payload []byte) []byte {
 	msg := make([]byte, len(manifestWitnessDomain)+len(signerPub)+len(payload))
 	off := copy(msg, manifestWitnessDomain)
@@ -144,13 +169,66 @@ func manifestWitnessMessage(signerPub, payload []byte) []byte {
 	return msg
 }
 
+func manifestWitnessMessageV2(signerPub, payload []byte) []byte {
+	payHash := ManifestPayloadHash(payload)
+	msg := make([]byte, len(manifestWitnessDomainV2)+4+len(signerPub)+4+len(payHash)+4+len(payload))
+	off := copy(msg, manifestWitnessDomainV2)
+	binary.BigEndian.PutUint32(msg[off:off+4], uint32(len(signerPub)))
+	off += 4
+	off += copy(msg[off:], signerPub)
+	binary.BigEndian.PutUint32(msg[off:off+4], uint32(len(payHash)))
+	off += 4
+	off += copy(msg[off:], payHash[:])
+	binary.BigEndian.PutUint32(msg[off:off+4], uint32(len(payload)))
+	off += 4
+	copy(msg[off:], payload)
+	return msg
+}
+
+func manifestChainLinkMessage(signerPub []byte, epoch uint64, prevHash, payHash []byte) []byte {
+	msg := make([]byte, len(manifestChainLinkDomain)+len(signerPub)+8+len(prevHash)+len(payHash))
+	off := copy(msg, manifestChainLinkDomain)
+	off += copy(msg[off:], signerPub)
+	binary.BigEndian.PutUint64(msg[off:off+8], epoch)
+	off += 8
+	off += copy(msg[off:], prevHash)
+	copy(msg[off:], payHash)
+	return msg
+}
+
+// SignManifestChainLink produces a compact signed intermediate chain link for Epoch,
+// binding (SignerPub, Epoch, PrevHash, PayloadHash) so offline clients can verify
+// multi-epoch jumps (Epoch > LastEpoch+1) without downloading full intermediate manifests (CR-05).
+func SignManifestChainLink(priv ed25519.PrivateKey, epoch uint64, prevHash, payloadHash [32]byte) (ManifestChainLink, error) {
+	if len(priv) != ed25519.PrivateKeySize {
+		return ManifestChainLink{}, errors.New("helix_crypto: invalid ed25519 manifest signing key")
+	}
+	if epoch == 0 {
+		return ManifestChainLink{}, errors.New("helix_crypto: chain link epoch must be >= 1")
+	}
+	pub := priv.Public().(ed25519.PublicKey)
+	msg := manifestChainLinkMessage(pub, epoch, prevHash[:], payloadHash[:])
+	sig := ed25519.Sign(priv, msg)
+	return ManifestChainLink{
+		Epoch:       epoch,
+		PrevHash:    append([]byte(nil), prevHash[:]...),
+		PayloadHash: append([]byte(nil), payloadHash[:]...),
+		Signature:   sig,
+	}, nil
+}
+
 // CoSignManifestWitness creates an independent Ed25519 witness co-signature over a SignedServerStatement (R5).
+// CR-05: Verifies the statement's primary Ed25519 signature BEFORE signing so a witness can never
+// be tricked into co-signing forged unauthenticated payloads!
 func CoSignManifestWitness(witnessPriv ed25519.PrivateKey, stmt *SignedServerStatement) (WitnessSignature, error) {
 	if len(witnessPriv) != ed25519.PrivateKeySize {
 		return WitnessSignature{}, errors.New("helix_crypto: invalid ed25519 witness signing key")
 	}
-	if stmt == nil || len(stmt.SignerPub) != ed25519.PublicKeySize || len(stmt.Payload) == 0 {
+	if stmt == nil || len(stmt.SignerPub) != ed25519.PublicKeySize || len(stmt.Signature) != ed25519.SignatureSize || len(stmt.Payload) == 0 {
 		return WitnessSignature{}, errors.New("helix_crypto: malformed statement for witness co-signing")
+	}
+	if !ed25519.Verify(ed25519.PublicKey(stmt.SignerPub), manifestSignMessage(stmt.Payload), stmt.Signature) {
+		return WitnessSignature{}, errors.New("helix_crypto: refusing to witness-sign statement with invalid primary signature")
 	}
 	msg := manifestWitnessMessage(stmt.SignerPub, stmt.Payload)
 	sig := ed25519.Sign(witnessPriv, msg)
@@ -159,6 +237,57 @@ func CoSignManifestWitness(witnessPriv ed25519.PrivateKey, stmt *SignedServerSta
 		WitnessPub: append([]byte(nil), pub...),
 		Signature:  sig,
 	}, nil
+}
+
+// CoSignManifestWitnessV2 creates a v2 length-prefixed domain-separated Ed25519 witness
+// co-signature over (SignerPub || PayloadHash || Payload) after verifying stmt.Signature (CR-05).
+func CoSignManifestWitnessV2(witnessPriv ed25519.PrivateKey, stmt *SignedServerStatement) (WitnessSignature, error) {
+	if len(witnessPriv) != ed25519.PrivateKeySize {
+		return WitnessSignature{}, errors.New("helix_crypto: invalid ed25519 witness signing key")
+	}
+	if stmt == nil || len(stmt.SignerPub) != ed25519.PublicKeySize || len(stmt.Signature) != ed25519.SignatureSize || len(stmt.Payload) == 0 {
+		return WitnessSignature{}, errors.New("helix_crypto: malformed statement for witness co-signing")
+	}
+	if !ed25519.Verify(ed25519.PublicKey(stmt.SignerPub), manifestSignMessage(stmt.Payload), stmt.Signature) {
+		return WitnessSignature{}, errors.New("helix_crypto: refusing to witness-sign statement with invalid primary signature")
+	}
+	msg := manifestWitnessMessageV2(stmt.SignerPub, stmt.Payload)
+	sig := ed25519.Sign(witnessPriv, msg)
+	pub := witnessPriv.Public().(ed25519.PublicKey)
+	return WitnessSignature{
+		WitnessPub: append([]byte(nil), pub...),
+		Signature:  sig,
+		Version:    2,
+	}, nil
+}
+
+// VerifyManifestWitness verifies an individual WitnessSignature (v1 or v2) over (SignerPub || Payload)
+// after confirming the statement's primary Ed25519 signature is valid (CR-05).
+func VerifyManifestWitness(stmt *SignedServerStatement, ws WitnessSignature) bool {
+	if stmt == nil || len(stmt.SignerPub) != ed25519.PublicKeySize || len(stmt.Signature) != ed25519.SignatureSize || len(stmt.Payload) == 0 {
+		return false
+	}
+	if len(ws.WitnessPub) != ed25519.PublicKeySize || len(ws.Signature) != ed25519.SignatureSize {
+		return false
+	}
+	if !ed25519.Verify(ed25519.PublicKey(stmt.SignerPub), manifestSignMessage(stmt.Payload), stmt.Signature) {
+		return false
+	}
+	return verifyWitnessSigOnly(stmt.SignerPub, stmt.Payload, ws)
+}
+
+func verifyWitnessSigOnly(signerPub, payload []byte, ws WitnessSignature) bool {
+	if len(ws.WitnessPub) != ed25519.PublicKeySize || len(ws.Signature) != ed25519.SignatureSize {
+		return false
+	}
+	switch ws.Version {
+	case 0, 1:
+		return ed25519.Verify(ed25519.PublicKey(ws.WitnessPub), manifestWitnessMessage(signerPub, payload), ws.Signature)
+	case 2:
+		return ed25519.Verify(ed25519.PublicKey(ws.WitnessPub), manifestWitnessMessageV2(signerPub, payload), ws.Signature)
+	default:
+		return false
+	}
 }
 
 // DeriveManifestSigningKey deterministically derives the Exit-VPS's Ed25519 manifest
@@ -215,6 +344,9 @@ func SignServerManifest(priv ed25519.PrivateKey, m ServerManifest) (*SignedServe
 	if m.ExpiresAt <= m.IssuedAt {
 		m.ExpiresAt = m.IssuedAt + 7*24*3600 // default 7-day validity
 	}
+	if m.ExpiresAt-m.IssuedAt > maxManifestTTLSeconds {
+		return nil, fmt.Errorf("helix_crypto: manifest TTL %ds exceeds max %ds (30d)", m.ExpiresAt-m.IssuedAt, maxManifestTTLSeconds)
+	}
 	pay, err := json.Marshal(m)
 	if err != nil {
 		return nil, err
@@ -222,10 +354,7 @@ func SignServerManifest(priv ed25519.PrivateKey, m ServerManifest) (*SignedServe
 	if len(pay) > maxManifestWireBytes {
 		return nil, fmt.Errorf("helix_crypto: manifest payload %d exceeds limit %d", len(pay), maxManifestWireBytes)
 	}
-	msg := make([]byte, len(manifestSignDomain)+len(pay))
-	copy(msg, manifestSignDomain)
-	copy(msg[len(manifestSignDomain):], pay)
-	sig := ed25519.Sign(priv, msg)
+	sig := ed25519.Sign(priv, manifestSignMessage(pay))
 	pub := priv.Public().(ed25519.PublicKey)
 	return &SignedServerStatement{
 		SignerPub: append([]byte(nil), pub...),
@@ -243,7 +372,7 @@ func (s *SignedServerStatement) Marshal() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(raw) > maxManifestWireBytes+2560 {
+	if len(raw) > maxSignedStatementWire {
 		return nil, errors.New("helix_crypto: signed statement too large")
 	}
 	return raw, nil
@@ -251,7 +380,7 @@ func (s *SignedServerStatement) Marshal() ([]byte, error) {
 
 // UnmarshalSignedStatement parses a wire-encoded SignedServerStatement.
 func UnmarshalSignedStatement(raw []byte) (*SignedServerStatement, error) {
-	if len(raw) == 0 || len(raw) > maxManifestWireBytes+2560 {
+	if len(raw) == 0 || len(raw) > maxSignedStatementWire {
 		return nil, errors.New("helix_crypto: invalid signed statement length")
 	}
 	var st SignedServerStatement
@@ -267,6 +396,17 @@ func UnmarshalSignedStatement(raw []byte) (*SignedServerStatement, error) {
 	for _, ws := range st.WitnessSigs {
 		if len(ws.WitnessPub) != ed25519.PublicKeySize || len(ws.Signature) != ed25519.SignatureSize {
 			return nil, errors.New("helix_crypto: malformed manifest witness signature")
+		}
+		if ws.Version != 0 && ws.Version != 1 && ws.Version != 2 {
+			return nil, errors.New("helix_crypto: unsupported manifest witness version")
+		}
+	}
+	if len(st.ChainLinks) > maxManifestChainLinks {
+		return nil, errors.New("helix_crypto: too many manifest chain links")
+	}
+	for _, lk := range st.ChainLinks {
+		if lk.Epoch == 0 || len(lk.PrevHash) != 32 || len(lk.PayloadHash) != 32 || len(lk.Signature) != ed25519.SignatureSize {
+			return nil, errors.New("helix_crypto: malformed manifest chain link")
 		}
 	}
 	return &st, nil
@@ -299,15 +439,19 @@ func VerifySignedManifestChain(
 	if len(stmt.WitnessSigs) > maxManifestWitnesses {
 		return ServerManifest{}, zeroHash, errors.New("helix_crypto: too many manifest witness signatures")
 	}
-	if len(opts.ExpectedSignerPub) == ed25519.PublicKeySize {
+	if len(stmt.ChainLinks) > maxManifestChainLinks {
+		return ServerManifest{}, zeroHash, errors.New("helix_crypto: too many manifest chain links")
+	}
+	// CR-05: Fail closed on malformed pinning key lengths (never silently skip pinning!).
+	if len(opts.ExpectedSignerPub) > 0 {
+		if len(opts.ExpectedSignerPub) != ed25519.PublicKeySize {
+			return ServerManifest{}, zeroHash, fmt.Errorf("helix_crypto: invalid ExpectedSignerPub length %d (want %d)", len(opts.ExpectedSignerPub), ed25519.PublicKeySize)
+		}
 		if subtle.ConstantTimeCompare(stmt.SignerPub, opts.ExpectedSignerPub) != 1 {
 			return ServerManifest{}, zeroHash, errors.New("helix_crypto: manifest signer pubkey mismatch (possible MITM)")
 		}
 	}
-	msg := make([]byte, len(manifestSignDomain)+len(stmt.Payload))
-	copy(msg, manifestSignDomain)
-	copy(msg[len(manifestSignDomain):], stmt.Payload)
-	if !ed25519.Verify(ed25519.PublicKey(stmt.SignerPub), msg, stmt.Signature) {
+	if !ed25519.Verify(ed25519.PublicKey(stmt.SignerPub), manifestSignMessage(stmt.Payload), stmt.Signature) {
 		return ServerManifest{}, zeroHash, errors.New("helix_crypto: invalid Ed25519 manifest signature")
 	}
 
@@ -321,8 +465,16 @@ func VerifySignedManifestChain(
 	if m.Epoch == 0 {
 		return ServerManifest{}, zeroHash, fmt.Errorf("%w: epoch 0 invalid", ErrManifestRollback)
 	}
-	if len(opts.ExpectedServerStaticPub) == 32 && !bytes.Equal(m.ServerStaticPub, opts.ExpectedServerStaticPub) {
-		return ServerManifest{}, zeroHash, errors.New("helix_crypto: manifest ServerStaticPub mismatch")
+	if len(m.ServerStaticPub) != 32 {
+		return ServerManifest{}, zeroHash, errors.New("helix_crypto: manifest ServerStaticPub must be 32 bytes")
+	}
+	if len(opts.ExpectedServerStaticPub) > 0 {
+		if len(opts.ExpectedServerStaticPub) != 32 {
+			return ServerManifest{}, zeroHash, fmt.Errorf("helix_crypto: invalid ExpectedServerStaticPub length %d (want 32)", len(opts.ExpectedServerStaticPub))
+		}
+		if subtle.ConstantTimeCompare(m.ServerStaticPub, opts.ExpectedServerStaticPub) != 1 {
+			return ServerManifest{}, zeroHash, errors.New("helix_crypto: manifest ServerStaticPub mismatch")
+		}
 	}
 	if len(m.PrevManifestHash) != 0 && len(m.PrevManifestHash) != 32 {
 		return ServerManifest{}, zeroHash, ErrManifestChainBroken
@@ -338,10 +490,18 @@ func VerifySignedManifestChain(
 	if nowUnix == 0 {
 		nowUnix = time.Now().Unix()
 	}
+	// CR-05: Strictly require IssuedAt > 0, ExpiresAt > 0, ExpiresAt > IssuedAt, bounded TTL <= 30d,
+	// not expired (nowUnix <= ExpiresAt), and IssuedAt <= nowUnix + skew (overflow-safe).
+	if m.IssuedAt <= 0 || m.ExpiresAt <= 0 || m.ExpiresAt <= m.IssuedAt {
+		return ServerManifest{}, zeroHash, errors.New("helix_crypto: manifest missing or invalid IssuedAt/ExpiresAt")
+	}
+	if m.ExpiresAt-m.IssuedAt > maxManifestTTLSeconds {
+		return ServerManifest{}, zeroHash, fmt.Errorf("helix_crypto: manifest TTL %ds exceeds max %ds (30d)", m.ExpiresAt-m.IssuedAt, maxManifestTTLSeconds)
+	}
 	if nowUnix > m.ExpiresAt {
 		return ServerManifest{}, zeroHash, errors.New("helix_crypto: signed server manifest expired")
 	}
-	if m.IssuedAt > nowUnix+300 {
+	if nowUnix > 0 && m.IssuedAt-nowUnix > maxManifestClockSkew {
 		return ServerManifest{}, zeroHash, errors.New("helix_crypto: manifest IssuedAt too far in future")
 	}
 	if m.AnonPQEpoch != 0 || len(m.AnonPQEK) != 0 {
@@ -355,7 +515,42 @@ func VerifySignedManifestChain(
 
 	payHash := ManifestPayloadHash(stmt.Payload)
 
-	// R5 Anti-Equivocation & Anti-Rollback:
+	// R5 Witness Quorum Verification (deduplicated by witness pubkey; computed before epoch-jump check
+	// so multi-epoch jumps can require either verified ChainLinks OR a verified witness quorum).
+	validWitnessCount := 0
+	if len(opts.WitnessPubs) > 0 && len(stmt.WitnessSigs) > 0 {
+		allowed := make(map[[32]byte]struct{}, len(opts.WitnessPubs))
+		for _, wp := range opts.WitnessPubs {
+			if len(wp) == ed25519.PublicKeySize {
+				var k [32]byte
+				copy(k[:], wp)
+				allowed[k] = struct{}{}
+			}
+		}
+		seen := make(map[[32]byte]struct{}, len(stmt.WitnessSigs))
+		for _, ws := range stmt.WitnessSigs {
+			if len(ws.WitnessPub) != ed25519.PublicKeySize || len(ws.Signature) != ed25519.SignatureSize {
+				continue
+			}
+			var wk [32]byte
+			copy(wk[:], ws.WitnessPub)
+			if _, trusted := allowed[wk]; !trusted {
+				continue
+			}
+			if _, dup := seen[wk]; dup {
+				continue
+			}
+			if verifyWitnessSigOnly(stmt.SignerPub, stmt.Payload, ws) {
+				seen[wk] = struct{}{}
+				validWitnessCount++
+			}
+		}
+	}
+	if opts.MinWitnessQuorum > 0 && validWitnessCount < opts.MinWitnessQuorum {
+		return ServerManifest{}, payHash, fmt.Errorf("%w (got %d, need %d)", ErrManifestWitnessQuorum, validWitnessCount, opts.MinWitnessQuorum)
+	}
+
+	// R5 Anti-Equivocation, Anti-Rollback, & CR-05 Gap-Safe Hash-Chain Continuity:
 	if opts.LastEpoch > 0 {
 		if m.Epoch == opts.LastEpoch {
 			if opts.HasLastHash && subtle.ConstantTimeCompare(payHash[:], opts.LastPayloadHash[:]) != 1 {
@@ -374,48 +569,62 @@ func VerifySignedManifestChain(
 						return ServerManifest{}, payHash, fmt.Errorf("%w (epoch %d prev_hash mismatch)", ErrManifestChainBroken, m.Epoch)
 					}
 				}
-			} else if opts.RequireHashChain && len(m.PrevManifestHash) != 32 {
-				return ServerManifest{}, payHash, fmt.Errorf("%w (epoch %d missing prev_hash under strict chain mode)", ErrManifestChainBroken, m.Epoch)
+			} else if opts.RequireHashChain {
+				// CR-05: Epoch jump > LastEpoch+1 under strict chain mode MUST NOT accept arbitrary
+				// unlinked 32-byte PrevManifestHash! Require either:
+				//   (a) contiguous signed intermediate ChainLinks bridging LastPayloadHash -> m.PrevManifestHash, OR
+				//   (b) a verified trusted witness quorum (opts.MinWitnessQuorum >= 1 satisfied) with non-zero PrevManifestHash.
+				if len(m.PrevManifestHash) != 32 || isAllZeroConstantTime(m.PrevManifestHash) {
+					return ServerManifest{}, payHash, fmt.Errorf("%w (epoch %d missing valid prev_hash under strict chain mode)", ErrManifestChainBroken, m.Epoch)
+				}
+				chainBridged := verifyManifestChainLinks(stmt.SignerPub, opts.LastEpoch, opts.LastPayloadHash[:], m.Epoch, m.PrevManifestHash, stmt.ChainLinks)
+				if !chainBridged {
+					if !(opts.MinWitnessQuorum >= 1 && validWitnessCount >= opts.MinWitnessQuorum) {
+						return ServerManifest{}, payHash, fmt.Errorf("%w (epoch jump %d->%d lacks intermediate ChainLinks or trusted witness quorum)", ErrManifestChainBroken, opts.LastEpoch, m.Epoch)
+					}
+				}
 			}
-		}
-	}
-
-	// R5 Optional Witness Quorum Verification (deduplicated by witness pubkey):
-	if opts.MinWitnessQuorum > 0 {
-		allowed := make(map[[32]byte]struct{}, len(opts.WitnessPubs))
-		for _, wp := range opts.WitnessPubs {
-			if len(wp) == ed25519.PublicKeySize {
-				var k [32]byte
-				copy(k[:], wp)
-				allowed[k] = struct{}{}
-			}
-		}
-		seen := make(map[[32]byte]struct{}, len(stmt.WitnessSigs))
-		wMsg := manifestWitnessMessage(stmt.SignerPub, stmt.Payload)
-		validCount := 0
-		for _, ws := range stmt.WitnessSigs {
-			if len(ws.WitnessPub) != ed25519.PublicKeySize || len(ws.Signature) != ed25519.SignatureSize {
-				continue
-			}
-			var wk [32]byte
-			copy(wk[:], ws.WitnessPub)
-			if _, trusted := allowed[wk]; !trusted {
-				continue
-			}
-			if _, dup := seen[wk]; dup {
-				continue
-			}
-			if ed25519.Verify(ed25519.PublicKey(ws.WitnessPub), wMsg, ws.Signature) {
-				seen[wk] = struct{}{}
-				validCount++
-			}
-		}
-		if validCount < opts.MinWitnessQuorum {
-			return ServerManifest{}, payHash, fmt.Errorf("%w (got %d, need %d)", ErrManifestWitnessQuorum, validCount, opts.MinWitnessQuorum)
 		}
 	}
 
 	return m, payHash, nil
+}
+
+func verifyManifestChainLinks(
+	signerPub []byte,
+	lastEpoch uint64,
+	lastHash []byte,
+	targetEpoch uint64,
+	targetPrevHash []byte,
+	links []ManifestChainLink,
+) bool {
+	if targetEpoch <= lastEpoch+1 || len(links) == 0 {
+		return false
+	}
+	wantLinks := targetEpoch - lastEpoch - 1
+	if uint64(len(links)) != wantLinks {
+		return false
+	}
+	curEp := lastEpoch
+	curHash := lastHash
+	for _, lk := range links {
+		if lk.Epoch != curEp+1 {
+			return false
+		}
+		if len(lk.PrevHash) != 32 || len(lk.PayloadHash) != 32 || len(lk.Signature) != ed25519.SignatureSize {
+			return false
+		}
+		if subtle.ConstantTimeCompare(lk.PrevHash, curHash) != 1 {
+			return false
+		}
+		msg := manifestChainLinkMessage(signerPub, lk.Epoch, lk.PrevHash, lk.PayloadHash)
+		if !ed25519.Verify(ed25519.PublicKey(signerPub), msg, lk.Signature) {
+			return false
+		}
+		curEp = lk.Epoch
+		curHash = lk.PayloadHash
+	}
+	return curEp == targetEpoch-1 && subtle.ConstantTimeCompare(targetPrevHash, curHash) == 1
 }
 
 // VerifySignedManifest verifies a SignedServerStatement (backward-compatible wrapper around VerifySignedManifestChain).

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -34,23 +35,46 @@ import (
 //     micro-jitter (2..12ms), destroying 1-to-1 packet-size & sub-millisecond timing correlation across hops.
 //  4. Hop 2 (Bridge -> Foreign NL Server): Independent Aether-Reality v2 + AnyTLS-TCP over datacenter transit.
 
+const (
+	defaultMaxActiveStreams = 512
+	defaultDialTimeout      = 10 * time.Second
+	defaultIdleTimeout      = 5 * time.Minute
+	defaultHTTPIdleTimeout  = 90 * time.Second
+)
+
 type Config struct {
-	ListenAddr         string                              // e.g. ":443" or ":8443"
-	BridgeSNI          string                              // e.g. "vk.com" or whitelisted domestic SNI
-	BridgeDonor        string                              // e.g. "vk.com:443" or "github.com:443"
-	BridgePSK          string                              // Hop-1 transport auth token (distinct from E2E Helix PQ PSK!)
-	BridgeStaticSeed   []byte                              // Optional 32B static X25519 seed for Hop-1 ECDH-bound Reality (ZTB v2)
-	BridgeUserLookup   func([8]byte) (string, bool)        // Optional O(1) per-user auth on Hop-1 RU bridge
-	UpstreamAddr       string                              // e.g. "2.26.137.58:443"
-	UpstreamSNI        string                              // e.g. "github.com" (Hop-2 outer SNI to foreign Exit server)
-	UpstreamPSK        string                              // Hop-2 outer Reality transport auth token
-	UpstreamStaticPub  []byte                              // Optional 32B Exit server static X25519 pubkey for Hop-2 ECDH-bound Reality (ZTB v2)
-	UpstreamCertPin    string                              // Optional SHA-256 certpin of Exit server for Hop-2 MITM protection
-	UpstreamShortID    [8]byte                             // Optional 8-byte ShortID / UserID on Exit server
-	UpstreamMultiUser  bool                                // Use v8.0 O(1) per-user auth on Hop-2 to Exit server
-	MaxJitterMs        int                                 // Bounded MUFFLER cross-hop micro-jitter (default 8ms, <0 disables jitter)
-	SkipInitialProbe   bool                                // Skip synchronous donor probe (fast unit tests / loopback donors)
-	OnInspectWire      func([]byte)                        // Optional test hook to verify 0 plaintext exposure inside Bridge
+	ListenAddr            string                       // e.g. ":443" or ":8443"
+	BridgeSNI             string                       // e.g. "vk.com" or whitelisted domestic SNI
+	BridgeDonor           string                       // e.g. "vk.com:443" or "github.com:443"
+	BridgePSK             string                       // Hop-1 transport auth token (distinct from E2E Helix PQ PSK!)
+	BridgeStaticSeed      []byte                       // Optional 32B static X25519 seed for Hop-1 ECDH-bound Reality (ZTB v2)
+	BridgeUserLookup      func([8]byte) (string, bool) // Optional O(1) per-user auth on Hop-1 RU bridge
+	UpstreamAddr          string                       // e.g. "2.26.137.58:443"
+	UpstreamSNI           string                       // e.g. "github.com" (Hop-2 outer SNI to foreign Exit server)
+	UpstreamPSK           string                       // Hop-2 outer Reality transport auth token (required when UpstreamAddr != "")
+	UpstreamStaticPub     []byte                       // 32B Exit server static X25519 pubkey for Hop-2 ECDH-bound Reality (ZTB v2)
+	UpstreamCertPin       string                       // SHA-256 certpin of Exit server for Hop-2 MITM protection
+	UpstreamShortID       [8]byte                      // Optional 8-byte ShortID / UserID on Exit server
+	UpstreamMultiUser     bool                         // Use v8.0 O(1) per-user auth on Hop-2 to Exit server
+	MaxJitterMs           int                          // Bounded MUFFLER cross-hop micro-jitter (default 8ms, <0 disables jitter)
+	MaxActiveStreams      int                          // Concurrent relay stream cap (default 512)
+	IdleTimeout           time.Duration                // Per-stream idle read/write deadline (default 5m)
+	AllowUnpinnedUpstream bool                         // Allow Hop-2 without UpstreamStaticPub/UpstreamCertPin (legacy testing only)
+	DisableLegacyAnyTLS   bool                         // Disable HTTP/2 /api/v1/stream AnyTLS path (Direct Reality only)
+	SkipInitialProbe      bool                         // Skip synchronous donor probe (fast unit tests / loopback donors)
+	OnInspectWire         func([]byte)                 // Optional test hook to verify 0 plaintext exposure inside Bridge
+}
+
+type bridgeUserCtxKey struct{}
+
+type bridgeConnUser struct {
+	uid     [8]byte
+	hasUser bool
+}
+
+type trackedConnEntry struct {
+	uid     [8]byte
+	hasUser bool
 }
 
 type Bridge struct {
@@ -59,12 +83,25 @@ type Bridge struct {
 	ln              *reality.Listener
 	upPool          *anytls_tcp.ClientPool
 	bridgeStaticPub []byte
+	streamSem       chan struct{}
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	closed chan struct{}
+
+	connMu      sync.Mutex
+	connsClosed bool
+	activeConns map[io.Closer]trackedConnEntry
+
+	closeOnce sync.Once
+	closeErr  error
 
 	ActiveStreams   atomic.Int64
 	TotalStreams    atomic.Int64
 	DirectStreams   atomic.Int64
 	RechunkedWrites atomic.Int64
 	BytesBridged    atomic.Int64
+	RejectedStreams atomic.Int64
 }
 
 func Start(cfg Config) (*Bridge, error) {
@@ -80,14 +117,25 @@ func Start(cfg Config) (*Bridge, error) {
 	if cfg.UpstreamSNI == "" {
 		cfg.UpstreamSNI = "github.com"
 	}
-	if cfg.UpstreamPSK == "" {
-		cfg.UpstreamPSK = cfg.BridgePSK
+	// CF-03: Never silently reuse BridgePSK for Hop-2 UpstreamPSK.
+	if cfg.UpstreamAddr != "" && cfg.UpstreamPSK == "" {
+		return nil, fmt.Errorf("ztb: UpstreamPSK must be non-empty when UpstreamAddr is set")
+	}
+	// CF-06 / XV-NC-03: Disable unpinned Hop-2 fallback by default.
+	if cfg.UpstreamAddr != "" && !cfg.AllowUnpinnedUpstream && len(cfg.UpstreamStaticPub) == 0 && cfg.UpstreamCertPin == "" {
+		return nil, fmt.Errorf("ztb: UpstreamStaticPub or UpstreamCertPin is required for pinned Hop-2")
 	}
 	if cfg.MaxJitterMs == 0 {
 		cfg.MaxJitterMs = 8
 	}
 	if cfg.MaxJitterMs < 0 {
 		cfg.MaxJitterMs = 0
+	}
+	if cfg.MaxActiveStreams <= 0 {
+		cfg.MaxActiveStreams = defaultMaxActiveStreams
+	}
+	if cfg.IdleTimeout <= 0 {
+		cfg.IdleTimeout = defaultIdleTimeout
 	}
 
 	cert, err := common.GenerateSelfSignedCert(cfg.BridgeSNI)
@@ -103,15 +151,60 @@ func Start(cfg Config) (*Bridge, error) {
 		}
 	}
 
+	bctx, bcancel := context.WithCancel(context.Background())
+	// CF-06 / XV-NC-03: Forward full Hop-2 Reality pinning and auth options into AnyTLS ClientPool.
+	upPool := anytls_tcp.NewClientPoolWithOptions(cfg.UpstreamAddr, cfg.UpstreamSNI, cfg.UpstreamPSK, anytls_tcp.PoolOptions{
+		RealityOpts: reality.DialOptions{
+			ServerStaticPub:  cfg.UpstreamStaticPub,
+			ServerCertPin:    cfg.UpstreamCertPin,
+			ShortID:          cfg.UpstreamShortID,
+			MultiUserAuth:    cfg.UpstreamMultiUser,
+			BridgeRelay:      true,
+			DisableOuterPQ:   true,
+			HandshakeTimeout: defaultDialTimeout,
+		},
+	})
+
 	b := &Bridge{
 		cfg:             cfg,
-		upPool:          anytls_tcp.NewClientPool(cfg.UpstreamAddr, cfg.UpstreamSNI, cfg.UpstreamPSK),
+		upPool:          upPool,
 		bridgeStaticPub: bridgePub,
+		streamSem:       make(chan struct{}, cfg.MaxActiveStreams),
+		ctx:             bctx,
+		cancel:          bcancel,
+		closed:          make(chan struct{}),
+		activeConns:     make(map[io.Closer]trackedConnEntry),
 	}
 
-	anySrv := anytls_tcp.NewServer(cfg.BridgePSK, b.handleBridgeStream)
+	var anySrv *anytls_tcp.Server
+	if !cfg.DisableLegacyAnyTLS && cfg.BridgePSK != "" {
+		// XV-NC-03 / CF-06: Enforce RFC 5705 EKM channel-bound auth on Hop-1 AnyTLS.
+		anySrv = anytls_tcp.NewServerWithOptions(cfg.BridgePSK, anytls_tcp.ServerOptions{
+			AllowEKMAuth:   true,
+			RequireEKMAuth: true,
+		}, b.handleBridgeStream)
+	}
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/stream", func(w http.ResponseWriter, r *http.Request) {
+		if anySrv == nil {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("OK"))
+			return
+		}
+		if cfg.BridgeUserLookup != nil {
+			cu, ok := r.Context().Value(bridgeUserCtxKey{}).(bridgeConnUser)
+			if !ok || !cu.hasUser {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("OK"))
+				return
+			}
+			if _, active := cfg.BridgeUserLookup(cu.uid); !active {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("OK"))
+				return
+			}
+		}
 		anySrv.HandleHTTP(w, r, nil)
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -119,17 +212,10 @@ func Start(cfg Config) (*Bridge, error) {
 		_, _ = w.Write([]byte("OK"))
 	})
 
-	httpSrv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
-	if err := http2.ConfigureServer(httpSrv, &http2.Server{
-		MaxUploadBufferPerConnection: 4 << 20,
-		MaxUploadBufferPerStream:     1 << 20,
-		MaxReadFrameSize:             32768,
-	}); err != nil {
-		return nil, err
-	}
-
 	rawLn, err := netutil.ListenTCPNoMPTCP(context.Background(), "tcp", cfg.ListenAddr)
 	if err != nil {
+		bcancel()
+		upPool.Close()
 		return nil, fmt.Errorf("ztb listen %s: %w", cfg.ListenAddr, err)
 	}
 	rln := reality.NewListenerWithOptions(rawLn, cert, cfg.BridgePSK, cfg.BridgeDonor, nil, reality.ListenerOptions{
@@ -137,6 +223,42 @@ func Start(cfg Config) (*Bridge, error) {
 		UserLookup:       cfg.BridgeUserLookup,
 		SkipInitialProbe: cfg.SkipInitialProbe,
 	})
+
+	httpSrv := &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       defaultHTTPIdleTimeout,
+		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
+			if uid, _, ok := rln.LookupConnUser(c); ok {
+				return context.WithValue(ctx, bridgeUserCtxKey{}, bridgeConnUser{uid: uid, hasUser: true})
+			}
+			return ctx
+		},
+		ConnState: func(c net.Conn, st http.ConnState) {
+			switch st {
+			case http.StateNew:
+				uid, _, hasUser := rln.LookupConnUser(c)
+				if !b.trackConn(c, uid, hasUser) {
+					_ = c.Close()
+				}
+			case http.StateClosed, http.StateHijacked:
+				b.untrackConn(c)
+				rln.ForgetConnUser(c)
+			}
+		},
+	}
+	if err := http2.ConfigureServer(httpSrv, &http2.Server{
+		IdleTimeout:                  defaultHTTPIdleTimeout,
+		MaxUploadBufferPerConnection: 4 << 20,
+		MaxUploadBufferPerStream:     1 << 20,
+		MaxReadFrameSize:             32768,
+	}); err != nil {
+		_ = rln.Close()
+		bcancel()
+		upPool.Close()
+		return nil, err
+	}
+
 	// ZTB v2: Raw Direct Reality-to-Reality Zero-Trust Relay (zero HTTP/2 overhead, FlagBridgeRelay on Hop-2!)
 	rln.SetDirectHandler(b.handleDirectStream)
 	b.ln = rln
@@ -168,15 +290,99 @@ func (b *Bridge) CertPinHex() string {
 	return b.ln.CertPinSHA256()
 }
 
+func (b *Bridge) trackConn(c io.Closer, uid [8]byte, hasUser bool) bool {
+	if c == nil {
+		return false
+	}
+	b.connMu.Lock()
+	if b.connsClosed {
+		b.connMu.Unlock()
+		_ = c.Close()
+		return false
+	}
+	b.activeConns[c] = trackedConnEntry{uid: uid, hasUser: hasUser}
+	b.connMu.Unlock()
+	return true
+}
+
+func (b *Bridge) untrackConn(c io.Closer) {
+	if c == nil {
+		return
+	}
+	b.connMu.Lock()
+	delete(b.activeConns, c)
+	b.connMu.Unlock()
+}
+
+// KickUser immediately terminates all tracked direct and HTTP/2 bridge connections authenticated as userID.
+func (b *Bridge) KickUser(userID [8]byte) int {
+	if b == nil || userID == ([8]byte{}) {
+		return 0
+	}
+	b.connMu.Lock()
+	var victims []io.Closer
+	for c, ent := range b.activeConns {
+		if ent.hasUser && ent.uid == userID {
+			victims = append(victims, c)
+			delete(b.activeConns, c)
+		}
+	}
+	b.connMu.Unlock()
+	for _, c := range victims {
+		_ = c.Close()
+	}
+	return len(victims)
+}
+
 func (b *Bridge) Close() error {
-	b.upPool.Close()
-	if b.httpSrv != nil {
-		_ = b.httpSrv.Close()
+	b.closeOnce.Do(func() {
+		close(b.closed)
+		if b.cancel != nil {
+			b.cancel()
+		}
+		b.connMu.Lock()
+		b.connsClosed = true
+		victims := make([]io.Closer, 0, len(b.activeConns))
+		for c := range b.activeConns {
+			victims = append(victims, c)
+			delete(b.activeConns, c)
+		}
+		b.connMu.Unlock()
+		for _, c := range victims {
+			_ = c.Close()
+		}
+		if b.upPool != nil {
+			b.upPool.Close()
+		}
+		if b.httpSrv != nil {
+			_ = b.httpSrv.Close()
+		}
+		if b.ln != nil {
+			if err := b.ln.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+				b.closeErr = err
+			}
+		}
+	})
+	return b.closeErr
+}
+
+func (b *Bridge) acquireStreamSlot() bool {
+	select {
+	case <-b.closed:
+		return false
+	default:
 	}
-	if b.ln != nil {
-		return b.ln.Close()
+	select {
+	case b.streamSem <- struct{}{}:
+		return true
+	default:
+		b.RejectedStreams.Add(1)
+		return false
 	}
-	return nil
+}
+
+func (b *Bridge) releaseStreamSlot() {
+	<-b.streamSem
 }
 
 // handleDirectStream implements ZTB v2 raw Reality-to-Reality relaying:
@@ -184,12 +390,23 @@ func (b *Bridge) Close() error {
 // dials Exit over Reality Direct with FlagBridgeRelay=true, while MUFFLER decorrelates opaque E2E HLX9 bytes!
 func (b *Bridge) handleDirectStream(hop1 net.Conn) {
 	defer hop1.Close()
+	if !b.acquireStreamSlot() {
+		return
+	}
+	defer b.releaseStreamSlot()
+
+	uid, _, hasUser := reality.ExtractAuthenticatedUser(hop1)
+	if !b.trackConn(hop1, uid, hasUser) {
+		return
+	}
+	defer b.untrackConn(hop1)
+
 	b.TotalStreams.Add(1)
 	b.DirectStreams.Add(1)
 	b.ActiveStreams.Add(1)
 	defer b.ActiveStreams.Add(-1)
 
-	dialCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	dialCtx, cancel := context.WithTimeout(b.ctx, defaultDialTimeout)
 	hop2, err := reality.DialRealityWithOptions(
 		dialCtx,
 		b.cfg.UpstreamAddr,
@@ -203,7 +420,7 @@ func (b *Bridge) handleDirectStream(hop1 net.Conn) {
 			MultiUserAuth:    b.cfg.UpstreamMultiUser,
 			BridgeRelay:      true,
 			DisableOuterPQ:   true,
-			HandshakeTimeout: 6 * time.Second,
+			HandshakeTimeout: defaultDialTimeout,
 		},
 	)
 	cancel()
@@ -211,45 +428,99 @@ func (b *Bridge) handleDirectStream(hop1 net.Conn) {
 		return
 	}
 	defer hop2.Close()
+	if !b.trackConn(hop2, uid, hasUser) {
+		return
+	}
+	defer b.untrackConn(hop2)
 
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		b.decorrelateCopy(hop2, hop1)
-		_ = hop2.Close()
-	}()
-	go func() {
-		defer wg.Done()
-		b.decorrelateCopy(hop1, hop2)
-		_ = hop1.Close()
-	}()
-	wg.Wait()
+	b.relayBidirectional(hop1, hop2)
 }
 
 func (b *Bridge) handleBridgeStream(hop1 io.ReadWriteCloser) {
 	defer hop1.Close()
+	if !b.acquireStreamSlot() {
+		return
+	}
+	defer b.releaseStreamSlot()
+
+	uid, _, hasUser := reality.ExtractAuthenticatedUser(hop1)
+	if !b.trackConn(hop1, uid, hasUser) {
+		return
+	}
+	defer b.untrackConn(hop1)
+
 	b.TotalStreams.Add(1)
 	b.ActiveStreams.Add(1)
 	defer b.ActiveStreams.Add(-1)
 
 	// Open independent Hop-2 leg to foreign Exit server (never decrypts E2E Helix PQ inside!)
-	hop2, err := b.upPool.OpenStream(context.Background())
+	dialCtx, cancel := context.WithTimeout(b.ctx, defaultDialTimeout)
+	hop2, err := b.upPool.OpenStream(dialCtx)
+	cancel()
 	if err != nil {
 		return
 	}
 	defer hop2.Close()
+	if !b.trackConn(hop2, uid, hasUser) {
+		return
+	}
+	defer b.untrackConn(hop2)
+
+	b.relayBidirectional(hop1, hop2)
+}
+
+func (b *Bridge) relayBidirectional(hop1, hop2 io.ReadWriteCloser) {
+	var lastActNs atomic.Int64
+	lastActNs.Store(time.Now().UnixNano())
+
+	idleTimeout := b.cfg.IdleTimeout
+	var idleMu sync.Mutex
+	var idleTimer *time.Timer
+	stopped := false
+	if idleTimeout > 0 {
+		var schedule func(time.Duration)
+		schedule = func(d time.Duration) {
+			idleTimer = time.AfterFunc(d, func() {
+				elapsed := time.Since(time.Unix(0, lastActNs.Load()))
+				if elapsed >= idleTimeout {
+					_ = hop1.Close()
+					_ = hop2.Close()
+					return
+				}
+				idleMu.Lock()
+				if !stopped {
+					rem := idleTimeout - elapsed
+					if rem < time.Millisecond {
+						rem = time.Millisecond
+					}
+					schedule(rem)
+				}
+				idleMu.Unlock()
+			})
+		}
+		idleMu.Lock()
+		schedule(idleTimeout)
+		idleMu.Unlock()
+		defer func() {
+			idleMu.Lock()
+			stopped = true
+			if idleTimer != nil {
+				idleTimer.Stop()
+			}
+			idleMu.Unlock()
+		}()
+	}
 
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		b.decorrelateCopy(hop2, hop1)
+		b.decorrelateCopy(hop2, hop1, &lastActNs)
 		_ = hop2.Close()
 	}()
 	go func() {
 		defer wg.Done()
-		b.decorrelateCopy(hop1, hop2)
+		b.decorrelateCopy(hop1, hop2, &lastActNs)
 		_ = hop1.Close()
 	}()
 	wg.Wait()
@@ -257,12 +528,28 @@ func (b *Bridge) handleBridgeStream(hop1 io.ReadWriteCloser) {
 
 // decorrelateCopy re-slices opaque E2E-encrypted bytes into randomized chunk sizes with bounded
 // MUFFLER micro-jitter to destroy SORM DeepCorr / DeepCoFFEA cross-hop size & IAT correlation!
-func (b *Bridge) decorrelateCopy(dst io.Writer, src io.Reader) {
+func (b *Bridge) decorrelateCopy(dst io.Writer, src io.Reader, lastActNs *atomic.Int64) {
 	buf := make([]byte, 32768)
 	var rb [4]byte
+	idleTimeout := b.cfg.IdleTimeout
+	srcDL, hasSrcDL := src.(interface{ SetReadDeadline(time.Time) error })
+	dstDL, hasDstDL := dst.(interface{ SetWriteDeadline(time.Time) error })
+	var jitterTimer *time.Timer
+	defer func() {
+		if jitterTimer != nil {
+			jitterTimer.Stop()
+		}
+	}()
+
 	for {
+		if hasSrcDL && idleTimeout > 0 {
+			_ = srcDL.SetReadDeadline(time.Now().Add(idleTimeout))
+		}
 		n, rerr := src.Read(buf)
 		if n > 0 {
+			if lastActNs != nil {
+				lastActNs.Store(time.Now().UnixNano())
+			}
 			data := buf[:n]
 			if b.cfg.OnInspectWire != nil {
 				b.cfg.OnInspectWire(data)
@@ -280,13 +567,40 @@ func (b *Bridge) decorrelateCopy(dst io.Writer, src io.Reader) {
 					end = len(data)
 				}
 				if b.cfg.MaxJitterMs > 0 {
-					j := int(rb[2]) % (b.cfg.MaxJitterMs + 1)
-					if j > 0 {
-						time.Sleep(time.Duration(j) * time.Millisecond)
+					var j int
+					if b.cfg.MaxJitterMs <= 255 {
+						j = int(rb[2]) % (b.cfg.MaxJitterMs + 1)
+					} else {
+						j = int(binary.BigEndian.Uint16(rb[2:4])) % (b.cfg.MaxJitterMs + 1)
 					}
+					if j > 0 {
+						d := time.Duration(j) * time.Millisecond
+						if jitterTimer == nil {
+							jitterTimer = time.NewTimer(d)
+						} else {
+							if !jitterTimer.Stop() {
+								select {
+								case <-jitterTimer.C:
+								default:
+								}
+							}
+							jitterTimer.Reset(d)
+						}
+						select {
+						case <-b.closed:
+							return
+						case <-jitterTimer.C:
+						}
+					}
+				}
+				if hasDstDL && idleTimeout > 0 {
+					_ = dstDL.SetWriteDeadline(time.Now().Add(idleTimeout))
 				}
 				if _, werr := dst.Write(data[off:end]); werr != nil {
 					return
+				}
+				if lastActNs != nil {
+					lastActNs.Store(time.Now().UnixNano())
 				}
 				b.RechunkedWrites.Add(1)
 				off = end

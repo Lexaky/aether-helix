@@ -49,6 +49,10 @@ type SessionConfig struct {
 	OnDatagram        func(sess *Session, flowID uint32, payload []byte) // Invoked on incoming cmdDATAGRAM without a registered *DatagramFlow
 	// v8.1 (P1.1 UniProxy, ACM CoNEXT 2026 Best Paper): disable unified cross-flow scheduler (enabled by default!)
 	DisableUniProxy bool
+
+	// XV-CP-01: Dynamic R4-wire (HLXA) ML-KEM-768 anonymity epoch provider and stale-epoch error callback.
+	AnonPQProvider func() (epoch uint64, ek []byte, ok bool) // Optional live (epoch, ek) source queried on every 1-RTT leg attach
+	OnAnonPQError  func(epoch uint64, err error)             // Optional callback invoked when an HLXA 1-RTT handshake fails
 }
 
 func (c SessionConfig) withDefaults() SessionConfig {

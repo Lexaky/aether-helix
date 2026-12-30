@@ -69,7 +69,33 @@ func (c ScheduleConfig) withDefaults(prof StealthProfile) ScheduleConfig {
 			c.MaxSlotInterval = 12 * time.Millisecond
 		}
 	}
+	if c.MaxSlotInterval < c.MinSlotInterval {
+		c.MaxSlotInterval = c.MinSlotInterval
+	}
 	return c
+}
+
+// RecordScheduledDataCell accounts a schedule-driven data frame emitted by an external
+// slot pacer into the morpher's closed-loop BWO budget, 50ms 3-channel window, local-order
+// tracker, and causal controller so NextScheduledSlot idle cover stays properly budgeted (RL-11).
+func (m *StreamMorpher) RecordScheduledDataCell(payloadBytes, wireBytes int) {
+	if payloadBytes < 0 {
+		payloadBytes = 0
+	}
+	if wireBytes <= 0 {
+		return
+	}
+	nowNs := time.Now().UnixNano()
+	m.mu.Lock()
+	m.frameCount++
+	m.cumPayloadBytes += int64(payloadBytes)
+	m.cumWireBytes += int64(wireBytes)
+	m.win.recordTx(wireBytes, nowNs)
+	m.localOrder.Record(+1)
+	if m.causal != nil {
+		m.causal.Observe(wireBytes, true, nowNs)
+	}
+	m.mu.Unlock()
 }
 
 // NextScheduledSlot computes the next schedule-driven slot from the active Per-Donor
@@ -86,6 +112,12 @@ func (m *StreamMorpher) NextScheduledSlot(
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if slotsEmitted < 0 {
+		slotsEmitted = 0
+	}
+	if idleStreak < 0 {
+		idleStreak = 0
+	}
 	c := cfg.withDefaults(m.profile)
 	if m.profile == ProfileBalanced {
 		if elapsed >= c.BalancedEarlyWindow || slotsEmitted >= c.BalancedMaxSlots {
@@ -139,6 +171,9 @@ func (m *StreamMorpher) NextScheduledSlot(
 		candSlot := slotWire
 		if candSlot > 1200 {
 			candSlot = 180 + localRandIntn(m.rng, 720)
+		}
+		if candSlot < minWireSlot {
+			candSlot = minWireSlot
 		}
 		if float64(m.cumWireBytes+int64(candSlot)) <= float64(effPay)*bwoLimit {
 			slotWire = candSlot

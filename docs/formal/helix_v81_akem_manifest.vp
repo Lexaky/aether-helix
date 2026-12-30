@@ -1,8 +1,11 @@
 // =============================================================================
-// Aether-Helix v8.2.1 (R5) — Verifpal 1.6.9 Model 5/6:
-//   1. Transcript-Bound Multi-KEM Downgrade-Resilient Combiner (arXiv:2609.21273)
-//   2. E2E-Delivered Hash-Chained & Witness Co-Signed Server Statement Manifest
-//      Integrity & Anti-Equivocation (R5, Swell ePrint 2026/2924)
+// Aether-Helix v8.3 (R5 / CR-05) — Verifpal 1.6.9 Model 5/6:
+//   1. Standalone v9.0 Transcript-Bound Multi-KEM Combiner (arXiv:2609.21273;
+//      note: v8.x wire handshakes HLX9/HLXB use fixed ML-KEM-768 without KEM policy negotiation)
+//   2. E2E-Delivered Hash-Chained, Multi-Epoch ChainLink-Bridged & Witness Co-Signed
+//      Server Statement Manifest Integrity & Anti-Equivocation (R5 / CR-05, Swell ePrint 2026/2924)
+//      - Models multi-epoch offline skip (Epoch 1 -> Epoch 3) bridged by signed intermediate
+//        ChainLink(ep2, h_ep1, h_ep2) AND independent Witness verification of primary sig!
 //   3. Stork Direct-UDP Migration Nonce & Key Binding (arXiv:2610.06179)
 //   Under active attacker + Compromised User B (Phase 0) + CRQC & leaks sk_s, sec_a (Phase 1 HNDL!)
 //
@@ -13,40 +16,44 @@ attacker[active]
 
 principal ExitServer[
 	knows private sk_s, sk_manifest, uid_a, sec_a, uid_b, sec_b
-	knows public dom_uid, dom_akem, dom_tb, dom_c2s, dom_s2c, dom_cmt, dom_mig, dom_chain
+	knows public dom_uid, dom_akem, dom_tb, dom_c2s, dom_s2c, dom_cmt, dom_mig, dom_chain, dom_link, dom_wit
 	spub = PUBKEY[weak from phase 1](sk_s)
 	mpub = PUBKEY(sk_manifest)
-	// R5: Genesis Epoch-1 commitment + Epoch-2 chained manifest prepared before client connections
-	generates m_ep1, manifest_body
+	// R5 + CR-05: Genesis Epoch-1 commitment -> intermediate Epoch-2 ChainLink -> Epoch-3 manifest
+	// (models an offline >6h client jumping Epoch 1 -> Epoch 3 with cryptographic continuity!)
+	generates m_ep1, m_ep2, manifest_body
 	h_ep1 = HASH(dom_chain, m_ep1)
-	manifest_ep2 = HASH(h_ep1, spub, manifest_body)
-	manifest_sig = SIGN(sk_manifest, manifest_ep2)
+	h_ep2 = HASH(dom_chain, h_ep1, m_ep2)
+	chain_link_ep2 = SIGN(sk_manifest, HASH(dom_link, mpub, h_ep1, h_ep2))
+	manifest_ep3 = HASH(h_ep2, spub, manifest_body)
+	manifest_sig = SIGN(sk_manifest, manifest_ep3)
 	// Compromised User B leaks credentials in Phase 0 -> must NOT link/break Alice!
 	leaks uid_b, sec_b
 ]
 
 principal Witness[
 	knows private sk_witness
-	knows public dom_chain
+	knows public dom_chain, dom_link, dom_wit
 	wpub = PUBKEY(sk_witness)
 ]
 
 principal Alice[
 	knows private uid_a, sec_a, app_data_a
-	knows public dom_uid, dom_akem, dom_tb, dom_c2s, dom_s2c, dom_cmt, dom_mig, dom_chain
+	knows public dom_uid, dom_akem, dom_tb, dom_c2s, dom_s2c, dom_cmt, dom_mig, dom_chain, dom_link, dom_wit
 ]
 
 // Authenticated pinned server identity, manifest pubkey, trusted witness pubkey, and genesis epoch-1 hash
 ExitServer -> Alice: [spub], [mpub], [h_ep1]
 Witness -> Alice: [wpub]
 
-// Out-of-band transparency submission: ExitServer submits chained Epoch-2 manifest to Witness,
-// Witness verifies signature + chain link to h_ep1 and returns independent Ed25519 co-signature.
-ExitServer -> Witness: [spub], [mpub], [h_ep1], [manifest_body], [manifest_sig]
+// Out-of-band transparency submission: ExitServer submits chained Epoch-3 manifest + ChainLink(ep2)
+// to Witness. Witness strictly verifies primary SIGNVERIF(mpub, ...) BEFORE co-signing (CR-05)!
+ExitServer -> Witness: [spub], [mpub], [h_ep1], [h_ep2], [chain_link_ep2], [manifest_body], [manifest_sig]
 
 principal Witness[
-	_ = SIGNVERIF(mpub, HASH(h_ep1, spub, manifest_body), manifest_sig)?
-	witness_sig = SIGN(sk_witness, HASH(mpub, HASH(h_ep1, manifest_body)))
+	_ = SIGNVERIF(mpub, HASH(dom_link, mpub, h_ep1, h_ep2), chain_link_ep2)?
+	_ = SIGNVERIF(mpub, HASH(h_ep2, spub, manifest_body), manifest_sig)?
+	witness_sig = SIGN(sk_witness, HASH(dom_wit, mpub, HASH(h_ep2, manifest_body)))
 ]
 
 Witness -> ExitServer: [witness_sig]
@@ -97,8 +104,8 @@ principal ExitServer[
 	k_s2c_s = HKDF(master_s, HASH(policy_hdr_s, th_s), dom_s2c)
 	srv_confirm = MAC(master_s, HASH(dom_cmt, policy_hdr_s, k_c2s_s, k_s2c_s, th_s))
 
-	// R5: Deliver hash-chained + witness co-signed Server Statement inside E2E HLX9 (Conflux CmdManifest 0x0E)
-	enc_manifest = AEAD_ENC(k_s2c_s, srv_nonce, CONCAT(manifest_body, manifest_sig, witness_sig), HASH(th_s, srv_confirm))
+	// R5 + CR-05: Deliver hash-chained Epoch-3 manifest + intermediate ChainLink(ep2) + witness sig inside E2E HLX9
+	enc_manifest = AEAD_ENC(k_s2c_s, srv_nonce, CONCAT(h_ep2, chain_link_ep2, manifest_body, manifest_sig, witness_sig), HASH(th_s, srv_confirm))
 
 	// arXiv:2610.06179: Stork Direct-UDP Migration Key & Encrypted Offer (Conflux CmdUDPMigrate 0x0F)
 	k_udp_s = HKDF(master_s, HASH(th_s, srv_confirm), dom_mig)
@@ -118,12 +125,13 @@ principal Alice[
 	k_s2c_c = HKDF(master_c, HASH(policy_hdr_c, th_c), dom_s2c)
 	_ = ASSERT(srv_confirm, MAC(master_c, HASH(dom_cmt, policy_hdr_c, k_c2s_c, k_s2c_c, th_c)))?
 
-	// Decrypt E2E CmdManifest and verify BOTH ExitServer Ed25519 signature (chained to h_ep1)
-	// AND independent Witness transparency co-signature (R5)!
+	// Decrypt E2E CmdManifest and verify intermediate ChainLink(ep2) bridging h_ep1 -> dec_h_ep2,
+	// ExitServer Ed25519 signature over Epoch-3, AND independent Witness co-signature (R5 + CR-05)!
 	dec_manifest_blob = AEAD_DEC(k_s2c_c, srv_nonce, enc_manifest, HASH(th_c, srv_confirm))?
-	dec_mbody, dec_msig, dec_wsig = SPLIT(dec_manifest_blob)
-	_ = SIGNVERIF(mpub, HASH(h_ep1, spub, dec_mbody), dec_msig)?
-	_ = SIGNVERIF(wpub, HASH(mpub, HASH(h_ep1, dec_mbody)), dec_wsig)?
+	dec_h_ep2, dec_link_ep2, dec_mbody, dec_msig, dec_wsig = SPLIT(dec_manifest_blob)
+	_ = SIGNVERIF(mpub, HASH(dom_link, mpub, h_ep1, dec_h_ep2), dec_link_ep2)?
+	_ = SIGNVERIF(mpub, HASH(dec_h_ep2, spub, dec_mbody), dec_msig)?
+	_ = SIGNVERIF(wpub, HASH(dom_wit, mpub, HASH(dec_h_ep2, dec_mbody)), dec_wsig)?
 
 	// Decrypt Stork migration nonce and authenticate direct UDP path!
 	dec_stork_nonce = AEAD_DEC(k_s2c_c, cli_nonce, enc_offer, HASH(th_c, srv_confirm))?
