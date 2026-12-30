@@ -1,6 +1,6 @@
 # Aether-Helix — Итоговая сводка проекта (`SUMMARY.md`)
 
-> **Дата среза:** 2026-12-26 · **Версия:** `v8.3.0+` (завершение планов V2 & Roadmap) · **Лицензия:** [MIT](LICENSE)
+> **Дата среза:** 2026-12-30 · **Версия:** `v8.3.0+` (завершение планов V2, Roadmap и двух полных циклов аудита безопасности) · **Лицензия:** [MIT](LICENSE)
 >
 > Этот документ объединяет всё, что было исследовано, проверено в лаборатории и в поле, внедрено в код, отклонено по честным экспериментам и ещё остаётся открытым. Главный принцип сводки — **нулевой marketing-bias**: каждая сильная сторона подкреплена тестом/кодом/замером, а каждый пробел и отрицательный результат названы прямо.
 
@@ -20,9 +20,9 @@
 | :--- | :--- | :--- |
 | Ядро Go (`pkg/aether/`, 21 пакет) | ~77 500 строк Go (прод + тесты) | `go vet` + `go test -race -p=1` PASS |
 | Приложения (`cmd/`: `aether-pc`, `aether-android-core`, `aether-server`) | ~13 400 строк Go | Кросс-сборка 4 бинарей в CI |
-| Android-приложение (`android/`) | Java + `sing-tun` gVisor (`arm64-v8a` + `armeabi-v7a`) | `VpnLifecycleControllerTest` 5/5 PASS в CI, живая установка на Android 15 |
-| Формальные модели (`docs/formal/`) | 6 моделей Verifpal 1.6.9 (`30/30` запросов) + ProVerif 2.05 (`helix_v76.pv`, с OPAM SHA-256 fallback) + Tamarin Docker-скрипт (`run_tamarin_docker.sh`) | `.github/workflows/formal-verify.yml` GREEN |
-| Спецификация и аудит (`docs/spec/`) | `WIRE_FORMAT.md`, `THREAT_MODEL.md`, `OPERATIONS.md`, `TRACEABILITY.md`, `test_vectors.json` (13 групп) | `TestSpecGoldenVectors` + 8 fuzz-целей + slim & `full_carriers` в CI |
+| Android-приложение (`android/`) | Java + `sing-tun` gVisor (`arm64-v8a` + `armeabi-v7a`) | `VpnLifecycleControllerTest` 8/8 PASS в CI, `aapt2`+`javac` PASS, живая установка на Android 15 |
+| Формальные модели (`docs/formal/`) | 6 моделей Verifpal 1.6.9 (`30/30` запросов) + ProVerif 2.05 (`helix_v76.pv`) + Tamarin Prover (`helix_v76.spthy`, 8/8 лемм) | `.github/workflows/formal-verify.yml` GREEN |
+| Спецификация и аудит (`docs/spec/`) | `WIRE_FORMAT.md`, `THREAT_MODEL.md`, `OPERATIONS.md`, `TRACEABILITY.md`, `test_vectors.json` (13 групп) | `TestSpecGoldenVectors` + **26/26 fuzz-целей** + slim & `full_carriers` в CI; **2 цикла внутреннего аудита (155 находок закрыто, 100% PASS)** |
 | GitHub Actions CI (`.github/workflows/`) | `go-ci.yml` (5 джоб), `formal-verify.yml` (2 джобы), `release.yml`, `tlsident-nightly.yml` | Все push-workflow GREEN, `govulncheck`: **0 известных CVE** |
 | Живой стенд | VPS `aether-server v8.3.0` + Windows `dist/aether-pc.exe` + Android `dist/aether-android.apk` | Проверено вживую на домашнем Wi-Fi и мобильной Yota LTE (вкл. `tcp_oob`) |
 
@@ -33,9 +33,9 @@
 ### 2.1. Криптографическое ядро (`pkg/aether/helix_crypto`, `pkg/aether/users`)
 - **Канонические рукопожатия (legacy `HLX5..HLX8`, `HLC8` отключены fail-closed):**
   - `HLX9` — 1-RTT X-Wing-подобный length-prefixed комбайнер (`X25519 EE+ES` + Kemeleon FIPS 203 `ML-KEM-768`).
-  - `HLXA` (**R4-wire**) — 1-RTT постквантовая Forward-Secret анонимная multi-user аутентификация с 6-часовой авторотацией `AnonPQKeyRing` (затирание истёкших ключей, публикация `ek_anon` через подписанный манифест).
+  - `HLXB` / `HLXA` (**R4-wire**) — 1-RTT постквантовая Forward-Secret анонимная multi-user аутентификация с 6-часовой авторотацией `AnonPQKeyRing` (`HLXB` замешивает `ssPQ` в маски Flight 1/2, `cliAuth`, `padLenMask` и ключи сессии; сервер сохраняет обратную совместимость с `HLXA`).
   - `HLC9` — компактный 1-RTT строго при `outerPQ && len(cb) >= 32`.
-  - `HLR6` — 0-RTT сессионное возобновление.
+  - `HLR7` / `HLR6` — 0-RTT сессионное возобновление (`HLR7` маскирует `sessionID` и заголовок через `(resSecret, ssES0)` и рэтчетит PQ-секреты в `resSecret`; `HLR6` поддержан в grace-режиме).
 - **Кадровый слой и пост-компромиссная защита:** фрейминг `H14`, AES-256-GCM + 256-бит Bellare-Hoang `CTX` (`CMT-4` key commitment) на каждом кадре, `SPQR v2` фоновый PQ-PCS рэтчет, негативные ACVP-тесты границы модуля FIPS 203 `q=3329` (`ePrint 2026/3388`).
 - **Аутентификация и прозрачность конфигурации:**
   - `SignedServerStatement` с Ed25519-подписью + **R5** hash-chain (`prev_hash`, защита от split-view/equivocation) + кворум независимых свидетелей (`<= 16`), zero-downtime ротация статического ключа сервера (`-prev-server-seed`, `next_spub`) и уведомления о новых версиях (без автозапуска).
@@ -104,7 +104,8 @@
 | **R3** (CDN `Helix-XHTTP` H2 + R4 Bearer + DoS аудит) | Roadmap §6, Plan §9 | **ВЫПОЛНЕНО (локальный H2 proxy)** | E2E `HLXA` + `Bearer r4.<b64>` (`1546 B`) через TLS 1.3 HTTP/2 WAF-прокси, исправлены 3 DoS-бага буфера/GC, `0` утечек ([R3-2026-12-26.md](docs/research/experiments/R3-2026-12-26.md)); живой Cloudflare требует внешнего домена |
 | **R9** (локальный DPI-оракул для `circumvolve.py`) | Roadmap §7 | **ВЫПОЛНЕНО** | Создан реальный loopback Go-оракул `tools/censoremu_eval` (6 сценариев, вкл. Yota URG/freeze), подключён как `--oracle censoremu` в `circumvolve.py` + unittest |
 | **E1** (честное сравнение с VLESS+Reality, Hysteria2, AmneziaWG) | V2 E1 | **ВЫПОЛНЕНО (PC Wi-Fi)** | Живой 5-сторонний чередующийся замер на одном VPS (`203.0.113.10`, [E1-2026-12-26.md](docs/research/experiments/E1-2026-12-26.md)): все 5 постоянных транспортов дали `20/20` (`100%`). `VLESS+Reality+XHTTP` быстрее по TTFB (`345/383 мс`) и среднему DL (`18.23 Мбит/с`), `Hysteria 2` — лидер по среднему DL (`19.48 Мбит/с`), `Helix` равен на пике (`23.12 Мбит/с`, `369/473 мс` в Run 1), но проигрывает по p50/p95 в Run 3 (`622/1157 мс`, `12.92 Мбит/с`), зато не триггерит 4.5-мин burst-блэкхол ТСПУ в отличие от по-запросного `VLESS+Reality TCP Vision` (`0/20`). Ветка Android LTE + батарея остаётся открытой |
-| **E6, E7** (стресс/leak soak-аудит, прунинг транспортов по данным) | V2 E6, E7 | **ВЫПОЛНЕНО (24ч на VPS запущен)** | E6: пойман и устранён 88 MiB `ReadIdleTimeout` timer-heap leak в `xhttp_carrier` (`+0.61 MiB`, `deltaG=+0`); запущен суточный сервис `aether-e6-soak24h.service` на VPS (чекпойнт 30м: `29 953` сессий, `0` ошибок, `HeapAlloc=2.12 MiB`, `RSS=23.6 MB`, [E6-2026-12-26.md](docs/research/experiments/E6-2026-12-26.md)). E7: `anytls`/`huma` под `full_carriers` ([E7-2026-12-26.md](docs/research/experiments/E7-2026-12-26.md)) |
+| **E6, E7** (стресс/leak soak-аудит, прунинг транспортов по данным) | V2 E6, E7 | **ВЫПОЛНЕНО (24ч VPS завершён)** | E6: пойман и устранён 88 MiB `ReadIdleTimeout` timer-heap leak в `xhttp_carrier`; суточный `aether-e6-soak24h.service` завершён за `86 400.41s` (**`1 424 718` сессий**, `2 879` ротаций, `2 879` отзывов, **`deltaG=+0`**, **`deltaHeap=+0.20 MiB`**, **`PooledBuf=0`**, `32` / `0.0022%` временных loopback-сбросов под `Nice=15`, [E6-2026-12-26.md](docs/research/experiments/E6-2026-12-26.md)). E7: `anytls`/`huma` под `full_carriers` ([E7-2026-12-26.md](docs/research/experiments/E7-2026-12-26.md)) |
+| **Двухцикловый аудит безопасности (2026-12-30)** | Цикл 1 + Цикл 2 | **ВЫПОЛНЕНО (155/155 PASS)** | Проведены два полных независимых цикла аудита + перекрёстной верификации всех 312 файлов: закрыты 92 уникальные находки Цикла 1 + 63 новые находки Цикла 2 (`HLXB`/`HLR7`, Reality-оракулы, H2 zero-window deadlock triad, `udpsidecar` nonce/`PATH_CHALLENGE`, `mail_carrier` poison-pill/panic, ZTB `KickUser`/`TrafficLimit`/Hop-1 caps, Win WFP/Android `strict_mode`, 26/26 fuzz-целей и Tamarin в CI) |
 | **E8 / Этап 8** (подготовка к внешнему криптоаудиту v9.0) | Roadmap §8, V2 E8 | **PRE-AUDIT ГОТОВ** | Создана 1-к-1 матрица трассируемости `docs/spec/TRACEABILITY.md` и Docker-раннер `docs/formal/run_tamarin_docker.sh`; сам независимый внешний аудит и PQ-подписи Dovetail отложены до v9.0 |
 
 ---
@@ -113,7 +114,7 @@
 
 1. **Тюнинг p50/p95 TTFB и Conflux-окна (`Helix` vs `VLESS+Reality+XHTTP`) + Android LTE ветка E1:** живой Wi-Fi замер E1 показал паритет пика (`23.12 Мбит/с`), но отставание Helix от `XHTTP` по медианному TTFB (`622` vs `345 мс` в Run 3 при `369 мс` в Run 1) и p50 DL (`10.81` vs `20.24 Мбит/с`) — прямое инженерное указание на профилирование выбора ноги `auto` (`direct` vs `h2connect`) и начального окна потока Conflux; также открыта ветка E1 на Android LTE + батарея.
 2. **Многодневный разреженный сбор `C5` (`-gap 20s`) и полевой `shadow`-прогон `DialBandit` (`C4`):** Day-1 Wi-Fi (`n=120`) завершён; для `>= 300` проб на вариант без срабатывания per-IP burst-блэкхола нужны Day 2–3 на Wi-Fi и ветка на Android LTE.
-3. **Завершение суточного E6 soak на VPS (2026-12-27 ~12:29 UTC) и живой CDN Cloudflare (`R3`):** суточный тест `aether-e6-soak24h.service` уже работает на VPS (чекпойнт 30м чистый, `0` ошибок); живой прогон `xhttp_carrier` за Cloudflare отложен до появления внешнего домена.
+3. **Живой CDN Cloudflare (`R3`):** суточный `aether-e6-soak24h.service` завершён (`1.42M` сессий, `deltaG=+0`, `deltaHeap=+0.20 MiB`); живой прогон `xhttp_carrier` за Cloudflare отложен до появления внешнего домена.
 4. **Независимый внешний криптоаудит (`E8` / v9.0) и доп. платформы (Linux GUI / macOS / iOS):** трассируемость (`docs/spec/TRACEABILITY.md`) и Docker-скрипт Tamarin готовы; сам внешний аудит и переход манифеста на FIPS 204 `ML-DSA` (Dovetail) остаются на этап v9.0.
 
 ---
@@ -155,6 +156,5 @@ aether-helix/
 ## 6. Рекомендуемый следующий шаг
 
 Если цель — **максимальная практическая надёжность и скорость для повседневного использования**, логичный порядок действий дальше такой:
-1. Проверить финальный итог суточного прогона **`aether-e6-soak24h.service`** на VPS завтра (`2026-12-27 ~12:30 UTC`) и зафиксировать 24h verdict в `E6-2026-12-26.md`.
-2. Устранить выявленный в E1 разрыв по p50 TTFB и p50 DL против `VLESS+Reality+XHTTP`: профилировать выбор ноги `auto` (`direct` vs `h2connect`) и увеличить/оптимизировать стартовое окно потока Conflux на 2 MB загрузках (без потери `23+ Мбит/с` пика и без ухудшения `B2`).
-3. Попользоваться установленной на смартфон сборкой (`v8.3.0`, `versionCode=34`) 2–3 дня на Wi-Fi и LTE, затем зафиксировать релизный тег **`v8.3.1`** (а живой CDN `R3` прогнать после появления Cloudflare-домена).
+1. Устранить выявленный в E1 разрыв по p50 TTFB и p50 DL против `VLESS+Reality+XHTTP`: профилировать выбор ноги `auto` (`direct` vs `h2connect`) и увеличить/оптимизировать стартовое окно потока Conflux на 2 MB загрузках (без потери `23+ Мбит/с` пика и без ухудшения `B2`).
+2. Перенести обновлённый hardened APK (`dist/aether-android.apk`) на смартфон, обкатать сборку на Wi-Fi и LTE (в т.ч. `HLXB`/`HLR7` против обновлённого VPS), затем зафиксировать релизный тег **`v8.3.1`** (живой CDN `R3` — после появления Cloudflare-домена).
