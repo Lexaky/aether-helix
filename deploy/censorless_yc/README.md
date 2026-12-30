@@ -1,19 +1,34 @@
-# Helix-CensorLess (PETS 2026) — Бесплатный Serverless-мост на Yandex Cloud Free Tier
+# Helix-CensorLess (PETS 2026) — Zero-Trust Serverless Bridge на Yandex Cloud Free Tier
 
-Этот каталог содержит готовый **Zero-Trust Serverless Relay** для **Yandex Cloud Functions** (`1 000 000` бесплатных вызовов/мес) + **Yandex API Gateway WebSocket** (`100 000` бесплатных запросов/мес, домен `*.apigw.yandexcloud.net`, `0 ₽` на российский VPS, собственный домен **не нужен**).
+Этот каталог содержит готовый **Zero-Trust Serverless Relay** для **Yandex Cloud Functions** (`1 000 000` бесплатных вызовов/мес) + **Yandex API Gateway** (`100 000` бесплатных запросов/мес, домен `*.apigw.yandexcloud.net`).
 
-## Принцип Zero-Trust
-- В функции **НЕТ** вашего `AETHER_PSK` и **НЕТ** постквантовых ключей `HLX7` (`McEliece-348864` / `X25519` / `SPQR`).
-- Функция проксирует только непрозрачные постквантовые блоки `Aether-Helix v6.0` к вашему доверенному зарубежному серверу (`2.26.137.58:8443`).
-- Клиент (`pkg/aether/whitelist/censorless_ws.go`) автоматически батчит трафик в чанки до **96 КБ** (с разбивкой на WebSocket-фреймы `<= 30 КБ` под жёсткие лимиты Yandex API Gateway `128 КБ / 32 КБ`) и выполняет **Make-Before-Break Live Migration** каждые 50 минут до истечения 60-минутного TTL соединения.
+## Принцип Zero-Trust и гарантии fail-closed (`OP-03`)
+- В функции **НЕТ** вашего `AETHER_PSK`, ключей пользователей и постквантовых ключей `HLX9`/`HLXA`/`HLXB` (`X25519` + `ML-KEM-768` + `SPQR v2`).
+- Функция проксирует только непрозрачный постквантовый шифротекст к фиксированному доверенному HTTPS-апстриму (`UPSTREAM_URL`, например `https://203.0.113.10:443/api/v2/xhttp`).
+- **Fail-closed защита:**
+  - `BRIDGE_TOKEN` **обязателен** (минимум 32 символа; рекомендуется `openssl rand -hex 32`). При пустом или коротком `BRIDGE_TOKEN` функция всегда возвращает `HTTP 500` и **никогда** не работает как открытый релей.
+  - `UPSTREAM_URL` **обязателен**, строго `https://`, и не может указывать на loopback / RFC 1918 / link-local / metadata адреса; редиректы (`3xx`) и клиентский заголовок `X-Aether-Target` жёстко запрещены.
+  - `UPSTREAM_CERT_SHA256` (рекомендуется для self-signed / Reality апстримов) проверяет 64-hex SHA-256 дайджест leaf-сертификата или SPKI. Если переменная задана с опечаткой или неверной длиной, функция падает fail-closed (`HTTP 500`), а не отключает pinning.
+  - Размер тела запроса и ответа ограничен `4 MiB`.
 
 ## Быстрое развёртывание (3 команды `yc`)
 
-1. Создайте функцию (`go121` или новее) из `handler.go` с переменными окружения:
-   - `UPSTREAM_URL=https://2.26.137.58:8443/wt/v6`
-   - `BRIDGE_TOKEN=<ваш_отдельный_токен_моста>`
+1. Сгенерируйте криптостойкий `BRIDGE_TOKEN` и разверните функцию (`go121` или новее) из `handler.go` (пример с документационным IP RFC 5737 `203.0.113.10` — замените на свой домен/IP):
+   ```bash
+   export BRIDGE_TOKEN="$(openssl rand -hex 32)"
+   yc serverless function create --name helix-censorless
+   yc serverless function version create \
+     --function-name helix-censorless \
+     --runtime golang121 \
+     --entrypoint handler.Handler \
+     --memory 128m \
+     --execution-timeout 30s \
+     --source-path ./deploy/censorless_yc \
+     --environment "UPSTREAM_URL=https://203.0.113.10:443/api/v2/xhttp,BRIDGE_TOKEN=${BRIDGE_TOKEN},UPSTREAM_CERT_SHA256=<64_HEX_SHA256_CERT_OR_SPKI_PIN>"
+   ```
+   > Примечание: передавайте `BRIDGE_TOKEN` через Yandex Lockbox (`--secret`) в продакшене, чтобы токен не сохранялся в истории команд.
 2. Подставьте полученный `<FUNCTION_ID>` в `apigw-spec.yaml` и создайте шлюз:
    ```bash
-   yc serverless api-gateway create --name helix-censorless --spec=apigw-spec.yaml
+   yc serverless api-gateway create --name helix-censorless --spec=deploy/censorless_yc/apigw-spec.yaml
    ```
-3. Выставите в Yandex Cloud Billing жёсткий бюджет-алерт, чтобы оставаться строго в пределах Free Tier (`0 ₽/мес`), и укажите выданный адрес `wss://<gateway-id>.apigw.yandexcloud.net/ws` в конфиге клиента `Helix-CensorLess`.
+3. Выставите в Yandex Cloud Billing жёсткий бюджет-алерт, чтобы оставаться строго в пределах Free Tier (`0 ₽/мес`), и передавайте заголовок `X-Censorless-Token: <BRIDGE_TOKEN>` на каждом запросе клиента к `https://<gateway-id>.apigw.yandexcloud.net/sync` (или `wss://<gateway-id>.apigw.yandexcloud.net/ws`).

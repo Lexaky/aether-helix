@@ -7,24 +7,39 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
-    name: Build, Verify & Publish Release Binaries
+  build:
+    name: Validate, Test & Build Release Binaries
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
           cache: true
 
-      - name: Determine release version & verify VERSION consistency
+      - name: Determine & strictly validate release version
         id: ver
         run: |
-          FILE_VER="$(tr -d ' \r\n' < VERSION)"
+          RAW_VER="$(cat VERSION)"
+          if [[ "${RAW_VER}" == *$'\n'*$'\n'* ]]; then
+            echo "ERROR: VERSION must be a single line" >&2
+            exit 1
+          fi
+          FILE_VER="$(printf '%s' "${RAW_VER}" | tr -d '\r\n')"
+          SEMVER_RE='^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$'
+          if [[ ! "${FILE_VER}" =~ ${SEMVER_RE} ]]; then
+            echo "ERROR: invalid VERSION format '${FILE_VER}' (must match semver)" >&2
+            exit 1
+          fi
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             TAG_VER="${GITHUB_REF_NAME#v}"
             if [[ "${TAG_VER}" != "${FILE_VER}" ]]; then
@@ -35,39 +50,70 @@ jobs:
           echo "version=${FILE_VER}" >> "${GITHUB_OUTPUT}"
           echo "tag=v${FILE_VER}" >> "${GITHUB_OUTPUT}"
 
-      - name: Vet & verify version + core tests
+      - name: Full release test, vet & govulncheck gate
         run: |
-          go vet ./pkg/... ./cmd/...
-          go test -race -count=1 ./pkg/aether/version ./pkg/aether/diag ./pkg/aether/helix_crypto ./pkg/aether/reality
+          go vet ./pkg/... ./cmd/... ./deploy/censorless_yc/...
+          go test -race -p=1 -count=1 ./pkg/... ./cmd/... ./deploy/censorless_yc/...
+          go test -tags full_carriers -race -count=1 ./pkg/aether/core/... ./pkg/aether/anytls_tcp/... ./pkg/aether/netguise_huma/...
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          govulncheck ./pkg/... ./cmd/... ./deploy/censorless_yc/...
 
       - name: Build release binaries with injected single-source version
+        env:
+          VER: ${{ steps.ver.outputs.version }}
         run: |
-          VER="${{ steps.ver.outputs.version }}"
           LDFLAGS="-s -w -X proto-lab/pkg/aether/version.Version=${VER}"
           mkdir -p release-dist
           CGO_ENABLED=0 GOOS=linux   GOARCH=amd64          go build -trimpath -ldflags="${LDFLAGS}" -o "release-dist/aether-server-v${VER}-linux-amd64" ./cmd/aether-server
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64          go build -trimpath -ldflags="${LDFLAGS}" -o "release-dist/aether-pc-v${VER}-windows-amd64.exe" ./cmd/aether-pc
           CGO_ENABLED=0 GOOS=linux   GOARCH=arm64          go build -tags "with_gvisor" -trimpath -ldflags="${LDFLAGS}" -o "release-dist/libaether_core-v${VER}-android-arm64.so" ./cmd/aether-android-core
           CGO_ENABLED=0 GOOS=linux   GOARCH=arm   GOARM=7  go build -tags "with_gvisor" -trimpath -ldflags="${LDFLAGS}" -o "release-dist/libaether_core-v${VER}-android-armv7.so" ./cmd/aether-android-core
-          (cd release-dist && sha256sum * > SHA256SUMS.txt)
+          (cd release-dist && sha256sum -- * > SHA256SUMS.txt)
           cat release-dist/SHA256SUMS.txt
 
       - name: Upload release artifacts (workflow artifact)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: aether-helix-v${{ steps.ver.outputs.version }}
           path: release-dist/*
+          if-no-files-found: error
 
-      - name: Publish GitHub Release on tag push
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+  publish:
+    name: Attest Provenance & Publish Immutable GitHub Release
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Download verified release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: aether-helix-v${{ needs.build.outputs.version }}
+          path: release-dist
+
+      - name: Verify SHA256SUMS integrity before attestation
+        run: |
+          (cd release-dist && sha256sum -c SHA256SUMS.txt)
+
+      - name: Attest SLSA build provenance for release artifacts
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: 'release-dist/*'
+
+      - name: Publish immutable GitHub Release (fail closed if tag already exists)
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
         run: |
-          TAG="${{ steps.ver.outputs.tag }}"
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" release-dist/* --clobber
-          else
-            gh release create "${TAG}" release-dist/* \
-              --title "Aether-Helix ${TAG}" \
-              --notes-file CHANGELOG.md
+            echo "ERROR: release ${TAG} already exists; refusing to overwrite existing release assets" >&2
+            exit 1
           fi
+          gh release create "${TAG}" release-dist/* \
+            --title "Aether-Helix ${TAG}" \
+            --notes-file CHANGELOG.md

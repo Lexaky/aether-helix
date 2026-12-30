@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import random
 import statistics
 import subprocess
@@ -34,6 +35,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 
 
 def wilson_ci_95(successes: int, total: int) -> Tuple[float, float]:
@@ -59,12 +61,39 @@ def percentile(vals: List[float], q: float) -> float:
     return s[lo] + (s[hi] - s[lo]) * (idx - lo)
 
 
+def validate_http_url(url: str) -> str:
+    """Validate that a probe target is an http/https URL safe to pass to curl (OP-10)."""
+    url = url.strip()
+    if not url or url.startswith("-") or any(c.isspace() or ord(c) < 0x20 for c in url):
+        raise ValueError(f"invalid probe URL: {url!r}")
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"probe URL must use http or https scheme with host: {url!r}")
+    return url
+
+
+def validate_proxy(proxy: str) -> str:
+    """Validate that a proxy argument cannot inject curl CLI flags (OP-10)."""
+    proxy = proxy.strip()
+    if not proxy or proxy.lower() == "direct":
+        return proxy
+    if proxy.startswith("-") or any(c.isspace() or ord(c) < 0x20 for c in proxy):
+        raise ValueError(f"invalid proxy specification: {proxy!r}")
+    if "://" in proxy:
+        parsed = urlparse(proxy)
+        if parsed.scheme.lower() not in ("http", "https", "socks4", "socks4a", "socks5", "socks5h") or not parsed.netloc:
+            raise ValueError(f"unsupported proxy URL scheme/host: {proxy!r}")
+    return proxy
+
+
 def run_curl_probe(proxy: str, url: str, timeout_sec: float) -> Dict[str, Any]:
+    url = validate_http_url(url)
+    proxy = validate_proxy(proxy)
     cmd = [
         "curl",
         "-sS",
         "-o",
-        "NUL" if Path("C:/").exists() else "/dev/null",
+        os.devnull,
         "--max-time",
         str(timeout_sec),
         "--connect-timeout",
@@ -74,7 +103,7 @@ def run_curl_probe(proxy: str, url: str, timeout_sec: float) -> Dict[str, Any]:
     ]
     if proxy and proxy.lower() != "direct":
         cmd.extend(["-x", proxy])
-    cmd.append(url)
+    cmd.extend(["--", url])
     t0 = time.monotonic()
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec + 3.0)
@@ -141,12 +170,22 @@ def main():
     ap.add_argument("--out", default="")
     args = ap.parse_args()
 
+    try:
+        args.ttfb_url = validate_http_url(args.ttfb_url)
+        args.dl_url = validate_http_url(args.dl_url)
+    except ValueError as exc:
+        raise SystemExit(str(exc))
+
     arms: List[Tuple[str, str]] = []
     for raw in args.arm:
         if "=" not in raw:
             raise SystemExit(f"invalid --arm {raw!r}: expected name=proxy_url")
         name, proxy = raw.split("=", 1)
-        arms.append((name.strip(), proxy.strip()))
+        try:
+            proxy = validate_proxy(proxy)
+        except ValueError as exc:
+            raise SystemExit(str(exc))
+        arms.append((name.strip(), proxy))
 
     rng = random.Random(args.seed)
     ttfb_results: Dict[str, List[Dict[str, Any]]] = {n: [] for n, _ in arms}

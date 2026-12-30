@@ -118,7 +118,7 @@ def classify_prefix(resp: bytes) -> str:
 
 def main():
     ap = argparse.ArgumentParser(description="TLSident edge-probe parity checker for Aether-Reality")
-    ap.add_argument("--target", required=True, help="Target server host:port (e.g. 2.26.137.58:443)")
+    ap.add_argument("--target", required=True, help="Target server host:port (e.g. 203.0.113.10:443)")
     ap.add_argument("--donor", required=True, help="Real donor host:port (e.g. en.wikipedia.org:443)")
     ap.add_argument("--sni", default="", help="SNI hostname (defaults to donor host)")
     args = ap.parse_args()

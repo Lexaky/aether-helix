@@ -1,4 +1,4 @@
-name: Formal Verification (Aether-Helix Verifpal + ProVerif)
+name: Formal Verification (Aether-Helix Verifpal + ProVerif + Tamarin)
 
 on:
   push:
@@ -19,18 +19,22 @@ on:
       - '.github/workflows/formal-verify.yml'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   verifpal:
     name: Verifpal 1.6.9 Symbolic Proof (All 6 Models)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Install Verifpal 1.6.9 (Linux amd64)
+      - name: Install Verifpal 1.6.9 (Linux amd64, hardcoded SHA-256)
         run: |
-          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o verifpal.zip https://github.com/symbolicsoft/verifpal/releases/download/v1.6.9/verifpal_1.6.9_linux_amd64.zip
-          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o checksums.txt https://github.com/symbolicsoft/verifpal/releases/download/v1.6.9/verifpal_1.6.9_checksums.txt
-          grep -E ' \*?verifpal_1\.6\.9_linux_amd64\.zip$' checksums.txt | awk '{print $1 "  verifpal.zip"}' | sha256sum -c -
+          VERIFPAL_SHA256="672cf57a02233341d09894c15cdda08414227a4d835aff616223b9d212f46b35"
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o verifpal.zip \
+            https://github.com/symbolicsoft/verifpal/releases/download/v1.6.9/verifpal_1.6.9_linux_amd64.zip
+          echo "${VERIFPAL_SHA256}  verifpal.zip" | sha256sum -c -
           unzip -o verifpal.zip -d /tmp/verifpal
           chmod +x /tmp/verifpal/verifpal
           /tmp/verifpal/verifpal --version
@@ -50,7 +54,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install ProVerif 2.05 (pinned INRIA source build with OPAM SHA-256 mirror)
         run: |
@@ -67,8 +71,21 @@ jobs:
           sudo install -m 0755 /tmp/proverif2.05/proverif /usr/local/bin/proverif
           proverif -help | head -n 3
 
-      - name: Verify Helix v7.6 ProVerif Model
+      - name: Verify Helix v7.6 ProVerif Model (positive + negative assertions)
         run: |
           proverif docs/formal/helix_v76.pv | tee proverif.log
           ! grep -q "RESULT .* is false" proverif.log
           ! grep -q "RESULT .* cannot be proved" proverif.log
+          PROVED_COUNT="$(grep -c "RESULT .* is true" proverif.log || true)"
+          echo "ProVerif proved ${PROVED_COUNT} queries"
+          test "${PROVED_COUNT}" -ge 7
+
+  tamarin:
+    name: Tamarin Stateful Proof (helix_v76.spthy, Digest-Pinned Container)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Verify Helix v7.6 Tamarin Stateful Model
+        run: bash docs/formal/run_tamarin_docker.sh
