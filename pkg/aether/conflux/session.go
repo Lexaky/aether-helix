@@ -36,6 +36,16 @@ type ctrlExtItem struct {
 	payload []byte
 }
 
+type dgramFastPathEntry struct {
+	owner any
+	fn    func(flowID uint32, seq uint32, payload []byte) bool
+}
+
+type masterEpochEntry struct {
+	master [32]byte
+	epoch  uint64
+}
+
 type Session struct {
 	ID       [16]byte
 	IDHex    string
@@ -58,6 +68,9 @@ type Session struct {
 	hasSessionMaster     bool
 	prevSessionMaster    [32]byte // M-19: previous sessionMaster kept across 1-RTT rotation overlap
 	hasPrevSessionMaster bool
+	sessionMasterEpoch   uint64              // R2-NC-05: monotonic epoch incremented on each SessionMaster change
+	masterEpochRing      [8]masterEpochEntry // R2-NC-05: bounded history mapping master -> epoch
+	masterEpochRingLen   int
 	dialLegMu               sync.Mutex  // v8.1.1: serializes client attachClientLegMode 0-RTT ratchets
 	forceFullHandshake      atomic.Bool // v8.1.1: set after an unconfirmed 0-RTT leg EOF -> instant 1-RTT heal on next dial
 	disableZeroRTTForAnonPQ atomic.Bool // XV-CP-05: sticky-skip HLR6 0-RTT after failure on HLXA without outer user auth
@@ -173,12 +186,13 @@ type Session struct {
 	activeDgramFlowCount atomic.Int32
 
 	// v8.0 Phase A/C: Per-user identity, lifecycle hooks, and optional UDP fast-path hook.
-	userID  [8]byte
-	hasUser bool
-	onClose func()
+	userID   [8]byte
+	hasUser  bool
+	onClose  func()
+	udpTxSeq atomic.Uint64 // R2-NC-04: monotonic C2S UDP pktSeq shared across Client instances on this Session
 	// Optional fast-path outgoing datagram sender (Phase C Helix-UDP-Sidecar);
 	// returns true if sent over native UDP fast-path, false to fall back to TCP cmdDATAGRAM.
-	dgramFastPath atomic.Pointer[func(flowID uint32, seq uint32, payload []byte) bool]
+	dgramFastPath atomic.Pointer[dgramFastPathEntry]
 	// v8.1: Control-plane extension handler (CmdManifest 0x0E, CmdUDPMigrate 0x0F) + bounded single worker (CF-08).
 	ctrlExtHandler   atomic.Pointer[func(sess *Session, cmd byte, payload []byte)]
 	ctrlExtMu        sync.Mutex
@@ -534,6 +548,11 @@ func (s *Session) Close() error {
 		s.hasResSecret = false
 		clear(s.sessionMaster[:])
 		clear(s.prevSessionMaster[:])
+		for i := range s.masterEpochRing {
+			clear(s.masterEpochRing[i].master[:])
+			s.masterEpochRing[i].epoch = 0
+		}
+		s.masterEpochRingLen = 0
 		s.legCond.Broadcast()
 		s.legMu.Unlock()
 		for _, al := range oldLegs {
@@ -572,15 +591,16 @@ func (s *Session) Close() error {
 			st.closeLocal()
 		}
 
-		// M-10: Close all registered DatagramFlows cleanly so zero pooledBufs leak and Recv unblocks!
+		// M-10 + R2-NC-01: Close all registered DatagramFlows cleanly so zero pooledBufs leak and Recv unblocks!
+		// NEVER set dgramTxSeq/dgramDedup to nil while concurrent rxLegLoop/SendDatagram goroutines may access them.
 		s.dgramMu.Lock()
 		allFlows := make([]*DatagramFlow, 0, len(s.dgramFlows))
 		for _, df := range s.dgramFlows {
 			allFlows = append(allFlows, df)
 		}
 		s.dgramFlows = make(map[uint32]*DatagramFlow)
-		s.dgramTxSeq = nil
-		s.dgramDedup = nil
+		s.dgramTxSeq = make(map[uint32]uint32)
+		s.dgramDedup = make(map[uint32]*dgramDedupRing)
 		s.activeDgramFlowCount.Store(0)
 		s.dgramMu.Unlock()
 		for _, df := range allFlows {
@@ -693,6 +713,62 @@ func (s *Session) SessionMaster() ([32]byte, bool) {
 	return s.sessionMaster, s.hasSessionMaster
 }
 
+// recordSessionMasterLocked updates s.sessionMaster and advances the monotonic sessionMasterEpoch
+// whenever a distinct non-zero master is installed (R2-NC-05). Caller MUST hold s.legMu.
+func (s *Session) recordSessionMasterLocked(newMaster [32]byte) ([32]byte, uint64) {
+	if newMaster != ([32]byte{}) {
+		if !s.hasSessionMaster || s.sessionMaster != newMaster {
+			if s.hasSessionMaster {
+				s.prevSessionMaster = s.sessionMaster
+				s.hasPrevSessionMaster = true
+			}
+			s.sessionMaster = newMaster
+			s.hasSessionMaster = true
+			s.sessionMasterEpoch++
+			// Record newest-first in bounded 8-slot history ring.
+			n := s.masterEpochRingLen
+			if n >= len(s.masterEpochRing) {
+				n = len(s.masterEpochRing) - 1
+			} else {
+				s.masterEpochRingLen++
+			}
+			for j := n; j > 0; j-- {
+				s.masterEpochRing[j] = s.masterEpochRing[j-1]
+			}
+			s.masterEpochRing[0] = masterEpochEntry{
+				master: newMaster,
+				epoch:  s.sessionMasterEpoch,
+			}
+		}
+	}
+	return s.sessionMaster, s.sessionMasterEpoch
+}
+
+// SessionMasterEpoch returns the current monotonic SessionMaster epoch on this session (R2-NC-05).
+func (s *Session) SessionMasterEpoch() uint64 {
+	if s == nil {
+		return 0
+	}
+	s.legMu.Lock()
+	defer s.legMu.Unlock()
+	return s.sessionMasterEpoch
+}
+
+// SessionMasterEpochFor returns the monotonic epoch recorded when master was installed on this session (R2-NC-05).
+func (s *Session) SessionMasterEpochFor(master [32]byte) (uint64, bool) {
+	if s == nil || master == ([32]byte{}) {
+		return 0, false
+	}
+	s.legMu.Lock()
+	defer s.legMu.Unlock()
+	for i := 0; i < s.masterEpochRingLen; i++ {
+		if s.masterEpochRing[i].master == master {
+			return s.masterEpochRing[i].epoch, true
+		}
+	}
+	return 0, false
+}
+
 // SetDatagramFastPath installs or clears a lock-free native UDP fast-path hook (Phase C).
 func (s *Session) SetDatagramFastPath(fn func(flowID uint32, seq uint32, payload []byte) bool) {
 	if s == nil {
@@ -702,8 +778,46 @@ func (s *Session) SetDatagramFastPath(fn func(flowID uint32, seq uint32, payload
 		s.dgramFastPath.Store(nil)
 		return
 	}
-	f := fn
-	s.dgramFastPath.Store(&f)
+	s.dgramFastPath.Store(&dgramFastPathEntry{fn: fn})
+}
+
+// SetDatagramFastPathOwned installs a native UDP fast-path hook tagged with owner so an older
+// closing client instance can clear only its own hook via ClearDatagramFastPathIfOwner (R2-NC-04).
+func (s *Session) SetDatagramFastPathOwned(owner any, fn func(flowID uint32, seq uint32, payload []byte) bool) {
+	if s == nil {
+		return
+	}
+	if fn == nil {
+		s.ClearDatagramFastPathIfOwner(owner)
+		return
+	}
+	s.dgramFastPath.Store(&dgramFastPathEntry{owner: owner, fn: fn})
+}
+
+// NextUDPTxSeq allocates a strictly monotonic C2S UDP packet sequence shared across all
+// UDP-Sidecar Client instances bound to this Conflux Session (R2-NC-04).
+func (s *Session) NextUDPTxSeq() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.udpTxSeq.Add(1)
+}
+
+// ClearDatagramFastPathIfOwner atomically clears the datagram fast-path hook ONLY if it is
+// currently owned by owner (R2-NC-04: prevents older Client.Close() from wiping newer client hook).
+func (s *Session) ClearDatagramFastPathIfOwner(owner any) {
+	if s == nil {
+		return
+	}
+	for {
+		cur := s.dgramFastPath.Load()
+		if cur == nil || cur.owner != owner {
+			return
+		}
+		if s.dgramFastPath.CompareAndSwap(cur, nil) {
+			return
+		}
+	}
 }
 
 func (s *Session) startCtrlExtWorkerLocked() {

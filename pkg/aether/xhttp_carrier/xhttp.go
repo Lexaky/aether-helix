@@ -15,6 +15,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -53,6 +54,10 @@ const (
 	defaultMaxReorderSlots = 32         // Max out-of-order POST sequences per session
 	defaultMaxPipeBytes    = 2 << 20    // 2 MiB bounded uplink/downlink buffer per session
 	defaultSessionIdle     = 45 * time.Second
+	defaultDownWriteDL     = 15 * time.Second // R2-NC-11: bounded H2 downlink Write/Flush deadline
+	defaultPostReadDL      = 15 * time.Second // R2-NC-20: bounded POST /u/ r.Body read deadline
+	maxInFlightPostsGlobal = 512              // R2-NC-20: cap concurrent POST /u/ body reads
+	maxInFlightPostsUser   = 32               // R2-NC-20: per-user concurrent POST /u/ cap
 	defaultAuthMaxSkewSec  = 120
 	defaultXMUXMaxReqs     = 192
 	defaultXMUXMaxAge      = 60 * time.Second
@@ -94,10 +99,13 @@ type Server struct {
 	sessionIdle          time.Duration
 	onStream             func(io.ReadWriteCloser)
 
-	mu        sync.Mutex
-	sessions  map[string]*serverSession
-	closed    chan struct{}
-	closeOnce sync.Once
+	mu         sync.Mutex
+	sessions   map[string]*serverSession
+	postSem    chan struct{}
+	postMu     sync.Mutex
+	postByUser map[[8]byte]int
+	closed     chan struct{}
+	closeOnce  sync.Once
 
 	SessionsTotal atomic.Int64
 	PostsHandled  atomic.Int64
@@ -110,13 +118,23 @@ type serverSession struct {
 	userSecret string
 	hasUser    bool
 
-	upMu       sync.Mutex
-	upCond     *sync.Cond
-	upNext     uint64
-	upOOO      map[uint64][]byte
-	upOOOBytes int
-	upBuf      bytes.Buffer
-	upClosed   bool
+	upMu         sync.Mutex
+	upCond       *sync.Cond
+	upNext       uint64
+	upOOO        map[uint64][]byte
+	upOOOBytes   int
+	upBuf        bytes.Buffer
+	upClosed     bool
+	readDeadline atomic.Int64
+	readTimer    *time.Timer
+
+	// R2-NC-11: ctrlMu protects downCtrl/downCancel/ctrlClosed and is NEVER held across blocking I/O,
+	// so Close() can call SetWriteDeadline(time.Unix(1,0)) BEFORE acquiring downMu!
+	ctrlMu        sync.Mutex
+	downCtrl      *http.ResponseController
+	downCancel    context.CancelFunc
+	ctrlClosed    bool
+	writeDeadline atomic.Int64
 
 	downMu     sync.Mutex
 	downWriter http.ResponseWriter
@@ -218,11 +236,58 @@ func (s *serverSession) pushUpload(seq uint64, body []byte) error {
 	return nil
 }
 
+func (s *serverSession) SetReadDeadline(t time.Time) error {
+	s.upMu.Lock()
+	if s.readTimer != nil {
+		s.readTimer.Stop()
+		s.readTimer = nil
+	}
+	if t.IsZero() {
+		s.readDeadline.Store(0)
+	} else {
+		s.readDeadline.Store(t.UnixNano())
+		d := time.Until(t)
+		if d <= 0 {
+			s.upCond.Broadcast()
+		} else {
+			s.readTimer = time.AfterFunc(d, func() {
+				s.upMu.Lock()
+				s.upCond.Broadcast()
+				s.upMu.Unlock()
+			})
+		}
+	}
+	s.upMu.Unlock()
+	return nil
+}
+
+func (s *serverSession) SetWriteDeadline(t time.Time) error {
+	if t.IsZero() {
+		s.writeDeadline.Store(0)
+	} else {
+		s.writeDeadline.Store(t.UnixNano())
+	}
+	s.ctrlMu.Lock()
+	if !s.ctrlClosed && s.downCtrl != nil {
+		_ = s.downCtrl.SetWriteDeadline(t)
+	}
+	s.ctrlMu.Unlock()
+	return nil
+}
+
+func (s *serverSession) SetDeadline(t time.Time) error {
+	_ = s.SetReadDeadline(t)
+	return s.SetWriteDeadline(t)
+}
+
 func (s *serverSession) Read(p []byte) (int, error) {
 	s.upMu.Lock()
 	defer s.upMu.Unlock()
 	s.drainUpOOOLocked()
 	for s.upBuf.Len() == 0 {
+		if dl := s.readDeadline.Load(); dl > 0 && time.Now().UnixNano() >= dl {
+			return 0, os.ErrDeadlineExceeded
+		}
 		if s.upClosed {
 			return 0, io.EOF
 		}
@@ -240,12 +305,22 @@ func (s *serverSession) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (s *serverSession) attachDownlink(w http.ResponseWriter, fl http.Flusher) bool {
+func (s *serverSession) attachDownlink(w http.ResponseWriter, fl http.Flusher, downCancel context.CancelFunc) bool {
 	s.downMu.Lock()
 	if s.downClosed || s.downWriter != nil {
 		s.downMu.Unlock()
 		return false
 	}
+	s.ctrlMu.Lock()
+	if s.ctrlClosed {
+		s.ctrlMu.Unlock()
+		s.downMu.Unlock()
+		return false
+	}
+	s.downCtrl = http.NewResponseController(w)
+	s.downCancel = downCancel
+	s.ctrlMu.Unlock()
+
 	s.downWriter = w
 	s.downFlush = fl
 	close(s.downReady)
@@ -253,16 +328,40 @@ func (s *serverSession) attachDownlink(w http.ResponseWriter, fl http.Flusher) b
 	return true
 }
 
+func (s *serverSession) detachDownlink() {
+	_ = s.Close()
+	// Fence any in-flight Write() before clearing downCtrl and returning w to net/http2.
+	s.downMu.Lock()
+	s.downWriter = nil
+	s.downFlush = nil
+	s.downMu.Unlock()
+
+	s.ctrlMu.Lock()
+	s.downCtrl = nil
+	s.downCancel = nil
+	s.ctrlMu.Unlock()
+}
+
 func (s *serverSession) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
 	// TR-17: Fast-path avoids per-Write time.After allocation once downReady is closed;
-	// cold-path uses an explicitly stopped timer.
+	// cold-path uses an explicitly stopped timer respecting any writeDeadline.
 	select {
 	case <-s.downReady:
 	default:
-		timer := time.NewTimer(8 * time.Second)
+		waitDur := 8 * time.Second
+		if dl := s.writeDeadline.Load(); dl > 0 {
+			rem := time.Until(time.Unix(0, dl))
+			if rem <= 0 {
+				return 0, os.ErrDeadlineExceeded
+			}
+			if rem < waitDur {
+				waitDur = rem
+			}
+		}
+		timer := time.NewTimer(waitDur)
 		select {
 		case <-s.downReady:
 			if !timer.Stop() {
@@ -280,6 +379,9 @@ func (s *serverSession) Write(p []byte) (int, error) {
 			}
 			return 0, io.ErrClosedPipe
 		case <-timer.C:
+			if dl := s.writeDeadline.Load(); dl > 0 && time.Now().UnixNano() >= dl {
+				return 0, os.ErrDeadlineExceeded
+			}
 			return 0, errors.New("xhttp downlink stream timeout")
 		}
 	}
@@ -294,6 +396,24 @@ func (s *serverSession) Write(p []byte) (int, error) {
 	chunks, delay := s.h2wf.PlanDownlinkChunks(len(p))
 	off := 0
 	for i, csz := range chunks {
+		// R2-NC-11: Apply bounded write deadline via ResponseController before blocking H2 Write/Flush.
+		s.ctrlMu.Lock()
+		if s.ctrlClosed {
+			s.ctrlMu.Unlock()
+			return off, io.ErrClosedPipe
+		}
+		if s.downCtrl != nil {
+			dl := time.Now().Add(defaultDownWriteDL)
+			if wdl := s.writeDeadline.Load(); wdl > 0 {
+				userDL := time.Unix(0, wdl)
+				if userDL.Before(dl) {
+					dl = userDL
+				}
+			}
+			_ = s.downCtrl.SetWriteDeadline(dl)
+		}
+		s.ctrlMu.Unlock()
+
 		n, err := s.downWriter.Write(p[off : off+csz])
 		off += n
 		if err != nil {
@@ -304,7 +424,18 @@ func (s *serverSession) Write(p []byte) (int, error) {
 			s.downFlush.Flush()
 		}
 		if delay > 0 && i+1 < len(chunks) {
-			time.Sleep(delay)
+			dt := time.NewTimer(delay)
+			select {
+			case <-dt.C:
+			case <-s.downDone:
+				if !dt.Stop() {
+					select {
+					case <-dt.C:
+					default:
+					}
+				}
+				return off, io.ErrClosedPipe
+			}
 		}
 	}
 	s.lastActUnix.Store(time.Now().Unix())
@@ -317,8 +448,25 @@ func (s *serverSession) Close() error {
 		s.upClosed = true
 		s.upOOO = nil
 		s.upOOOBytes = 0
+		if s.readTimer != nil {
+			s.readTimer.Stop()
+			s.readTimer = nil
+		}
 		s.upCond.Broadcast()
 		s.upMu.Unlock()
+
+		// R2-NC-11: Abort any H2 zero-window blocked Write/Flush BEFORE acquiring downMu
+		// so Close()/gcLoop/KickUser/OnRevoke/Server.Close() can NEVER deadlock!
+		s.ctrlMu.Lock()
+		s.ctrlClosed = true
+		if s.downCtrl != nil {
+			_ = s.downCtrl.SetWriteDeadline(time.Unix(1, 0))
+		}
+		cancel := s.downCancel
+		s.ctrlMu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
 
 		s.downMu.Lock()
 		s.downClosed = true
@@ -383,6 +531,8 @@ func NewServer(psk string, opts ServerOptions, onStream func(io.ReadWriteCloser)
 		sessionIdle:          idle,
 		onStream:             onStream,
 		sessions:             make(map[string]*serverSession),
+		postSem:              make(chan struct{}, maxInFlightPostsGlobal),
+		postByUser:           make(map[[8]byte]int),
 		closed:               make(chan struct{}),
 	}
 	go s.gcLoop()
@@ -798,11 +948,21 @@ func (s *Server) authenticateRequest(r *http.Request, sidHex, action string) (ui
 		return [8]byte{}, "", false, false
 	}
 
-	// AUD-04: ReplayCache updated strictly AFTER MAC/R4 authentication succeeds!
+	// AUD-04 + CR-08: Scoped timestamped ReplayCache updated strictly AFTER MAC/R4 authentication succeeds!
 	if s.rc != nil {
 		var rkey [16]byte
 		copy(rkey[:], nb)
-		if !s.rc.CheckAndAdd(rkey) {
+		scopeKey := ""
+		if hasUser {
+			scopeKey = "u:" + hex.EncodeToString(uid[:])
+		} else if h, _, herr := net.SplitHostPort(r.RemoteAddr); herr == nil && h != "" {
+			scopeKey = "ip:" + h
+		} else if r.RemoteAddr != "" {
+			scopeKey = "ip:" + r.RemoteAddr
+		} else {
+			scopeKey = "s:" + sidHex[:16]
+		}
+		if !s.rc.CheckAndAddScoped(scopeKey, rkey, ts) {
 			return [8]byte{}, "", false, false
 		}
 	}
@@ -845,6 +1005,46 @@ func (s *Server) getOrCreateSession(sidHex string, uid [8]byte, secret string, h
 	return ss, true, nil
 }
 
+func (s *Server) acquireInFlightPost(uid [8]byte, hasUser bool) bool {
+	if hasUser {
+		s.postMu.Lock()
+		if s.postByUser[uid] >= maxInFlightPostsUser {
+			s.postMu.Unlock()
+			return false
+		}
+		s.postByUser[uid]++
+		s.postMu.Unlock()
+	}
+	select {
+	case s.postSem <- struct{}{}:
+		return true
+	default:
+		if hasUser {
+			s.postMu.Lock()
+			if n := s.postByUser[uid] - 1; n <= 0 {
+				delete(s.postByUser, uid)
+			} else {
+				s.postByUser[uid] = n
+			}
+			s.postMu.Unlock()
+		}
+		return false
+	}
+}
+
+func (s *Server) releaseInFlightPost(uid [8]byte, hasUser bool) {
+	<-s.postSem
+	if hasUser {
+		s.postMu.Lock()
+		if n := s.postByUser[uid] - 1; n <= 0 {
+			delete(s.postByUser, uid)
+		} else {
+			s.postByUser[uid] = n
+		}
+		s.postMu.Unlock()
+	}
+}
+
 // ServeHTTP handles both GET <base>/s/<sidHex> (stream-down) and POST <base>/u/<sidHex>/<seq> (packet-up).
 // All unauthenticated or malformed requests transparently serve the CoverHandler!
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -884,13 +1084,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		fl.Flush()
 
-		if !ss.attachDownlink(w, fl) {
+		downCtx, downCancel := context.WithCancel(r.Context())
+		defer downCancel()
+		if !ss.attachDownlink(w, fl, downCancel) {
 			return
 		}
+		defer ss.detachDownlink()
 		// Keep GET response handler alive until session closes or client disconnects.
 		select {
 		case <-ss.downDone:
-		case <-r.Context().Done():
+		case <-downCtx.Done():
 			_ = ss.Close()
 		case <-s.closed:
 			_ = ss.Close()
@@ -908,8 +1111,21 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.cover.ServeHTTP(w, r)
 			return
 		}
+		// R2-NC-20: Bound concurrent in-flight POST /u/ body reads & enforce strict 15s read deadline!
+		if !s.acquireInFlightPost(uid, hasUser) {
+			http.Error(w, "too many requests", http.StatusTooManyRequests)
+			return
+		}
+		defer s.releaseInFlightPost(uid, hasUser)
+		rc := http.NewResponseController(w)
+		_ = rc.SetReadDeadline(time.Now().Add(defaultPostReadDL))
 		body, rerr := io.ReadAll(io.LimitReader(r.Body, defaultMaxPostBytes+1))
-		if rerr != nil || len(body) > defaultMaxPostBytes {
+		_ = rc.SetReadDeadline(time.Time{})
+		if rerr != nil {
+			http.Error(w, "request body read error", http.StatusRequestTimeout)
+			return
+		}
+		if len(body) > defaultMaxPostBytes {
 			http.Error(w, "payload too large", http.StatusRequestEntityTooLarge)
 			return
 		}
@@ -989,6 +1205,9 @@ func resolveAnonPQ(opts DialOptions) (uint64, []byte) {
 		if ep, ek, ok := opts.AnonPQProvider(); ok && ep > 0 && len(ek) == mlkem.EncapsulationKeySize768 {
 			return ep, ek
 		}
+		// R2-NC-21: When AnonPQProvider is set and returns ok==false (e.g. cleared after epoch eviction),
+		// NEVER fall back to stale static opts.AnonPQEpoch/opts.AnonPQEK!
+		return 0, nil
 	}
 	return opts.AnonPQEpoch, opts.AnonPQEK
 }
@@ -1279,6 +1498,15 @@ func Dial(ctx context.Context, opts DialOptions) (io.ReadWriteCloser, error) {
 		downClose()
 		return nil, fmt.Errorf("xhttp stream-down unexpected HTTP %d", resp.StatusCode)
 	}
+	// R2-NC-21: Validate Content-Type so 200 OK cover HTML (returned on auth/epoch/session rejection)
+	// is immediately surfaced as an auth/epoch failure instead of accepted as an open tunnel!
+	if ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type"))); !strings.HasPrefix(ct, "application/octet-stream") {
+		_ = resp.Body.Close()
+		downCancel()
+		upClose()
+		downClose()
+		return nil, fmt.Errorf("xhttp stream-down rejected (unexpected content-type %q: cover/auth failure)", ct)
+	}
 
 	return &clientStream{
 		opts:        opts,
@@ -1373,6 +1601,10 @@ func (c *clientStream) Write(p []byte) (int, error) {
 		cancel()
 		if resp.StatusCode != http.StatusOK {
 			return written, fmt.Errorf("xhttp packet-up POST seq=%d HTTP %d", seq, resp.StatusCode)
+		}
+		// R2-NC-21: Reject 200 OK cover HTML on POST /u/ so silently dropped uploads never advance nextSeq!
+		if ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type"))); !strings.HasPrefix(ct, "application/json") {
+			return written, fmt.Errorf("xhttp packet-up POST seq=%d rejected (unexpected content-type %q: cover/auth failure)", seq, ct)
 		}
 		written = end
 	}

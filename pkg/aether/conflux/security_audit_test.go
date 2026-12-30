@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
-	"errors"
 	"io"
 	"math"
 	"net"
@@ -1188,73 +1187,189 @@ func TestXVNC04OnSessionMasterAfterRegisterLegAndHasCarrier(t *testing.T) {
 }
 
 // TestXVCP05AnonPQSkipsHLR6ZeroRTTOnBridgeAndMailCarriers verifies XV-CP-05:
-// Multi-user HLXA sessions over ztb-direct / mail skip HLR6 0-RTT and complete Leg 2 immediately
-// via folded 1-RTT HLXA instead of hanging in serverHandshakeV7.
+//   - Legacy HLR6 (PreferLegacyHLR6: true) still skips 0-RTT on anonymous outer carriers (ztb-direct / mail)
+//     and completes Leg 2 cleanly via folded 1-RTT HLXA.
+//   - Canonical HLR7 (default) resumes multi-user HLXA sessions in 0-RTT over ztb-direct and mail
+//     with DisableLegacyPSK (psk == ""), derives authUID from sess.userID, validates via userValidator,
+//     and rejects revoked users immediately!
 func TestXVCP05AnonPQSkipsHLR6ZeroRTTOnBridgeAndMailCarriers(t *testing.T) {
-	seed, _ := helix_crypto.GenerateServerStaticSeed()
-	spub, _ := helix_crypto.DeriveServerStaticPubFromSeed(seed)
-	ring, err := helix_crypto.NewAnonPQKeyRing(2)
-	if err != nil {
-		t.Fatalf("NewAnonPQKeyRing: %v", err)
-	}
-	ep1, ek1, _ := ring.Active()
-	uid := [8]byte{0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC}
-	userSec := "xv-cp-05-user-secret-0123456789!"
-
-	// Server has DisableLegacyPSK (psk == "") and no outer AuthenticatedUser (bridge/mail).
-	reg := NewServerRegistryWithConfig("", helix_crypto.Options{
-		ServerStaticSeed: seed,
-		AnonPQRing:       ring,
-		AnonUserLookup: func(u [8]byte) (string, bool) {
-			if u == uid {
-				return userSec, true
-			}
-			return "", false
-		},
-		DisableSPQR: true,
-	}, SessionConfig{EnableMaybenot: false}, nil)
-	defer reg.Close()
-
-	c1, s1 := net.Pipe()
-	go func() { _ = reg.HandleCarrierLeg(s1, "ztb-direct") }()
-
-	cliSess, err := NewClientSessionWithConfig(userSec, helix_crypto.Options{
-		ServerStaticPub: spub,
-		AnonPQUserID:    uid,
-		AnonPQEpoch:     ep1,
-		AnonPQEK:        ek1,
-		DisableSPQR:     true,
-	}, SessionConfig{
-		TargetLegs:     1,
-		PQRefreshEvery: 5,
-		EnableMaybenot: false,
-	}, func() (io.ReadWriteCloser, string, error) {
-		return c1, "ztb-direct", nil
-	})
-	if err != nil {
-		t.Fatalf("Leg 1 HLXA: %v", err)
-	}
-	defer cliSess.Close()
-
-	// Leg 2 with allowZeroRTT=true on "ztb-direct": MUST skip HLR6 0-RTT and succeed immediately in 1-RTT HLXA!
-	c2, s2 := net.Pipe()
-	go func() { _ = reg.HandleCarrierLeg(s2, "ztb-direct") }()
-	leg2Done := make(chan error, 1)
-	go func() {
-		leg2Done <- cliSess.AddClientLeg(c2, "ztb-direct", true)
-	}()
-	select {
-	case err := <-leg2Done:
-		if err != nil && !errors.Is(err, nil) {
-			t.Fatalf("XV-CP-05 FAILURE: Leg 2 HLXA over ztb-direct failed: %v", err)
+	t.Run("LegacyHLR6Skips0RTT", func(t *testing.T) {
+		seed, _ := helix_crypto.GenerateServerStaticSeed()
+		spub, _ := helix_crypto.DeriveServerStaticPubFromSeed(seed)
+		ring, err := helix_crypto.NewAnonPQKeyRing(2)
+		if err != nil {
+			t.Fatalf("NewAnonPQKeyRing: %v", err)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("XV-CP-05 FAILURE: Leg 2 HLXA over ztb-direct hung attempting HLR6 0-RTT!")
-	}
-	if cliSess.ZeroRTTResumes.Load() != 0 {
-		t.Fatalf("XV-CP-05 FAILURE: expected 0 HLR6 0-RTT resumes on ztb-direct HLXA, got %d", cliSess.ZeroRTTResumes.Load())
-	}
-	if cliSess.ActiveLegCount() != 2 {
-		t.Fatalf("expected 2 active legs, got %d", cliSess.ActiveLegCount())
+		ep1, ek1, _ := ring.Active()
+		uid := [8]byte{0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC}
+		userSec := "xv-cp-05-user-secret-0123456789!"
+
+		reg := NewServerRegistryWithConfig("", helix_crypto.Options{
+			ServerStaticSeed: seed,
+			AnonPQRing:       ring,
+			AnonUserLookup: func(u [8]byte) (string, bool) {
+				if u == uid {
+					return userSec, true
+				}
+				return "", false
+			},
+			DisableSPQR: true,
+		}, SessionConfig{EnableMaybenot: false}, nil)
+		defer reg.Close()
+
+		c1, s1 := net.Pipe()
+		go func() { _ = reg.HandleCarrierLeg(s1, "ztb-direct") }()
+
+		cliSess, err := NewClientSessionWithConfig(userSec, helix_crypto.Options{
+			ServerStaticPub:  spub,
+			AnonPQUserID:     uid,
+			AnonPQEpoch:      ep1,
+			AnonPQEK:         ek1,
+			PreferLegacyHLR6: true,
+			DisableSPQR:      true,
+		}, SessionConfig{
+			TargetLegs:     1,
+			PQRefreshEvery: 5,
+			EnableMaybenot: false,
+		}, func() (io.ReadWriteCloser, string, error) {
+			return c1, "ztb-direct", nil
+		})
+		if err != nil {
+			t.Fatalf("Leg 1 HLXA: %v", err)
+		}
+		defer cliSess.Close()
+
+		c2, s2 := net.Pipe()
+		go func() { _ = reg.HandleCarrierLeg(s2, "ztb-direct") }()
+		leg2Done := make(chan error, 1)
+		go func() {
+			leg2Done <- cliSess.AddClientLeg(c2, "ztb-direct", true)
+		}()
+		select {
+		case err := <-leg2Done:
+			if err != nil {
+				t.Fatalf("XV-CP-05 FAILURE: Leg 2 legacy HLR6 fallback over ztb-direct failed: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("XV-CP-05 FAILURE: Leg 2 legacy HLR6 over ztb-direct hung!")
+		}
+		if cliSess.ZeroRTTResumes.Load() != 0 {
+			t.Fatalf("XV-CP-05 FAILURE: expected 0 HLR6 0-RTT resumes on ztb-direct, got %d", cliSess.ZeroRTTResumes.Load())
+		}
+		if cliSess.ActiveLegCount() != 2 {
+			t.Fatalf("expected 2 active legs, got %d", cliSess.ActiveLegCount())
+		}
+	})
+
+	for _, carrier := range []string{"ztb-direct", "mail"} {
+		t.Run("CanonicalHLR7Resumes0RTT_"+carrier, func(t *testing.T) {
+			seed, _ := helix_crypto.GenerateServerStaticSeed()
+			spub, _ := helix_crypto.DeriveServerStaticPubFromSeed(seed)
+			ring, err := helix_crypto.NewAnonPQKeyRing(2)
+			if err != nil {
+				t.Fatalf("NewAnonPQKeyRing: %v", err)
+			}
+			ep1, ek1, _ := ring.Active()
+			uid := [8]byte{0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCD}
+			userSec := "xv-cp-05-hlr7-secret-0123456789!"
+
+			var userActive atomic.Bool
+			userActive.Store(true)
+			var validatedCount atomic.Int32
+
+			reg := NewServerRegistryWithConfig("", helix_crypto.Options{
+				ServerStaticSeed: seed,
+				AnonPQRing:       ring,
+				AnonUserLookup: func(u [8]byte) (string, bool) {
+					if u == uid && userActive.Load() {
+						return userSec, true
+					}
+					return "", false
+				},
+				DisableSPQR: true,
+			}, SessionConfig{EnableMaybenot: false}, nil)
+			reg.SetUserValidator(func(u [8]byte) bool {
+				if u == uid {
+					validatedCount.Add(1)
+					return userActive.Load()
+				}
+				return false
+			})
+			defer reg.Close()
+
+			c1, s1 := net.Pipe()
+			go func() { _ = reg.HandleCarrierLeg(s1, carrier) }()
+
+			cliSess, err := NewClientSessionWithConfig(userSec, helix_crypto.Options{
+				ServerStaticPub: spub,
+				AnonPQUserID:    uid,
+				AnonPQEpoch:     ep1,
+				AnonPQEK:        ek1,
+				DisableSPQR:     true,
+			}, SessionConfig{
+				TargetLegs:     1,
+				PQRefreshEvery: 5,
+				EnableMaybenot: false,
+			}, func() (io.ReadWriteCloser, string, error) {
+				return c1, carrier, nil
+			})
+			if err != nil {
+				t.Fatalf("Leg 1 HLXA (%s): %v", carrier, err)
+			}
+			defer cliSess.Close()
+
+			// Leg 2 MUST resume via canonical HLR7 0-RTT and verify sess.userID via userValidator!
+			c2, s2 := net.Pipe()
+			srvLeg2Err := make(chan error, 1)
+			go func() { srvLeg2Err <- reg.HandleCarrierLeg(s2, carrier) }()
+			if err := cliSess.AddClientLeg(c2, carrier, true); err != nil {
+				t.Fatalf("XV-CP-05 FAILURE: Leg 2 HLR7 0-RTT over %s failed: %v", carrier, err)
+			}
+			// Wait for server to finish registering the 0-RTT leg (HandleCarrierLeg blocks until leg closes).
+			reg.mu.Lock()
+			srvSess := reg.sessions[cliSess.ID]
+			reg.mu.Unlock()
+			if srvSess == nil {
+				t.Fatalf("server session missing for %s", carrier)
+			}
+			waitDL := time.Now().Add(2 * time.Second)
+			for srvSess.ZeroRTTResumes.Load() < 1 && time.Now().Before(waitDL) {
+				select {
+				case err := <-srvLeg2Err:
+					t.Fatalf("XV-CP-05 FAILURE: Server rejected HLR7 0-RTT Leg 2 over %s: %v", carrier, err)
+				default:
+					time.Sleep(10 * time.Millisecond)
+				}
+			}
+			if srvSess.ZeroRTTResumes.Load() != 1 {
+				t.Fatalf("XV-CP-05 FAILURE: expected server ZeroRTTResumes=1 on %s, got %d", carrier, srvSess.ZeroRTTResumes.Load())
+			}
+			if cliSess.ZeroRTTResumes.Load() != 1 {
+				t.Fatalf("XV-CP-05 FAILURE: expected client 1 canonical HLR7 0-RTT resume on %s, got %d", carrier, cliSess.ZeroRTTResumes.Load())
+			}
+			if validatedCount.Load() == 0 {
+				t.Fatalf("XV-CP-05 FAILURE: userValidator was not called for HLR7 0-RTT leg on %s", carrier)
+			}
+
+			// Now revoke the user: Leg 3 HLR7 0-RTT MUST be rejected by userValidator!
+			userActive.Store(false)
+			c3, s3 := net.Pipe()
+			srvLeg3Err := make(chan error, 1)
+			go func() { srvLeg3Err <- reg.HandleCarrierLeg(s3, carrier) }()
+			_ = cliSess.AddClientLeg(c3, carrier, true)
+			select {
+			case err := <-srvLeg3Err:
+				if err == nil {
+					t.Fatalf("XV-CP-05 FAILURE: Server accepted HLR7 0-RTT Leg 3 after user revocation on %s!", carrier)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("XV-CP-05 FAILURE: Server hung on revoked HLR7 0-RTT Leg 3 on %s", carrier)
+			}
+			_ = cliSess.Close()
+			select {
+			case <-srvLeg2Err:
+			case <-time.After(2 * time.Second):
+			}
+		})
 	}
 }

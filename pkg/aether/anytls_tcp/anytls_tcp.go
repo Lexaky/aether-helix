@@ -47,9 +47,11 @@ const (
 
 	anytlsSmallBufCap    = 4096
 	anytlsLargeBufCap    = 5 + 32768 + 16384 // 49157B max single AnyTLS frame
-	heartRateBurst       = 4
-	heartRateRefillNs    = int64(50 * time.Millisecond) // TR-16: max 20 heartbeats/sec per stream
-	schemeUpdateMinGapNs = int64(time.Second)           // TR-16: rate-limit ParsePaddingScheme CPU on client
+	heartRateBurst           = 4
+	heartRateRefillNs        = int64(50 * time.Millisecond) // TR-16: max 20 heartbeats/sec per stream
+	schemeUpdateMinGapNs     = int64(time.Second)           // TR-16: rate-limit ParsePaddingScheme CPU on client
+	defaultServerWriteDL     = 15 * time.Second             // R2-NC-13: bounded H2 write deadline prevents zero-window deadlock
+	maxPooledH2Conns         = 16                           // R2-NC-14: allow multiple H2 conns to scale past 250 streams without killing active conns
 )
 
 var (
@@ -104,6 +106,12 @@ type paddedStream struct {
 	w              io.Writer
 	flush          func()
 	closeW         func() error
+	ctrlMu         sync.Mutex
+	rc             *http.ResponseController
+	ctrlClosed     bool
+	writeDeadline  atomic.Int64
+	sessionID      string
+	remoteAddr     net.Addr
 	wMu            sync.Mutex
 	rMu            sync.Mutex
 	readBuf        []byte
@@ -121,6 +129,86 @@ type paddedStream struct {
 	heartLastNs     int64
 	schemeUpdCount  int
 	schemeUpdLastNs int64
+}
+
+// SessionID returns this stream's unique identifier for per-tenant proxy accounting (R2-NC-35).
+func (p *paddedStream) SessionID() string {
+	return p.sessionID
+}
+
+// RemoteAddr returns the remote peer address if available (R2-NC-35).
+func (p *paddedStream) RemoteAddr() net.Addr {
+	return p.remoteAddr
+}
+
+func (p *paddedStream) SetReadDeadline(t time.Time) error {
+	if p.isServer {
+		p.ctrlMu.Lock()
+		defer p.ctrlMu.Unlock()
+		if p.ctrlClosed || p.rc == nil {
+			return io.ErrClosedPipe
+		}
+		err := p.rc.SetReadDeadline(t)
+		if err == http.ErrNotSupported {
+			return nil
+		}
+		return err
+	}
+	if dl, ok := p.r.(interface{ SetReadDeadline(time.Time) error }); ok {
+		return dl.SetReadDeadline(t)
+	}
+	return nil
+}
+
+func (p *paddedStream) SetWriteDeadline(t time.Time) error {
+	if t.IsZero() {
+		p.writeDeadline.Store(0)
+	} else {
+		p.writeDeadline.Store(t.UnixNano())
+	}
+	if p.isServer {
+		p.ctrlMu.Lock()
+		defer p.ctrlMu.Unlock()
+		if p.ctrlClosed || p.rc == nil {
+			return io.ErrClosedPipe
+		}
+		err := p.rc.SetWriteDeadline(t)
+		if err == http.ErrNotSupported {
+			return nil
+		}
+		return err
+	}
+	if dl, ok := p.w.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		return dl.SetWriteDeadline(t)
+	}
+	return nil
+}
+
+func (p *paddedStream) SetDeadline(t time.Time) error {
+	_ = p.SetReadDeadline(t)
+	return p.SetWriteDeadline(t)
+}
+
+func (p *paddedStream) armServerWriteDeadline() error {
+	if !p.isServer {
+		return nil
+	}
+	p.ctrlMu.Lock()
+	defer p.ctrlMu.Unlock()
+	if p.ctrlClosed {
+		return io.ErrClosedPipe
+	}
+	if p.rc != nil {
+		dl := time.Now().Add(defaultServerWriteDL)
+		if wdl := p.writeDeadline.Load(); wdl > 0 {
+			userDL := time.Unix(0, wdl)
+			if userDL.Before(dl) {
+				dl = userDL
+			}
+		}
+		_ = p.rc.SetWriteDeadline(dl)
+	}
+	return nil
 }
 
 func newPaddedStream(r io.ReadCloser, w io.Writer, flush func(), closeW func() error, scheme *PaddingScheme, onSchemeUpdate func(*PaddingScheme)) *paddedStream {
@@ -177,6 +265,9 @@ func (p *paddedStream) writeRawFrameLocked(cmd byte, payload []byte, padLen int,
 		defer pool.Put(bufPtr)
 	}
 	p.encodeFrameInto(frame, cmd, payload, padLen)
+	if err := p.armServerWriteDeadline(); err != nil {
+		return err
+	}
 	if _, err := p.w.Write(frame); err != nil {
 		return err
 	}
@@ -239,6 +330,9 @@ func (p *paddedStream) Write(data []byte) (int, error) {
 			n := 5 + len(fr.payload) + fr.padLen
 			p.encodeFrameInto(buf[off:off+n], fr.cmd, fr.payload, fr.padLen)
 			off += n
+		}
+		if err := p.armServerWriteDeadline(); err != nil {
+			return 0, err
 		}
 		if _, err := p.w.Write(buf); err != nil {
 			return 0, err
@@ -370,7 +464,9 @@ func (p *paddedStream) readLocked(dst []byte, stopOnPong bool) (int, error) {
 			var pb [1]byte
 			_, _ = rand.Read(pb[:])
 			padLen := 16 + int(pb[0]%32)
-			_ = p.writeRawFrame(cmdHeartResponse, nil, padLen)
+			if err := p.writeRawFrame(cmdHeartResponse, nil, padLen); err != nil {
+				return 0, err
+			}
 			continue
 
 		case cmdHeartResponse:
@@ -543,11 +639,15 @@ func (s *Server) verifyAuth(r *http.Request) bool {
 	if s.psk == "" || r.Method != http.MethodPost {
 		return false
 	}
-	// 1. RFC 5705 EKM channel-bound + single-use nonce token (AUD-01 / CODE-P1-04).
+	// 1. RFC 5705 EKM channel-bound + single-use nonce token (AUD-01 / CODE-P1-04 / R2-NC-26 / CR-08).
 	if tokV2 := r.Header.Get(HeaderStreamAuthV2); tokV2 != "" {
 		nonceHex := r.Header.Get(HeaderStreamNonce)
+		// R2-NC-26: Bound token & nonce hex lengths strictly before hex.DecodeString!
+		if r.TLS == nil || len(tokV2) != 32 || len(nonceHex) != 32 {
+			return false
+		}
 		nb, err := hex.DecodeString(nonceHex)
-		if err != nil || len(nb) != 16 || r.TLS == nil {
+		if err != nil || len(nb) != 16 {
 			return false
 		}
 		ekm, err := r.TLS.ExportKeyingMaterial(reality.DefaultEKMLabel, nil, 32)
@@ -561,7 +661,13 @@ func (s *Server) verifyAuth(r *http.Request) bool {
 		if s.rc != nil {
 			var rkey [16]byte
 			copy(rkey[:], nb)
-			if !s.rc.CheckAndAdd(rkey) {
+			scopeKey := "anytls:global"
+			if h, _, herr := net.SplitHostPort(r.RemoteAddr); herr == nil && h != "" {
+				scopeKey = "ip:" + h
+			} else if r.RemoteAddr != "" {
+				scopeKey = "ip:" + r.RemoteAddr
+			}
+			if !s.rc.CheckAndAddScoped(scopeKey, rkey, time.Now().Unix()) {
 				return false
 			}
 		}
@@ -606,14 +712,38 @@ func (s *Server) HandleHTTP(w http.ResponseWriter, r *http.Request, fallback htt
 		s.diagRec.Record(diag.Event{Carrier: "anytls", Kind: "session_ok", Peer: r.RemoteAddr})
 	}
 
+	var sidRaw [8]byte
+	_, _ = rand.Read(sidRaw[:])
 	ps := newPaddedStream(r.Body, w, fl.Flush, nil, activeScheme, nil)
 	ps.isServer = true
+	ps.rc = http.NewResponseController(w)
+	ps.sessionID = "anytls-" + hex.EncodeToString(sidRaw[:])
+	if r.RemoteAddr != "" {
+		if ta, err := net.ResolveTCPAddr("tcp", r.RemoteAddr); err == nil {
+			ps.remoteAddr = ta
+		}
+	}
+	// R2-NC-13: Wire closeW via ResponseController.SetWriteDeadline(time.Unix(1,0)) so Close()
+	// immediately aborts any zero-window blocked H2 Write/Flush BEFORE HandleHTTP's defer wMu fence!
+	ps.closeW = func() error {
+		ps.ctrlMu.Lock()
+		ps.ctrlClosed = true
+		if ps.rc != nil {
+			_ = ps.rc.SetWriteDeadline(time.Unix(1, 0))
+			_ = ps.rc.SetReadDeadline(time.Unix(1, 0))
+		}
+		ps.ctrlMu.Unlock()
+		return nil
+	}
 	defer func() {
 		_ = ps.Close()
 		// Fence in-flight background writers (e.g. conflux txLegLoop) before returning
 		// http.ResponseWriter back to net/http2 handlerDone() (eliminates FlushError race).
 		ps.wMu.Lock()
 		ps.wMu.Unlock()
+		ps.ctrlMu.Lock()
+		ps.rc = nil
+		ps.ctrlMu.Unlock()
 	}()
 
 	// AnyTLS v2: If client advertises v2 and its padding-md5 differs from server's active scheme,
@@ -621,7 +751,9 @@ func (s *Server) HandleHTTP(w http.ResponseWriter, r *http.Request, fallback htt
 	clientVer := r.Header.Get(HeaderAnyTLSVersion)
 	clientMD5 := r.Header.Get(HeaderPaddingMD5)
 	if clientVer == "2" && activeScheme != nil && clientMD5 != activeScheme.MD5Hex() {
-		_ = ps.writeRawFrame(cmdUpdatePaddingScheme, []byte(activeScheme.Raw()), 0)
+		if err := ps.writeRawFrame(cmdUpdatePaddingScheme, []byte(activeScheme.Raw()), 0); err != nil {
+			return
+		}
 	}
 
 	if s.onStream != nil {
@@ -681,6 +813,12 @@ type pinnedCCPool struct {
 	pool *ClientPool
 }
 
+type pooledH2Conn struct {
+	cc      *http2.ClientConn
+	tlsConn net.Conn
+	ekm     []byte
+}
+
 func (cp *pinnedCCPool) GetClientConn(req *http.Request, _ string) (*http2.ClientConn, error) {
 	if slot, ok := req.Context().Value(h2CCContextKey{}).(*pinnedCCSlot); ok && slot != nil {
 		if slot.used.CompareAndSwap(false, true) && slot.cc != nil {
@@ -689,16 +827,20 @@ func (cp *pinnedCCPool) GetClientConn(req *http.Request, _ string) (*http2.Clien
 		return nil, net.ErrClosed
 	}
 	cp.pool.ccMu.Lock()
-	cc := cp.pool.h2CC
-	cp.pool.ccMu.Unlock()
-	if cc != nil && cc.CanTakeNewRequest() {
-		return cc, nil
+	for _, entry := range cp.pool.h2Conns {
+		if entry != nil && entry.cc != nil && entry.cc.CanTakeNewRequest() {
+			cc := entry.cc
+			cp.pool.ccMu.Unlock()
+			return cc, nil
+		}
 	}
+	cp.pool.ccMu.Unlock()
 	return nil, net.ErrClosed
 }
 
 func (cp *pinnedCCPool) MarkDead(cc *http2.ClientConn) {
-	cp.pool.invalidateH2Conn(cc)
+	// R2-NC-14: Detach cc from new stream routing WITHOUT hard-closing tlsConn while active streams drain!
+	cp.pool.detachH2Conn(cc)
 }
 
 type ClientPool struct {
@@ -711,17 +853,15 @@ type ClientPool struct {
 	tr           *http2.Transport
 	activeScheme atomic.Pointer[PaddingScheme]
 
-	// MEM-P0-4 & CODE-P1-04: Actively track every underlying TLS conn, serialize dials via dialMu
-	// (preventing idleManagerLoop + OpenStream double-dial), and keep paired (*http2.ClientConn, EKM)
-	// routed through p.tr.ConnPool + p.tr.RoundTrip so atomicReused=1 releases heap in 0ms!
+	// MEM-P0-4, CODE-P1-04 & R2-NC-14: Actively track every underlying TLS conn, serialize dials via dialMu,
+	// and pool multiple (*http2.ClientConn, EKM) entries so hitting defaultMaxStreams (250) or GOAWAY
+	// opens an additional H2 conn while existing active streams drain gracefully!
 	connMu      sync.Mutex
 	poolClosed  bool
 	activeConns map[net.Conn]struct{}
 	dialMu      sync.Mutex
 	ccMu        sync.Mutex
-	h2CC        *http2.ClientConn
-	h2TLSConn   net.Conn
-	h2EKM       []byte
+	h2Conns     []*pooledH2Conn
 
 	poolCtx    context.Context
 	poolCancel context.CancelFunc
@@ -827,25 +967,50 @@ func (p *ClientPool) dialTrackedTLS(ctx context.Context, network, addr string, c
 	return tc, nil
 }
 
+func (p *ClientPool) pickReadyH2ConnLocked() (*http2.ClientConn, []byte, bool) {
+	w := 0
+	var pickedCC *http2.ClientConn
+	var pickedEKM []byte
+	for _, entry := range p.h2Conns {
+		if entry == nil || entry.cc == nil {
+			continue
+		}
+		st := entry.cc.State()
+		if st.Closed || st.Closing {
+			// Drop closed/GOAWAY conns from routing table while letting in-flight streams drain cleanly!
+			continue
+		}
+		p.h2Conns[w] = entry
+		w++
+		if pickedCC == nil && entry.cc.CanTakeNewRequest() {
+			pickedCC = entry.cc
+			pickedEKM = entry.ekm
+		}
+	}
+	for i := w; i < len(p.h2Conns); i++ {
+		p.h2Conns[i] = nil
+	}
+	p.h2Conns = p.h2Conns[:w]
+	if pickedCC != nil {
+		return pickedCC, pickedEKM, true
+	}
+	return nil, nil, false
+}
+
 func (p *ClientPool) getOrDialH2Conn(ctx context.Context) (*http2.ClientConn, []byte, error) {
 	p.ccMu.Lock()
-	if p.h2CC != nil && p.h2CC.CanTakeNewRequest() {
-		cc := p.h2CC
-		ekm := p.h2EKM
+	if cc, ekm, ok := p.pickReadyH2ConnLocked(); ok {
 		p.ccMu.Unlock()
 		return cc, ekm, nil
 	}
 	p.ccMu.Unlock()
 
-	// Serialize concurrent dials (e.g. idleManagerLoop + OpenStream) so only a single
-	// Reality+ML-KEM TLS + HTTP/2 connection is established per pool!
+	// Serialize concurrent dials so bursts open only the needed additional H2 conn(s)!
 	p.dialMu.Lock()
 	defer p.dialMu.Unlock()
 
 	p.ccMu.Lock()
-	if p.h2CC != nil && p.h2CC.CanTakeNewRequest() {
-		cc := p.h2CC
-		ekm := p.h2EKM
+	if cc, ekm, ok := p.pickReadyH2ConnLocked(); ok {
 		p.ccMu.Unlock()
 		return cc, ekm, nil
 	}
@@ -900,34 +1065,43 @@ func (p *ClientPool) getOrDialH2Conn(ctx context.Context) (*http2.ClientConn, []
 		return nil, nil, net.ErrClosed
 	default:
 	}
-	oldConn := p.h2TLSConn
-	p.h2CC = cc
-	p.h2TLSConn = tlsConn
-	p.h2EKM = ekm
-	p.ccMu.Unlock()
-	if oldConn != nil {
-		_ = oldConn.Close()
+	// R2-NC-14: Append the new H2 conn to the pool instead of hard-closing an existing live conn!
+	// If the table exceeds maxPooledH2Conns, only evict an entry from the slice (never force-closing live streams).
+	if len(p.h2Conns) >= maxPooledH2Conns {
+		copy(p.h2Conns, p.h2Conns[1:])
+		p.h2Conns[len(p.h2Conns)-1] = &pooledH2Conn{cc: cc, tlsConn: tlsConn, ekm: ekm}
+	} else {
+		p.h2Conns = append(p.h2Conns, &pooledH2Conn{cc: cc, tlsConn: tlsConn, ekm: ekm})
 	}
+	p.ccMu.Unlock()
 	return cc, ekm, nil
 }
 
-func (p *ClientPool) invalidateH2Conn(failed *http2.ClientConn) {
-	p.ccMu.Lock()
-	if p.h2CC == failed {
-		oldConn := p.h2TLSConn
-		p.h2CC = nil
-		p.h2TLSConn = nil
-		p.h2EKM = nil
-		p.ccMu.Unlock()
-		if failed != nil {
-			_ = failed.Close()
-		}
-		if oldConn != nil {
-			_ = oldConn.Close()
-		}
+// detachH2Conn removes cc from new-request routing WITHOUT hard-closing its underlying TLS connection
+// while active streams are still draining (R2-NC-14).
+func (p *ClientPool) detachH2Conn(failed *http2.ClientConn) {
+	if failed == nil {
 		return
 	}
+	var closeIfIdle *pooledH2Conn
+	p.ccMu.Lock()
+	for i, entry := range p.h2Conns {
+		if entry != nil && entry.cc == failed {
+			p.h2Conns = append(p.h2Conns[:i], p.h2Conns[i+1:]...)
+			st := failed.State()
+			if st.StreamsActive == 0 {
+				closeIfIdle = entry
+			}
+			break
+		}
+	}
 	p.ccMu.Unlock()
+	if closeIfIdle != nil {
+		_ = closeIfIdle.cc.Close()
+		if closeIfIdle.tlsConn != nil {
+			_ = closeIfIdle.tlsConn.Close()
+		}
+	}
 }
 
 // ActivePaddingScheme returns the pool's current AnyTLS v2 PaddingScheme (updated dynamically via server push).
@@ -1057,17 +1231,19 @@ func (p *ClientPool) Close() {
 		// CloseIdleConnections() alone skips non-idle http2.ClientConns whose RST_STREAM is
 		// still queued, leaking +3 goroutines and 2 TLS sockets per pool forever.
 		p.ccMu.Lock()
-		cc := p.h2CC
-		h2c := p.h2TLSConn
-		p.h2CC = nil
-		p.h2TLSConn = nil
-		p.h2EKM = nil
+		pooled := p.h2Conns
+		p.h2Conns = nil
 		p.ccMu.Unlock()
-		if cc != nil {
-			_ = cc.Close()
-		}
-		if h2c != nil {
-			_ = h2c.Close()
+		for _, entry := range pooled {
+			if entry == nil {
+				continue
+			}
+			if entry.cc != nil {
+				_ = entry.cc.Close()
+			}
+			if entry.tlsConn != nil {
+				_ = entry.tlsConn.Close()
+			}
 		}
 
 		p.connMu.Lock()
@@ -1207,8 +1383,9 @@ func (p *ClientPool) dialFreshStream(ctx context.Context) (*paddedStream, error)
 			cancel()
 			_ = pw.Close()
 			_ = pr.Close()
-			p.invalidateH2Conn(cc)
 			lastErr = err
+			// R2-NC-14: NEVER detach/invalidate a healthy shared H2 conn on per-stream ctx cancel/timeout
+			// or single-stream RST_STREAM (http2.StreamError)!
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
@@ -1216,6 +1393,10 @@ func (p *ClientPool) dialFreshStream(ctx context.Context) (*paddedStream, error)
 			case <-p.stopCh:
 				return nil, net.ErrClosed
 			default:
+			}
+			var streamErr http2.StreamError
+			if !errors.As(err, &streamErr) && !cc.CanTakeNewRequest() {
+				p.detachH2Conn(cc)
 			}
 			continue
 		}

@@ -23,24 +23,27 @@ import (
 // =============================================================================
 
 const (
-	bulkMaxChunkBytes   = 1120 // Keeps total UDP datagram comfortably <= 1220B (no IP fragmentation)
-	bulkMaxWindowPkts   = 256  // Max in-flight packets (~280 KB window)
-	bulkDefaultTargetMB = 50   // Default 50 Mbps target when enabled with <=0
-	bulkMinRTO          = 40 * time.Millisecond
-	bulkMaxRTO          = 1200 * time.Millisecond
-	bulkAckInterval     = 12 * time.Millisecond
-	bulkMaxRxReadyBytes = 2 << 20 // 2 MiB RX buffer backpressure cap (TR-04)
-	bulkMaxRxOOOBytes   = 2 << 20 // 2 MiB out-of-order RX cap (TR-04)
-	bulkDefaultMaxRetx  = 15      // Max RTO retransmissions before closing dead stream (TR-04)
-	bulkDefaultIdleTO   = 60 * time.Second
+	bulkMaxChunkBytes      = 1120 // Keeps total UDP datagram comfortably <= 1220B (no IP fragmentation)
+	bulkMaxWindowPkts      = 256  // Max in-flight packets (~280 KB window)
+	bulkDefaultTargetMB    = 50   // Default 50 Mbps target when enabled with <=0
+	bulkMinRTO             = 40 * time.Millisecond
+	bulkMaxRTO             = 1200 * time.Millisecond
+	bulkAckInterval        = 12 * time.Millisecond
+	bulkMaxRxReadyBytes    = 2 << 20 // 2 MiB RX buffer backpressure cap (TR-04)
+	bulkMaxRxOOOBytes      = 2 << 20 // 2 MiB out-of-order RX cap (TR-04)
+	bulkDefaultMaxRetx     = 15      // Max RTO retransmissions before closing dead stream (TR-04)
+	bulkDefaultIdleTO      = 60 * time.Second
+	bulkMaxFastRetxPerTick = 8             // R2-NC-09: cap fast-retransmit bursts per ACK/wake
+	ackFlagZeroWindow      = uint16(0x8000) // R2-NC-09: explicit RX zero-window backpressure flag in ACK
 )
 
 type bulkTxSlot struct {
-	seq      uint32
-	data     []byte
-	sentAt   time.Time
-	retries  int
-	oooHints int
+	seq             uint32
+	data            []byte
+	sentAt          time.Time
+	retries         int
+	oooHints        int
+	fastRetxPending bool
 }
 
 // RateController maps per-ACK CCState telemetry into safety-shielded pacing and FEC controls.
@@ -81,20 +84,23 @@ type BulkStream struct {
 	lastActNs     atomic.Int64
 
 	// TX state
-	txMu          sync.Mutex
-	txCond        *sync.Cond
-	writeDeadline atomic.Int64 // unix nanos, 0 = none
-	writeTimer    *time.Timer
-	nextTxSeq     uint32 // starts at 1
-	txBase        uint32 // oldest unacked seq
-	unacked       map[uint32]*bulkTxSlot
-	lossPermille  atomic.Int32 // 0..350 (0%..35% clamped loss telemetry)
-	srttUs        atomic.Int64 // smoothed RTT in microseconds
-	minRTTUs      atomic.Int64 // windowed minimum RTT in microseconds (10s BBR-style handover window)
-	minRTTAtUnix  atomic.Int64 // unix seconds when minRTTUs was last refreshed
-	rlPacingMilli atomic.Int64 // Olympus RL-CC pacing multiplier * 1000 (default 1000)
-	rlccActive    atomic.Bool  // true once Olympus RL-CC has stepped on live ACK telemetry
-	paceNextNs    int64
+	txMu           sync.Mutex
+	txCond         *sync.Cond
+	writeDeadline  atomic.Int64 // unix nanos, 0 = none
+	writeTimer     *time.Timer
+	nextTxSeq      uint32 // starts at 1
+	txBase         uint32 // oldest unacked seq
+	unacked        map[uint32]*bulkTxSlot
+	lossPermille   atomic.Int32 // 0..350 (0%..35% clamped loss telemetry)
+	peerZeroWin    atomic.Bool  // R2-NC-09: peer signaled RX buffer saturation
+	peerZeroWinNs  atomic.Int64 // unix nanos of last zero-window ACK
+	srttUs         atomic.Int64 // smoothed RTT in microseconds
+	minRTTUs       atomic.Int64 // windowed minimum RTT in microseconds (10s BBR-style handover window)
+	minRTTAtUnix   atomic.Int64 // unix seconds when minRTTUs was last refreshed
+	rlPacingMilli  atomic.Int64 // Olympus RL-CC pacing multiplier * 1000 (default 1000)
+	rlccActive     atomic.Bool  // true once Olympus RL-CC has stepped on live ACK telemetry
+	paceNextNs     int64
+	retxWakeCh     chan struct{} // R2-NC-09: wakes maintenanceLoop for capped fast-retransmits off readLoop
 
 	// RX state
 	rxMu         sync.Mutex
@@ -149,9 +155,9 @@ func NewBulkStream(flowID uint32, cfg BulkConfig, sendRaw func(pktType byte, flo
 		enableFEC:     cfg.EnableFEC,
 		disableSWRLNC: cfg.DisableSWRLNC,
 		fecEnc:        newFECEncoder(6),
-		fecDec:        newFECDecoder(256),
+		fecDec:        newFECDecoderWithMax(256, bulkMaxChunkBytes),
 		hybridFEC:     NewHybridFECController(),
-		rlncDec:       NewSWRLNCDecoder(256),
+		rlncDec:       NewSWRLNCDecoderWithMax(256, bulkMaxChunkBytes),
 		maxRetries:    maxRetx,
 		idleTimeout:   idleTO,
 		maxRxBytes:    maxRx,
@@ -159,6 +165,7 @@ func NewBulkStream(flowID uint32, cfg BulkConfig, sendRaw func(pktType byte, flo
 		nextTxSeq:     1,
 		txBase:        1,
 		unacked:       make(map[uint32]*bulkTxSlot, 128),
+		retxWakeCh:    make(chan struct{}, 1),
 		rxNext:        1,
 		rxOOO:         make(map[uint32][]byte, 128),
 		closed:        make(chan struct{}),
@@ -339,7 +346,7 @@ func (b *BulkStream) Write(p []byte) (int, error) {
 		chunk := make([]byte, end-written)
 		copy(chunk, p[written:end])
 
-		// Wait if TX window is full.
+		// Wait if TX window is full before pacing.
 		b.txMu.Lock()
 		for len(b.unacked) >= bulkMaxWindowPkts {
 			select {
@@ -354,6 +361,38 @@ func (b *BulkStream) Write(p []byte) (int, error) {
 			}
 			b.txCond.Wait()
 		}
+		b.txMu.Unlock()
+
+		// R2-NC-09: Enforce paceWait and write deadline BEFORE allocating seq & inserting into b.unacked,
+		// so a timed-out/canceled Write NEVER leaves unwritten bytes for maintenanceLoop to transmit!
+		if err := b.paceWait(len(chunk) + wireHeaderLen + aeadTagLen); err != nil {
+			return written, err
+		}
+
+		b.txMu.Lock()
+		for len(b.unacked) >= bulkMaxWindowPkts {
+			select {
+			case <-b.closed:
+				b.txMu.Unlock()
+				return written, io.ErrClosedPipe
+			default:
+			}
+			if dl := b.writeDeadline.Load(); dl > 0 && time.Now().UnixNano() >= dl {
+				b.txMu.Unlock()
+				return written, os.ErrDeadlineExceeded
+			}
+			b.txCond.Wait()
+		}
+		select {
+		case <-b.closed:
+			b.txMu.Unlock()
+			return written, io.ErrClosedPipe
+		default:
+		}
+		if dl := b.writeDeadline.Load(); dl > 0 && time.Now().UnixNano() >= dl {
+			b.txMu.Unlock()
+			return written, os.ErrDeadlineExceeded
+		}
 		seq := b.nextTxSeq
 		b.nextTxSeq++
 		slot := &bulkTxSlot{
@@ -365,9 +404,6 @@ func (b *BulkStream) Write(p []byte) (int, error) {
 		b.txMu.Unlock()
 		b.lastActNs.Store(time.Now().UnixNano())
 
-		if err := b.paceWait(len(chunk) + wireHeaderLen + aeadTagLen); err != nil {
-			return written, err
-		}
 		if err := b.sendRaw(pktBulkData, b.flowID, seq, chunk); err != nil {
 			return written, err
 		}
@@ -574,7 +610,7 @@ func (b *BulkStream) onDataPacket(seq uint32, data []byte) {
 			b.onDataPacket(rp.Seq, rp.Data)
 		}
 		return
-	} else if b.rxReady.Len() < b.maxRxBytes && len(b.rxOOO) < bulkMaxWindowPkts*2 && b.rxOOOBytes+len(data) <= bulkMaxRxOOOBytes {
+	} else if !b.rxBackpressuredLocked() && len(b.rxOOO) < bulkMaxWindowPkts*2 && b.rxOOOBytes+len(data) <= bulkMaxRxOOOBytes {
 		if _, dup := b.rxOOO[seq]; !dup {
 			cp := make([]byte, len(data))
 			copy(cp, data)
@@ -589,13 +625,24 @@ func (b *BulkStream) onDataPacket(seq uint32, data []byte) {
 	}
 }
 
+func (b *BulkStream) rxBackpressuredLocked() bool {
+	if _, nextHeld := b.rxOOO[b.rxNext]; nextHeld {
+		return true
+	}
+	if b.maxRxBytes >= bulkMaxChunkBytes {
+		return b.rxReady.Len()+bulkMaxChunkBytes > b.maxRxBytes
+	}
+	return b.rxReady.Len() >= b.maxRxBytes
+}
+
 func (b *BulkStream) buildAckPayload() []byte {
 	b.rxMu.Lock()
 	cumAck := b.rxNext - 1
 	var sack uint64
-	// TR-04: Only advertise SACK headroom when rxReady still has buffer capacity;
-	// when rxReady is saturated, freeze both cumAck and SACK so sender window stalls cleanly.
-	if b.rxReady.Len() < b.maxRxBytes {
+	stalled := b.rxBackpressuredLocked()
+	// TR-04 + R2-NC-09: Only advertise SACK headroom when rxReady can accept another full chunk
+	// (rxReady.Len()+bulkMaxChunkBytes <= maxRxBytes) and rxNext is not stalled on backpressure.
+	if !stalled {
 		for bit := uint32(0); bit < 64; bit++ {
 			if _, ok := b.rxOOO[b.rxNext+1+bit]; ok {
 				sack |= uint64(1) << bit
@@ -614,6 +661,9 @@ func (b *BulkStream) buildAckPayload() []byte {
 		}
 		lossPM = uint16(pm)
 	}
+	if stalled {
+		lossPM |= ackFlagZeroWindow
+	}
 
 	var buf [14]byte
 	binary.BigEndian.PutUint32(buf[0:4], cumAck)
@@ -626,14 +676,25 @@ func (b *BulkStream) onAckPacket(payload []byte) {
 	if len(payload) < 14 {
 		return
 	}
-	b.lastActNs.Store(time.Now().UnixNano())
+	now := time.Now()
+	b.lastActNs.Store(now.UnixNano())
 	cumAck := binary.BigEndian.Uint32(payload[0:4])
 	sack := binary.BigEndian.Uint64(payload[4:12])
-	lossPM := int32(binary.BigEndian.Uint16(payload[12:14]))
+	rawLoss := binary.BigEndian.Uint16(payload[12:14])
+	zeroWin := (rawLoss & ackFlagZeroWindow) != 0
+	lossPM := int32(rawLoss &^ ackFlagZeroWindow)
+	if lossPM > 350 {
+		lossPM = 350
+	}
 	b.lossPermille.Store(lossPM)
+	if zeroWin {
+		b.peerZeroWin.Store(true)
+		b.peerZeroWinNs.Store(now.UnixNano())
+	} else {
+		b.peerZeroWin.Store(false)
+	}
 
-	now := time.Now()
-	var fastRetx []*bulkTxSlot
+	fastRetxQueued := 0
 
 	b.txMu.Lock()
 	for seq, slot := range b.unacked {
@@ -672,8 +733,9 @@ func (b *BulkStream) onAckPacket(payload []byte) {
 	if cumAck+1 > b.txBase {
 		b.txBase = cumAck + 1
 	}
-	// Fast retransmit any hole strictly below highest SACKed packet after 2 OOO hints.
-	if sack != 0 {
+	// R2-NC-09: Queue capped fast-retransmits (<= bulkMaxFastRetxPerTick) for maintenanceLoop
+	// instead of synchronously blasting up to 64 unpaced packets inside shared Server.readLoop()!
+	if sack != 0 && !zeroWin {
 		highestBit := uint32(0)
 		for bit := uint32(0); bit < 64; bit++ {
 			if (sack & (uint64(1) << bit)) != 0 {
@@ -682,13 +744,14 @@ func (b *BulkStream) onAckPacket(payload []byte) {
 		}
 		highestSack := cumAck + 2 + highestBit
 		for seq, slot := range b.unacked {
-			if seq < highestSack {
+			if seq < highestSack && !slot.fastRetxPending {
 				slot.oooHints++
 				if slot.oooHints >= 2 && now.Sub(slot.sentAt) >= 15*time.Millisecond {
-					slot.sentAt = now
-					slot.retries++
 					slot.oooHints = 0
-					fastRetx = append(fastRetx, slot)
+					if fastRetxQueued < bulkMaxFastRetxPerTick {
+						slot.fastRetxPending = true
+						fastRetxQueued++
+					}
 				}
 			}
 		}
@@ -696,16 +759,23 @@ func (b *BulkStream) onAckPacket(payload []byte) {
 	b.txCond.Broadcast()
 	b.txMu.Unlock()
 
+	if fastRetxQueued > 0 {
+		select {
+		case b.retxWakeCh <- struct{}{}:
+		default:
+		}
+	}
+
 	// Update Olympus RL-CC & Hybrid Block/SW-RLNC controller from ACK telemetry.
 	lossRate := float64(lossPM) / 1000.0
-	bursty := len(fastRetx) >= 2
+	bursty := fastRetxQueued >= 2
 	var rlFec float64
 	var rlWin int
 	if b.rlcc != nil {
 		burstScore := 0.0
 		if bursty {
 			burstScore = 1.0
-		} else if len(fastRetx) == 1 {
+		} else if fastRetxQueued == 1 {
 			burstScore = 0.5
 		}
 		var fecOH float64
@@ -732,8 +802,29 @@ func (b *BulkStream) onAckPacket(payload []byte) {
 		b.hybridFEC.AdvanceAck(cumAck)
 		b.hybridFEC.UpdateChannel(lossRate, bursty, rlFec, rlWin)
 	}
+}
 
-	for _, slot := range fastRetx {
+func (b *BulkStream) drainFastRetx(now time.Time) {
+	var fastDue []*bulkTxSlot
+	b.txMu.Lock()
+	for _, slot := range b.unacked {
+		if slot.fastRetxPending {
+			slot.fastRetxPending = false
+			if slot.retries < b.maxRetries {
+				slot.sentAt = now
+				slot.retries++
+				fastDue = append(fastDue, slot)
+				if len(fastDue) >= bulkMaxFastRetxPerTick {
+					break
+				}
+			}
+		}
+	}
+	b.txMu.Unlock()
+	for _, slot := range fastDue {
+		if err := b.paceWait(len(slot.data) + wireHeaderLen + aeadTagLen); err != nil {
+			return
+		}
 		_ = b.sendRaw(pktBulkData, b.flowID, slot.seq, slot.data)
 		b.PktsRetx.Add(1)
 	}
@@ -746,6 +837,8 @@ func (b *BulkStream) maintenanceLoop() {
 		select {
 		case <-b.closed:
 			return
+		case <-b.retxWakeCh:
+			b.drainFastRetx(time.Now())
 		case <-t.C:
 			now := time.Now()
 			// TR-04: Close idle streams so zombie BulkStreams cannot pin slots forever.
@@ -756,26 +849,46 @@ func (b *BulkStream) maintenanceLoop() {
 			if b.ackDirty.Swap(false) {
 				_ = b.sendRaw(pktBulkACK, b.flowID, 0, b.buildAckPayload())
 			}
-			rto := time.Duration(b.srttUs.Load()*3/2) * time.Microsecond
-			if rto < bulkMinRTO {
-				rto = bulkMinRTO
+			b.drainFastRetx(now)
+
+			// Expire stale peerZeroWin if peer stops acknowledging past 3*bulkMaxRTO.
+			zeroWinActive := b.peerZeroWin.Load()
+			if zeroWinActive && now.UnixNano()-b.peerZeroWinNs.Load() > int64(3*bulkMaxRTO) {
+				b.peerZeroWin.Store(false)
+				zeroWinActive = false
 			}
-			if rto > bulkMaxRTO {
-				rto = bulkMaxRTO
+
+			baseRTO := time.Duration(b.srttUs.Load()*3/2) * time.Microsecond
+			if baseRTO < bulkMinRTO {
+				baseRTO = bulkMinRTO
+			}
+			if baseRTO > bulkMaxRTO {
+				baseRTO = bulkMaxRTO
 			}
 			var due []*bulkTxSlot
 			maxRetxExceeded := false
 			b.txMu.Lock()
 			for _, slot := range b.unacked {
-				if now.Sub(slot.sentAt) >= rto {
-					if slot.retries >= b.maxRetries {
+				// R2-NC-09: Exponential RTO backoff capped at bulkMaxRTO.
+				shift := slot.retries
+				if shift > 4 {
+					shift = 4
+				}
+				slotRTO := baseRTO << shift
+				if slotRTO > bulkMaxRTO {
+					slotRTO = bulkMaxRTO
+				}
+				if now.Sub(slot.sentAt) >= slotRTO {
+					if !zeroWinActive && slot.retries >= b.maxRetries {
 						maxRetxExceeded = true
 						break
 					}
 					slot.sentAt = now
-					slot.retries++
+					if !zeroWinActive {
+						slot.retries++
+					}
 					due = append(due, slot)
-					if len(due) >= 16 {
+					if len(due) >= bulkMaxFastRetxPerTick || (zeroWinActive && len(due) >= 1) {
 						break
 					}
 				}

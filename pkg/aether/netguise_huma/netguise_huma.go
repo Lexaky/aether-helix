@@ -14,6 +14,7 @@ import (
 	mrand "math/rand"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -249,60 +250,92 @@ type ServerOptions struct {
 
 type serverSess struct {
 	id           string
-	pipeW        *io.PipeWriter
-	upCh         chan []byte
-	upChBytes    atomic.Int64 // TR-12: tracks queued bytes in upCh
-	upDone       chan struct{}
 	closeOnce    sync.Once
+	closedAtNano atomic.Int64 // R2-NC-22: timestamp when closed for bounded drain eviction
+
+	// R2-NC-15 + R2-NC-22: Strictly ordered in-memory FIFO protected by inMu with exact atomic
+	// byte accounting across pending + ready (zero goroutine blocking, zero bypass, zero OOO race!).
 	inMu         sync.Mutex
+	inCond       *sync.Cond
 	nextSeq      uint32
 	pending      map[uint32][]byte
-	pendingBytes int // TR-12: tracks buffered bytes in pending map
+	pendingBytes int
+	ready        [][]byte
+	readyOff     int
+	readyBytes   int
+	upClosed     bool
 	maxPending   int
 	maxUpBuf     int
-	downMu       sync.Mutex
-	downCond     *sync.Cond
-	downBuf      []byte
-	maxDownBuf   int
-	closed       bool
-	lastAtNano   atomic.Int64 // AUD-19: lock-free atomic timestamp (fixes inMu vs s.mu race!)
+	readDeadline atomic.Int64
+	readTimer    *time.Timer
+
+	downMu        sync.Mutex
+	downCond      *sync.Cond
+	downBuf       []byte
+	maxDownBuf    int
+	closed        bool
+	writeDeadline atomic.Int64
+	writeTimer    *time.Timer
+	lastAtNano    atomic.Int64 // AUD-19: lock-free atomic timestamp (fixes inMu vs s.mu race!)
+}
+
+func newServerSess(id string, maxPending, maxUpBuf, maxDownBuf int) *serverSess {
+	if maxPending <= 0 {
+		maxPending = defaultMaxPendingPackets
+	}
+	if maxUpBuf <= 0 {
+		maxUpBuf = defaultMaxUpBufBytes
+	}
+	if maxDownBuf <= 0 {
+		maxDownBuf = defaultMaxDownBufBytes
+	}
+	ss := &serverSess{
+		id:         id,
+		pending:    make(map[uint32][]byte),
+		maxPending: maxPending,
+		maxUpBuf:   maxUpBuf,
+		maxDownBuf: maxDownBuf,
+	}
+	ss.inCond = sync.NewCond(&ss.inMu)
+	ss.downCond = sync.NewCond(&ss.downMu)
+	ss.touch()
+	return ss
 }
 
 func (s *serverSess) touch() {
+	if s.closedAtNano.Load() > 0 {
+		return
+	}
 	s.lastAtNano.Store(time.Now().UnixNano())
 }
 
 func (s *serverSess) closeUp() {
 	s.closeOnce.Do(func() {
-		close(s.upDone)
-		_ = s.pipeW.Close()
+		s.closedAtNano.Store(time.Now().UnixNano())
+		s.inMu.Lock()
+		s.upClosed = true
+		s.pending = nil
+		s.pendingBytes = 0
+		if s.readTimer != nil {
+			s.readTimer.Stop()
+			s.readTimer = nil
+		}
+		if s.inCond != nil {
+			s.inCond.Broadcast()
+		}
+		s.inMu.Unlock()
+
 		s.downMu.Lock()
 		s.closed = true
+		if s.writeTimer != nil {
+			s.writeTimer.Stop()
+			s.writeTimer = nil
+		}
 		if s.downCond != nil {
 			s.downCond.Broadcast()
 		}
 		s.downMu.Unlock()
 	})
-}
-
-func (s *serverSess) startUplinkWriter() {
-	go func() {
-		defer s.closeUp()
-		for {
-			select {
-			case <-s.upDone:
-				return
-			case b := <-s.upCh:
-				s.upChBytes.Add(-int64(len(b)))
-				if len(b) == 0 {
-					continue
-				}
-				if _, err := s.pipeW.Write(b); err != nil {
-					return
-				}
-			}
-		}
-	}()
 }
 
 func (s *serverSess) pushUp(seq uint32, data []byte) {
@@ -313,31 +346,39 @@ func (s *serverSess) pushUpContext(ctx context.Context, seq uint32, data []byte)
 	if len(data) == 0 || len(data) > maxCookieUpPayloadLen {
 		return false
 	}
-	s.inMu.Lock()
-	if seq < s.nextSeq {
-		s.inMu.Unlock()
+	if ctx != nil && ctx.Err() != nil {
 		return false
 	}
-	// AUD-19 + TR-12: Strict count AND total byte caps across pending + upCh (prevents 17.4 GiB OOM DoS).
+	s.inMu.Lock()
+	defer s.inMu.Unlock()
+	// R2-NC-22: Reject all writes after session close!
+	if s.upClosed {
+		return false
+	}
+	if seq < s.nextSeq {
+		return false
+	}
+	// AUD-19 + TR-12 + R2-NC-15: Strict count AND exact atomic total byte cap across pending + ready!
 	if seq >= s.nextSeq+uint32(s.maxPending) || len(s.pending) >= s.maxPending {
-		s.inMu.Unlock()
 		return false
 	}
 	if _, dup := s.pending[seq]; dup {
-		s.inMu.Unlock()
 		return false
 	}
 	maxUp := s.maxUpBuf
 	if maxUp <= 0 {
 		maxUp = defaultMaxUpBufBytes
 	}
-	if int64(s.pendingBytes)+s.upChBytes.Load()+int64(len(data)) > int64(maxUp) {
-		s.inMu.Unlock()
+	if s.pendingBytes+s.readyBytes+len(data) > maxUp {
 		return false
+	}
+	if s.pending == nil {
+		s.pending = make(map[uint32][]byte)
 	}
 	s.pending[seq] = data
 	s.pendingBytes += len(data)
-	var ordered [][]byte
+
+	advanced := false
 	for {
 		ch, ok := s.pending[s.nextSeq]
 		if !ok {
@@ -350,43 +391,126 @@ func (s *serverSess) pushUpContext(ctx context.Context, seq uint32, data []byte)
 		}
 		s.nextSeq++
 		if len(ch) > 0 {
-			ordered = append(ordered, ch)
+			s.ready = append(s.ready, ch)
+			s.readyBytes += len(ch)
+			advanced = true
 		}
 	}
-	s.inMu.Unlock()
-
-	if len(ordered) == 0 {
-		// Buffered out-of-order within strict bounds; count as active progress.
-		s.touch()
-		return true
+	if advanced && s.inCond != nil {
+		s.inCond.Broadcast()
 	}
-
-	var ctxDone <-chan struct{}
-	if ctx != nil {
-		ctxDone = ctx.Done()
-	}
-	for _, ch := range ordered {
-		s.upChBytes.Add(int64(len(ch)))
-		select {
-		case s.upCh <- ch:
-			s.touch()
-		case <-ctxDone:
-			s.upChBytes.Add(-int64(len(ch)))
-			return false
-		case <-s.upDone:
-			s.upChBytes.Add(-int64(len(ch)))
-			return false
-		}
-	}
+	s.touch()
 	return true
 }
 
 type srvStream struct {
-	r    *io.PipeReader
-	sess *serverSess
+	sess       *serverSess
+	remoteAddr net.Addr
 }
 
-func (s *srvStream) Read(p []byte) (int, error) { return s.r.Read(p) }
+func (s *srvStream) SessionID() string {
+	return "huma-" + s.sess.id
+}
+
+func (s *srvStream) RemoteAddr() net.Addr {
+	return s.remoteAddr
+}
+
+func (s *srvStream) SetReadDeadline(t time.Time) error {
+	s.sess.inMu.Lock()
+	if s.sess.readTimer != nil {
+		s.sess.readTimer.Stop()
+		s.sess.readTimer = nil
+	}
+	if t.IsZero() {
+		s.sess.readDeadline.Store(0)
+	} else {
+		s.sess.readDeadline.Store(t.UnixNano())
+		d := time.Until(t)
+		if d <= 0 {
+			if s.sess.inCond != nil {
+				s.sess.inCond.Broadcast()
+			}
+		} else {
+			s.sess.readTimer = time.AfterFunc(d, func() {
+				s.sess.inMu.Lock()
+				if s.sess.inCond != nil {
+					s.sess.inCond.Broadcast()
+				}
+				s.sess.inMu.Unlock()
+			})
+		}
+	}
+	s.sess.inMu.Unlock()
+	return nil
+}
+
+func (s *srvStream) SetWriteDeadline(t time.Time) error {
+	s.sess.downMu.Lock()
+	if s.sess.writeTimer != nil {
+		s.sess.writeTimer.Stop()
+		s.sess.writeTimer = nil
+	}
+	if t.IsZero() {
+		s.sess.writeDeadline.Store(0)
+	} else {
+		s.sess.writeDeadline.Store(t.UnixNano())
+		d := time.Until(t)
+		if d <= 0 {
+			if s.sess.downCond != nil {
+				s.sess.downCond.Broadcast()
+			}
+		} else {
+			s.sess.writeTimer = time.AfterFunc(d, func() {
+				s.sess.downMu.Lock()
+				if s.sess.downCond != nil {
+					s.sess.downCond.Broadcast()
+				}
+				s.sess.downMu.Unlock()
+			})
+		}
+	}
+	s.sess.downMu.Unlock()
+	return nil
+}
+
+func (s *srvStream) SetDeadline(t time.Time) error {
+	_ = s.SetReadDeadline(t)
+	return s.SetWriteDeadline(t)
+}
+
+func (s *srvStream) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	s.sess.inMu.Lock()
+	defer s.sess.inMu.Unlock()
+	for len(s.sess.ready) == 0 {
+		if dl := s.sess.readDeadline.Load(); dl > 0 && time.Now().UnixNano() >= dl {
+			return 0, os.ErrDeadlineExceeded
+		}
+		if s.sess.upClosed {
+			return 0, io.EOF
+		}
+		s.sess.inCond.Wait()
+	}
+	head := s.sess.ready[0]
+	n := copy(p, head[s.sess.readyOff:])
+	s.sess.readyOff += n
+	s.sess.readyBytes -= n
+	if s.sess.readyBytes < 0 {
+		s.sess.readyBytes = 0
+	}
+	if s.sess.readyOff >= len(head) {
+		s.sess.ready[0] = nil
+		s.sess.ready = s.sess.ready[1:]
+		s.sess.readyOff = 0
+		if len(s.sess.ready) == 0 && cap(s.sess.ready) > 64 {
+			s.sess.ready = nil
+		}
+	}
+	return n, nil
+}
 
 // Write appends downlink data subject to strict MaxDownBufBytes backpressure (AUD-19).
 func (s *srvStream) Write(p []byte) (int, error) {
@@ -398,6 +522,9 @@ func (s *srvStream) Write(p []byte) (int, error) {
 	written := 0
 	for len(p) > 0 {
 		for !s.sess.closed && len(s.sess.downBuf) >= s.sess.maxDownBuf {
+			if dl := s.sess.writeDeadline.Load(); dl > 0 && time.Now().UnixNano() >= dl {
+				return written, os.ErrDeadlineExceeded
+			}
 			s.sess.downCond.Wait()
 		}
 		if s.sess.closed {
@@ -417,7 +544,7 @@ func (s *srvStream) Write(p []byte) (int, error) {
 
 func (s *srvStream) Close() error {
 	s.sess.closeUp()
-	return s.r.Close()
+	return nil
 }
 
 type Server struct {
@@ -522,10 +649,13 @@ func (s *Server) gcLoop() {
 		case <-s.stopCh:
 			return
 		case <-t.C:
-			cutoff := time.Now().Add(-s.idleTimeout).UnixNano()
+			nowNs := time.Now().UnixNano()
+			cutoff := nowNs - int64(s.idleTimeout)
+			closedCutoff := nowNs - int64(5*time.Second)
 			s.mu.Lock()
 			for k, sess := range s.sessions {
-				if sess.lastAtNano.Load() < cutoff {
+				closedAt := sess.closedAtNano.Load()
+				if sess.lastAtNano.Load() < cutoff || (closedAt > 0 && closedAt < closedCutoff) {
 					sess.closeUp()
 					delete(s.sessions, k)
 				}
@@ -536,6 +666,10 @@ func (s *Server) gcLoop() {
 }
 
 func (s *Server) getOrCreate(sid string) *serverSess {
+	return s.getOrCreateWithRemote(sid, "")
+}
+
+func (s *Server) getOrCreateWithRemote(sid string, remoteAddr string) *serverSess {
 	// TR-12 / CR-15: Fail closed when onStream is nil — NEVER fall back to unguarded common.HandleTunnelStream!
 	if s.onStream == nil {
 		return nil
@@ -551,28 +685,34 @@ func (s *Server) getOrCreate(sid string) *serverSess {
 		return sess
 	}
 	if len(s.sessions) >= s.maxSessions {
-		return nil // AUD-19: strict session cap prevents OOM DoS
+		// R2-NC-22: Reclaim closed/expired sessions before rejecting at MaxSessions.
+		nowNs := time.Now().UnixNano()
+		closedCutoff := nowNs - int64(5*time.Second)
+		cutoff := nowNs - int64(s.idleTimeout)
+		for k, existing := range s.sessions {
+			closedAt := existing.closedAtNano.Load()
+			if existing.lastAtNano.Load() < cutoff || (closedAt > 0 && closedAt < closedCutoff) {
+				existing.closeUp()
+				delete(s.sessions, k)
+			}
+		}
+		if len(s.sessions) >= s.maxSessions {
+			return nil // AUD-19: strict session cap prevents OOM DoS
+		}
 	}
-	pr, pw := io.Pipe()
-	sess := &serverSess{
-		id:         sid,
-		pipeW:      pw,
-		upCh:       make(chan []byte, 256),
-		upDone:     make(chan struct{}),
-		pending:    make(map[uint32][]byte),
-		maxPending: s.maxPending,
-		maxUpBuf:   s.maxUpBuf,
-		maxDownBuf: s.maxDownBuf,
-	}
-	sess.downCond = sync.NewCond(&sess.downMu)
-	sess.touch()
-	sess.startUplinkWriter()
+	sess := newServerSess(sid, s.maxPending, s.maxUpBuf, s.maxDownBuf)
 	s.sessions[sid] = sess
 	if s.diagRec != nil {
 		s.diagRec.Record(diag.Event{Carrier: "huma", Kind: "session_ok", SessionID: sid[:8]})
 	}
+	var ra net.Addr
+	if remoteAddr != "" {
+		if ta, err := net.ResolveTCPAddr("tcp", remoteAddr); err == nil {
+			ra = ta
+		}
+	}
 	go func() {
-		st := &srvStream{r: pr, sess: sess}
+		st := &srvStream{sess: sess, remoteAddr: ra}
 		s.onStream(st)
 		_ = st.Close()
 	}()
@@ -654,11 +794,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Strictly AFTER s.c2sAEAD.Open and timestamp validation succeed: check single-use nonce in ReplayCache!
+	// Strictly AFTER s.c2sAEAD.Open and timestamp validation succeed: check scoped timestamped ReplayCache (CR-08)!
 	nonceDigest := blake3.Sum256(raw[:xchachaNonceSize])
 	var replayKey [16]byte
 	copy(replayKey[:], nonceDigest[:16])
-	if !s.rc.CheckAndAdd(replayKey) {
+	scopeKey := "s:" + sid
+	if h, _, herr := net.SplitHostPort(r.RemoteAddr); herr == nil && h != "" {
+		scopeKey = "ip:" + h
+	} else if r.RemoteAddr != "" {
+		scopeKey = "ip:" + r.RemoteAddr
+	}
+	if !s.rc.CheckAndAddScoped(scopeKey, replayKey, ts) {
 		if s.diagRec != nil {
 			s.diagRec.IncExtra("huma", "replay_blocked", 1)
 			s.diagRec.Record(diag.Event{Level: "warn", Carrier: "huma", Kind: "replay_rejected", Peer: r.RemoteAddr, ErrClass: "replay_rejected"})
@@ -678,7 +824,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sess := s.getOrCreate(sid)
+	sess := s.getOrCreateWithRemote(sid, r.RemoteAddr)
 	if sess == nil {
 		s.serveCover(w, r.URL.Path)
 		return
@@ -689,8 +835,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-	} else {
-		// Poll request keeps active session alive only when request wasn't blocked in pushUp.
+	} else if sess.closedAtNano.Load() == 0 {
+		// R2-NC-22: Only refresh lastAtNano on polls for non-closed sessions so closed zombies expire cleanly!
 		sess.touch()
 	}
 
@@ -721,6 +867,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		eofFlag = 1
 	}
 	sess.downMu.Unlock()
+	// R2-NC-22: Remove closed session from s.sessions immediately once final eofFlag==1 is emitted!
+	if eofFlag == 1 {
+		s.mu.Lock()
+		if cur, ok := s.sessions[sid]; ok && cur == sess {
+			delete(s.sessions, sid)
+		}
+		s.mu.Unlock()
+	}
 
 	nonce := make([]byte, xchachaNonceSize)
 	_, _ = rand.Read(nonce)
@@ -758,18 +912,32 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func ListenAndServe(addr string, cert tls.Certificate, psk string, onStream func(io.ReadWriteCloser)) (*http.Server, error) {
 	humaSrv := NewServer(psk, onStream)
-	srv := &http.Server{Handler: humaSrv}
+	// R2-NC-27: Enforce HTTP timeouts, header bounds, TLS 1.3 minimum, and gcLoop cleanup on both Shutdown & Close.
+	srv := &http.Server{
+		Handler:           humaSrv,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       90 * time.Second,
+		MaxHeaderBytes:    64 << 10,
+	}
 	srv.RegisterOnShutdown(func() { _ = humaSrv.Close() })
-	_ = http2.ConfigureServer(srv, &http2.Server{})
+	_ = http2.ConfigureServer(srv, &http2.Server{
+		IdleTimeout:     90 * time.Second,
+		ReadIdleTimeout: 45 * time.Second,
+		PingTimeout:     15 * time.Second,
+	})
 	ln, err := tls.Listen("tcp", addr, &tls.Config{
 		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS13,
 		NextProtos:   []string{"h2", "http/1.1"},
 	})
 	if err != nil {
 		_ = humaSrv.Close()
 		return nil, err
 	}
-	go func() { _ = srv.Serve(ln) }()
+	go func() {
+		_ = srv.Serve(ln)
+		_ = humaSrv.Close()
+	}()
 	return srv, nil
 }
 

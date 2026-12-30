@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"lukechampine.com/blake3"
@@ -35,8 +36,9 @@ const (
 	HeaderAuthToken  = "X-Aether-WT-Auth"
 	HeaderTimestamp  = "X-Aether-WT-TS"
 	HeaderNonce      = "X-Aether-WT-Nonce" // AUD-18: Mandatory 16B (32 hex) single-use anti-replay nonce!
-	ProtocolWebTrans = "webtransport-h2"
-	maxSkewSeconds   = 90
+	ProtocolWebTrans        = "webtransport-h2"
+	maxSkewSeconds          = 90
+	defaultServerWriteDL    = 15 * time.Second // R2-NC-12: bounded H2 write deadline prevents zero-window lockup
 
 	defaultCoverHTML = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Cloud Edge Service</title><style>body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;max-width:720px;margin:4rem auto;padding:0 1.25rem;color:#1f2937;line-height:1.6}h1{font-size:1.5rem;margin-bottom:.5rem}.meta{color:#6b7280;font-size:.875rem}</style></head><body><h1>Edge Content Delivery</h1><p>Static edge distribution node is operational. Requested resource is served via regional cache.</p><p class="meta">Status: 200 OK &middot; Cache: HIT</p></body></html>`
 )
@@ -157,16 +159,20 @@ func extractTimestampCookie(r *http.Request) string {
 
 // VerifyRequest authenticates an incoming `/wt/v6` HTTP/2 stream request (mandatory 16B nonce, AUD-18).
 func VerifyRequest(r *http.Request, psk string) bool {
-	return verifyRequestWithReplay(r, psk, nil, true)
+	return verifyRequestWithReplayScoped(r, psk, nil, true, "")
 }
 
 // VerifyRequestWithReplay authenticates an incoming `/wt/v6` request enforcing a mandatory 16-byte nonce
 // and single-use verification against rc strictly AFTER constant-time MAC validation (AUD-18).
 func VerifyRequestWithReplay(r *http.Request, psk string, rc *fep.ReplayCache) bool {
-	return verifyRequestWithReplay(r, psk, rc, true)
+	return verifyRequestWithReplayScoped(r, psk, rc, true, "")
 }
 
 func verifyRequestWithReplay(r *http.Request, psk string, rc *fep.ReplayCache, acceptLegacy bool) bool {
+	return verifyRequestWithReplayScoped(r, psk, rc, acceptLegacy, "")
+}
+
+func verifyRequestWithReplayScoped(r *http.Request, psk string, rc *fep.ReplayCache, acceptLegacy bool, scopeKey string) bool {
 	if psk == "" {
 		return false
 	}
@@ -190,11 +196,20 @@ func verifyRequestWithReplay(r *http.Request, psk string, rc *fep.ReplayCache, a
 	if subtle.ConstantTimeCompare([]byte(tok), []byte(want)) != 1 {
 		return false
 	}
-	// Strictly AFTER cryptographic MAC check: record nonce in ReplayCache!
+	// Strictly AFTER cryptographic MAC check: record nonce in scoped timestamped ReplayCache (CR-08)!
 	if rc != nil {
 		var rkey [16]byte
 		copy(rkey[:], nb)
-		if !rc.CheckAndAdd(rkey) {
+		if scopeKey == "" {
+			if h, _, herr := net.SplitHostPort(r.RemoteAddr); herr == nil && h != "" {
+				scopeKey = "ip:" + h
+			} else if r.RemoteAddr != "" {
+				scopeKey = "ip:" + r.RemoteAddr
+			} else {
+				scopeKey = "h2:global"
+			}
+		}
+		if !rc.CheckAndAddScoped(scopeKey, rkey, ts) {
 			return false
 		}
 	}
@@ -211,13 +226,57 @@ type serverStream struct {
 	userID     [8]byte
 	userSecret string
 	hasUser    bool
-	wMu        sync.Mutex
-	closed     chan struct{}
-	once       sync.Once
+
+	// R2-NC-12: ctrlMu protects rc/ctrlClosed (never held across blocking Write/Flush) so Close()
+	// immediately cancels zero-window H2 writes via ResponseController.SetWriteDeadline BEFORE ServeHTTP's wMu fence!
+	ctrlMu        sync.Mutex
+	rc            *http.ResponseController
+	ctrlClosed    bool
+	writeDeadline atomic.Int64
+
+	wMu    sync.Mutex
+	closed chan struct{}
+	once   sync.Once
 }
 
 func (s *serverStream) AuthenticatedUser() ([8]byte, string, bool) {
 	return s.userID, s.userSecret, s.hasUser
+}
+
+func (s *serverStream) SetReadDeadline(t time.Time) error {
+	s.ctrlMu.Lock()
+	defer s.ctrlMu.Unlock()
+	if s.ctrlClosed || s.rc == nil {
+		return io.ErrClosedPipe
+	}
+	err := s.rc.SetReadDeadline(t)
+	if err == http.ErrNotSupported {
+		return nil
+	}
+	return err
+}
+
+func (s *serverStream) SetWriteDeadline(t time.Time) error {
+	if t.IsZero() {
+		s.writeDeadline.Store(0)
+	} else {
+		s.writeDeadline.Store(t.UnixNano())
+	}
+	s.ctrlMu.Lock()
+	defer s.ctrlMu.Unlock()
+	if s.ctrlClosed || s.rc == nil {
+		return io.ErrClosedPipe
+	}
+	err := s.rc.SetWriteDeadline(t)
+	if err == http.ErrNotSupported {
+		return nil
+	}
+	return err
+}
+
+func (s *serverStream) SetDeadline(t time.Time) error {
+	_ = s.SetReadDeadline(t)
+	return s.SetWriteDeadline(t)
 }
 
 func (s *serverStream) Read(p []byte) (int, error) {
@@ -232,6 +291,22 @@ func (s *serverStream) Write(p []byte) (int, error) {
 		return 0, io.ErrClosedPipe
 	default:
 	}
+	s.ctrlMu.Lock()
+	if s.ctrlClosed {
+		s.ctrlMu.Unlock()
+		return 0, io.ErrClosedPipe
+	}
+	if s.rc != nil {
+		dl := time.Now().Add(defaultServerWriteDL)
+		if wdl := s.writeDeadline.Load(); wdl > 0 {
+			userDL := time.Unix(0, wdl)
+			if userDL.Before(dl) {
+				dl = userDL
+			}
+		}
+		_ = s.rc.SetWriteDeadline(dl)
+	}
+	s.ctrlMu.Unlock()
 	n, err := s.w.Write(p)
 	if err == nil && s.flusher != nil {
 		s.flusher.Flush()
@@ -242,6 +317,14 @@ func (s *serverStream) Write(p []byte) (int, error) {
 func (s *serverStream) Close() error {
 	s.once.Do(func() {
 		close(s.closed)
+		// R2-NC-12: Unblock any zero-window H2 Write/Flush BEFORE ServeHTTP's wMu fence!
+		s.ctrlMu.Lock()
+		s.ctrlClosed = true
+		if s.rc != nil {
+			_ = s.rc.SetWriteDeadline(time.Unix(1, 0))
+			_ = s.rc.SetReadDeadline(time.Unix(1, 0))
+		}
+		s.ctrlMu.Unlock()
 		_ = s.r.Close()
 	})
 	return nil
@@ -345,7 +428,11 @@ func NewServerHandlerWithOptions(psk string, opts ServerOptions, onStream func(i
 				uid, effPSK, hasUser = u, sec, true
 			}
 		}
-		if effPSK == "" || !verifyRequestWithReplay(r, effPSK, rc, acceptLegacy) {
+		scopeKey := ""
+		if hasUser {
+			scopeKey = "u:" + hex.EncodeToString(uid[:])
+		}
+		if effPSK == "" || !verifyRequestWithReplayScoped(r, effPSK, rc, acceptLegacy, scopeKey) {
 			cover.ServeHTTP(w, r)
 			return
 		}
@@ -374,6 +461,7 @@ func NewServerHandlerWithOptions(psk string, opts ServerOptions, onStream func(i
 			userID:     uid,
 			userSecret: effPSK,
 			hasUser:    hasUser,
+			rc:         http.NewResponseController(w),
 			closed:     make(chan struct{}),
 		}
 		defer func() {
@@ -382,6 +470,9 @@ func NewServerHandlerWithOptions(psk string, opts ServerOptions, onStream func(i
 			// http.ResponseWriter back to net/http2 handlerDone().
 			st.wMu.Lock()
 			st.wMu.Unlock()
+			st.ctrlMu.Lock()
+			st.rc = nil
+			st.ctrlMu.Unlock()
 		}()
 		onStream(st)
 	}

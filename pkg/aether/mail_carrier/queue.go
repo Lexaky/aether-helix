@@ -8,8 +8,9 @@ import (
 )
 
 var (
-	errDeadlineExceeded = &timeoutError{}
-	errQueueFull        = errors.New("mail_carrier: rx queue full")
+	errDeadlineExceeded  = &timeoutError{}
+	errQueueFull         = errors.New("mail_carrier: rx queue full")
+	errReorderGapTimeout = errors.New("mail_carrier: reorder gap timeout")
 )
 
 type timeoutError struct{}
@@ -98,6 +99,18 @@ func (q *byteQueue) TryPush(data []byte) error {
 	q.buf = append(q.buf, data...)
 	q.cond.Broadcast()
 	return nil
+}
+
+// Available returns remaining free byte headroom before TryPush would return errQueueFull (R2-NC-24).
+func (q *byteQueue) Available() int {
+	q.mu.Lock()
+	used := len(q.buf) - q.readOff
+	avail := q.maxBytes - used
+	q.mu.Unlock()
+	if avail < 0 {
+		return 0
+	}
+	return avail
 }
 
 func (q *byteQueue) Read(p []byte) (int, error) {
@@ -312,12 +325,16 @@ func (b *txByteBuffer) Close() {
 var errReorderOverflow = errors.New("mail_carrier: reorder window overflow")
 
 // seqReorder guarantees strict in-order byte delivery even if IMAP UIDs arrive out of sequence,
-// with both a sequence-span limit and a hard buffered-byte ceiling (TR-06).
+// with both a sequence-span limit, a hard buffered-byte ceiling (TR-06), gap aging (R2-NC-23),
+// and incremental ready draining (R2-NC-24).
 type seqReorder struct {
 	mu           sync.Mutex
 	nextSeq      uint64
 	pending      map[uint64][]byte
 	pendingBytes int
+	ready        [][]byte
+	readyBytes   int
+	gapSince     time.Time
 	maxSpan      uint64
 	maxBytes     int
 }
@@ -355,6 +372,28 @@ func (r *seqReorder) GapSeq() (uint64, bool) {
 	return nxt, has
 }
 
+// GapAge returns how long this reorder buffer has been stalled behind its current missing sequence (R2-NC-23).
+func (r *seqReorder) GapAge(now time.Time) time.Duration {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.pending) == 0 || r.gapSince.IsZero() {
+		return 0
+	}
+	d := now.Sub(r.gapSince)
+	if d < 0 {
+		return 0
+	}
+	return d
+}
+
+// HasReady reports whether contiguous chunks are waiting to be incrementally drained into rxQueue.
+func (r *seqReorder) HasReady() bool {
+	r.mu.Lock()
+	has := len(r.ready) > 0
+	r.mu.Unlock()
+	return has
+}
+
 // Insert places seq -> payload and returns all newly contiguous payloads ready to deliver.
 func (r *seqReorder) Insert(seq uint64, payload []byte) ([][]byte, error) {
 	r.mu.Lock()
@@ -386,14 +425,118 @@ func (r *seqReorder) Insert(seq uint64, payload []byte) ([][]byte, error) {
 			}
 			r.nextSeq++
 		}
+		if len(r.pending) == 0 {
+			r.gapSince = time.Time{}
+		} else {
+			r.gapSince = time.Now()
+		}
 		return out, nil
 	}
 	if _, dup := r.pending[seq]; !dup {
-		if r.pendingBytes+len(payload) > r.maxBytes {
+		if r.pendingBytes+r.readyBytes+len(payload) > r.maxBytes {
 			return nil, errReorderOverflow
+		}
+		if len(r.pending) == 0 {
+			r.gapSince = time.Now()
 		}
 		r.pending[seq] = payload
 		r.pendingBytes += len(payload)
 	}
 	return nil, nil
+}
+
+// InsertBuffered places seq -> payload into the reorder buffer, staging contiguous chunks inside
+// r.ready for incremental drainage into rxQueue without overflowing healthy bulk connections (R2-NC-24).
+// accepted is true ONLY when seq is novel (either advances nextSeq or inserts an unseen future Seq) (R2-NC-23).
+func (r *seqReorder) InsertBuffered(seq uint64, payload []byte, now time.Time) (accepted bool, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if seq == 0 || seq < r.nextSeq {
+		return false, nil
+	}
+	if seq-r.nextSeq >= r.maxSpan {
+		return false, errReorderOverflow
+	}
+	if seq == r.nextSeq {
+		if r.pendingBytes+r.readyBytes+len(payload) > r.maxBytes {
+			return false, errReorderOverflow
+		}
+		if len(payload) > 0 {
+			r.ready = append(r.ready, payload)
+			r.readyBytes += len(payload)
+		}
+		r.nextSeq++
+		for {
+			nxt, ok := r.pending[r.nextSeq]
+			if !ok {
+				break
+			}
+			delete(r.pending, r.nextSeq)
+			r.pendingBytes -= len(nxt)
+			if r.pendingBytes < 0 {
+				r.pendingBytes = 0
+			}
+			if len(nxt) > 0 {
+				r.ready = append(r.ready, nxt)
+				r.readyBytes += len(nxt)
+			}
+			r.nextSeq++
+		}
+		if len(r.pending) == 0 {
+			r.gapSince = time.Time{}
+		} else {
+			r.gapSince = now
+		}
+		return true, nil
+	}
+	if _, dup := r.pending[seq]; dup {
+		return false, nil
+	}
+	if r.pendingBytes+r.readyBytes+len(payload) > r.maxBytes {
+		return false, errReorderOverflow
+	}
+	if len(r.pending) == 0 {
+		r.gapSince = now
+	}
+	r.pending[seq] = payload
+	r.pendingBytes += len(payload)
+	return true, nil
+}
+
+// PopReadyFit pops contiguous staged payloads fitting within avail bytes so rxQueue.TryPush
+// drains incrementally without tripping errQueueFull on healthy bulk connections (R2-NC-24).
+func (r *seqReorder) PopReadyFit(avail int) [][]byte {
+	if avail <= 0 {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.ready) == 0 {
+		return nil
+	}
+	var out [][]byte
+	used := 0
+	n := 0
+	for n < len(r.ready) {
+		ch := r.ready[n]
+		if len(ch) > avail-used {
+			break
+		}
+		out = append(out, ch)
+		used += len(ch)
+		r.readyBytes -= len(ch)
+		if r.readyBytes < 0 {
+			r.readyBytes = 0
+		}
+		r.ready[n] = nil
+		n++
+	}
+	if n > 0 {
+		rem := copy(r.ready, r.ready[n:])
+		for i := rem; i < len(r.ready); i++ {
+			r.ready[i] = nil
+		}
+		r.ready = r.ready[:rem]
+	}
+	return out
 }

@@ -36,10 +36,11 @@ import (
 //  4. Hop 2 (Bridge -> Foreign NL Server): Independent Aether-Reality v2 + AnyTLS-TCP over datacenter transit.
 
 const (
-	defaultMaxActiveStreams = 512
-	defaultDialTimeout      = 10 * time.Second
-	defaultIdleTimeout      = 5 * time.Minute
-	defaultHTTPIdleTimeout  = 90 * time.Second
+	defaultMaxActiveStreams  = 512
+	defaultMaxStreamsPerUser = 64
+	defaultDialTimeout       = 10 * time.Second
+	defaultIdleTimeout       = 5 * time.Minute
+	defaultHTTPIdleTimeout   = 90 * time.Second
 )
 
 type Config struct {
@@ -58,6 +59,7 @@ type Config struct {
 	UpstreamMultiUser     bool                         // Use v8.0 O(1) per-user auth on Hop-2 to Exit server
 	MaxJitterMs           int                          // Bounded MUFFLER cross-hop micro-jitter (default 8ms, <0 disables jitter)
 	MaxActiveStreams      int                          // Concurrent relay stream cap (default 512)
+	MaxStreamsPerUser     int                          // Per-user concurrent stream cap (default 64; R2-NC-03)
 	IdleTimeout           time.Duration                // Per-stream idle read/write deadline (default 5m)
 	AllowUnpinnedUpstream bool                         // Allow Hop-2 without UpstreamStaticPub/UpstreamCertPin (legacy testing only)
 	DisableLegacyAnyTLS   bool                         // Disable HTTP/2 /api/v1/stream AnyTLS path (Direct Reality only)
@@ -93,6 +95,7 @@ type Bridge struct {
 	connMu      sync.Mutex
 	connsClosed bool
 	activeConns map[io.Closer]trackedConnEntry
+	userStreams map[[8]byte]int
 
 	closeOnce sync.Once
 	closeErr  error
@@ -118,9 +121,12 @@ func Start(cfg Config) (*Bridge, error) {
 	if cfg.UpstreamSNI == "" {
 		cfg.UpstreamSNI = "github.com"
 	}
-	// CF-03: Never silently reuse BridgePSK for Hop-2 UpstreamPSK.
+	// CF-03 + R2-NC-03: Never silently reuse BridgePSK for Hop-2 UpstreamPSK.
 	if cfg.UpstreamAddr != "" && cfg.UpstreamPSK == "" {
 		return nil, fmt.Errorf("ztb: UpstreamPSK must be non-empty when UpstreamAddr is set")
+	}
+	if cfg.UpstreamAddr != "" && cfg.BridgePSK != "" && cfg.UpstreamPSK == cfg.BridgePSK {
+		return nil, fmt.Errorf("ztb: UpstreamPSK must be distinct from BridgePSK (CF-03/R2-NC-03)")
 	}
 	// CF-06 / XV-NC-03: Disable unpinned Hop-2 fallback by default.
 	if cfg.UpstreamAddr != "" && !cfg.AllowUnpinnedUpstream && len(cfg.UpstreamStaticPub) == 0 && cfg.UpstreamCertPin == "" {
@@ -134,6 +140,9 @@ func Start(cfg Config) (*Bridge, error) {
 	}
 	if cfg.MaxActiveStreams <= 0 {
 		cfg.MaxActiveStreams = defaultMaxActiveStreams
+	}
+	if cfg.MaxStreamsPerUser <= 0 {
+		cfg.MaxStreamsPerUser = defaultMaxStreamsPerUser
 	}
 	if cfg.IdleTimeout <= 0 {
 		cfg.IdleTimeout = defaultIdleTimeout
@@ -175,6 +184,7 @@ func Start(cfg Config) (*Bridge, error) {
 		cancel:          bcancel,
 		closed:          make(chan struct{}),
 		activeConns:     make(map[io.Closer]trackedConnEntry),
+		userStreams:     make(map[[8]byte]int),
 	}
 
 	var anySrv *anytls_tcp.Server
@@ -230,6 +240,7 @@ func Start(cfg Config) (*Bridge, error) {
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       defaultHTTPIdleTimeout,
+		MaxHeaderBytes:    64 << 10,
 		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
 			if uid, _, ok := rln.LookupConnUser(c); ok {
 				return context.WithValue(ctx, bridgeUserCtxKey{}, bridgeConnUser{uid: uid, hasUser: true})
@@ -251,6 +262,8 @@ func Start(cfg Config) (*Bridge, error) {
 	}
 	if err := http2.ConfigureServer(httpSrv, &http2.Server{
 		IdleTimeout:                  defaultHTTPIdleTimeout,
+		ReadIdleTimeout:              45 * time.Second,
+		PingTimeout:                  15 * time.Second,
 		MaxUploadBufferPerConnection: 4 << 20,
 		MaxUploadBufferPerStream:     1 << 20,
 		MaxReadFrameSize:             32768,
@@ -368,23 +381,51 @@ func (b *Bridge) Close() error {
 	return b.closeErr
 }
 
-func (b *Bridge) acquireStreamSlot() bool {
+func (b *Bridge) acquireStreamSlotFor(uid [8]byte, hasUser bool) bool {
 	select {
 	case <-b.closed:
 		return false
 	default:
 	}
+	if hasUser && b.cfg.MaxStreamsPerUser > 0 {
+		b.connMu.Lock()
+		if b.connsClosed || b.userStreams[uid] >= b.cfg.MaxStreamsPerUser {
+			b.connMu.Unlock()
+			b.RejectedStreams.Add(1)
+			return false
+		}
+		b.userStreams[uid]++
+		b.connMu.Unlock()
+	}
 	select {
 	case b.streamSem <- struct{}{}:
 		return true
 	default:
+		if hasUser && b.cfg.MaxStreamsPerUser > 0 {
+			b.connMu.Lock()
+			if n := b.userStreams[uid] - 1; n <= 0 {
+				delete(b.userStreams, uid)
+			} else {
+				b.userStreams[uid] = n
+			}
+			b.connMu.Unlock()
+		}
 		b.RejectedStreams.Add(1)
 		return false
 	}
 }
 
-func (b *Bridge) releaseStreamSlot() {
+func (b *Bridge) releaseStreamSlotFor(uid [8]byte, hasUser bool) {
 	<-b.streamSem
+	if hasUser && b.cfg.MaxStreamsPerUser > 0 {
+		b.connMu.Lock()
+		if n := b.userStreams[uid] - 1; n <= 0 {
+			delete(b.userStreams, uid)
+		} else {
+			b.userStreams[uid] = n
+		}
+		b.connMu.Unlock()
+	}
 }
 
 // handleDirectStream implements ZTB v2 raw Reality-to-Reality relaying:
@@ -392,12 +433,25 @@ func (b *Bridge) releaseStreamSlot() {
 // dials Exit over Reality Direct with FlagBridgeRelay=true, while MUFFLER decorrelates opaque E2E HLX9 bytes!
 func (b *Bridge) handleDirectStream(hop1 net.Conn) {
 	defer hop1.Close()
-	if !b.acquireStreamSlot() {
-		return
-	}
-	defer b.releaseStreamSlot()
 
 	uid, _, hasUser := reality.ExtractAuthenticatedUser(hop1)
+	// Cross-team note #3: Re-verify live user active status after Reality handshake before dialing Hop-2.
+	if b.cfg.BridgeUserLookup != nil {
+		if hasUser {
+			if _, active := b.cfg.BridgeUserLookup(uid); !active {
+				b.RejectedStreams.Add(1)
+				return
+			}
+		} else if b.cfg.BridgePSK == "" {
+			b.RejectedStreams.Add(1)
+			return
+		}
+	}
+	if !b.acquireStreamSlotFor(uid, hasUser) {
+		return
+	}
+	defer b.releaseStreamSlotFor(uid, hasUser)
+
 	if !b.trackConn(hop1, uid, hasUser) {
 		return
 	}
@@ -440,12 +494,12 @@ func (b *Bridge) handleDirectStream(hop1 net.Conn) {
 
 func (b *Bridge) handleBridgeStream(hop1 io.ReadWriteCloser) {
 	defer hop1.Close()
-	if !b.acquireStreamSlot() {
+	uid, _, hasUser := reality.ExtractAuthenticatedUser(hop1)
+	if !b.acquireStreamSlotFor(uid, hasUser) {
 		return
 	}
-	defer b.releaseStreamSlot()
+	defer b.releaseStreamSlotFor(uid, hasUser)
 
-	uid, _, hasUser := reality.ExtractAuthenticatedUser(hop1)
 	if !b.trackConn(hop1, uid, hasUser) {
 		return
 	}
