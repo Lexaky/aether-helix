@@ -53,7 +53,15 @@ const (
 	attachNonceLen            = 16
 	attachTagLen              = 32
 	legacyAttachReadTimeout   = 10 * time.Second // M-22: strict read deadline on fallback wire opAttach/opAttachV2
-	maxRegistrySessions       = 1024             // S5 DoS cap: bounds server registry session map
+	maxConnectTargetLen            = 512              // CF-09: cap 0-RTT CONNECT target length (consistent with server proxy)
+	maxCtrlExtManifestPayload      = 12 * 1024        // CF-08: matches helix_crypto.maxManifestWireBytes
+	maxCtrlExtUDPMigratePayload    = 256              // CF-08: bounds CmdUDPMigrate payload size
+	defaultPreHandshakeTimeout     = 15 * time.Second // XV-NC-01: pre-handshake deadline for TCP/H2/XHTTP
+	defaultPreHandshakeMailTimeout = 30 * time.Second // XV-NC-01: pre-handshake deadline for high-latency mail
+	maxPreHandshakeGlobal          = 512              // XV-NC-01: global concurrent pre-handshake cap
+	maxPreHandshakePerUser         = 16               // XV-NC-01: per-user concurrent pre-handshake cap
+	defaultMaxSessionsPerUser      = 32               // CF-15: default per-user session cap in ServerRegistry
+	maxRegistrySessions            = 1024             // S5 DoS cap: bounds server registry session map
 
 	sackMagic     byte = 'K' // M-11: wire-compatible optional SACK payload inside cmdACK
 	maxSACKBlocks      = 4
@@ -196,6 +204,9 @@ type muxFrame struct {
 }
 
 func writeMuxFrameTo(w func([]byte) (int, error), f muxFrame, ackSeq uint64) error {
+	if len(f.payload) > maxMuxPayload+4096 {
+		return fmt.Errorf("conflux tx payload len %d exceeds max %d", len(f.payload), maxMuxPayload+4096)
+	}
 	need := muxHdrSize + len(f.payload)
 	// M-11: Zero-copy fast path using the 27-byte mux-header headroom reserved in pooledBuf!
 	// Guarded by pb.hdrBusy CAS so rare concurrent writers (STORM mirror / dupSmall / RTO) are 100% -race safe.

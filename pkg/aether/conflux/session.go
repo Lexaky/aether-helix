@@ -31,6 +31,11 @@ type closedStreamEntry struct {
 	closedUnix int64
 }
 
+type ctrlExtItem struct {
+	cmd     byte
+	payload []byte
+}
+
 type Session struct {
 	ID       [16]byte
 	IDHex    string
@@ -53,9 +58,16 @@ type Session struct {
 	hasSessionMaster     bool
 	prevSessionMaster    [32]byte // M-19: previous sessionMaster kept across 1-RTT rotation overlap
 	hasPrevSessionMaster bool
-	dialLegMu            sync.Mutex  // v8.1.1: serializes client attachClientLegMode 0-RTT ratchets
-	forceFullHandshake   atomic.Bool // v8.1.1: set after an unconfirmed 0-RTT leg EOF -> instant 1-RTT heal on next dial
-	sessionExpired       atomic.Bool // v8.1.1: set when server confirms SID expired via authenticated opAttachExpired
+	dialLegMu               sync.Mutex  // v8.1.1: serializes client attachClientLegMode 0-RTT ratchets
+	forceFullHandshake      atomic.Bool // v8.1.1: set after an unconfirmed 0-RTT leg EOF -> instant 1-RTT heal on next dial
+	disableZeroRTTForAnonPQ atomic.Bool // XV-CP-05: sticky-skip HLR6 0-RTT after failure on HLXA without outer user auth
+	sessionExpired          atomic.Bool // v8.1.1: set when server confirms SID expired via authenticated opAttachExpired
+	anonPQMu                sync.RWMutex
+	anonPQEpoch             uint64
+	anonPQEK                []byte
+	anonPQCleared           bool
+	anonPQProvider          func() (uint64, []byte, bool)
+	onAnonPQError           func(uint64, error)
 	manifestSentEpoch    atomic.Uint64
 	udpOfferSent         atomic.Bool
 	acceptStarted        atomic.Bool // M-22: guards AcceptStream pump against concurrent folded-attach race
@@ -166,13 +178,12 @@ type Session struct {
 	// Optional fast-path outgoing datagram sender (Phase C Helix-UDP-Sidecar);
 	// returns true if sent over native UDP fast-path, false to fall back to TCP cmdDATAGRAM.
 	dgramFastPath atomic.Pointer[func(flowID uint32, seq uint32, payload []byte) bool]
-	// v8.1: Control-plane extension handler (CmdManifest 0x0E, CmdUDPMigrate 0x0F) + early arrival/TX buffers.
-	ctrlExtHandler atomic.Pointer[func(sess *Session, cmd byte, payload []byte)]
-	ctrlExtMu      sync.Mutex
-	pendingCtrlExt []struct {
-		cmd     byte
-		payload []byte
-	}
+	// v8.1: Control-plane extension handler (CmdManifest 0x0E, CmdUDPMigrate 0x0F) + bounded single worker (CF-08).
+	ctrlExtHandler   atomic.Pointer[func(sess *Session, cmd byte, payload []byte)]
+	ctrlExtMu        sync.Mutex
+	ctrlExtCh        chan ctrlExtItem
+	ctrlExtStarted   bool
+	pendingCtrlExt   []ctrlExtItem
 	pendingTxCtrlExt []muxFrame
 
 	// Unexported test hooks (always nil in production -> zero overhead)
@@ -263,6 +274,10 @@ func newSession(id [16]byte, isServer bool, psk string, opts helix_crypto.Option
 		psk:                   psk,
 		opts:                  opts,
 		cfg:                   cfg,
+		anonPQEpoch:           opts.AnonPQEpoch,
+		anonPQEK:              append([]byte(nil), opts.AnonPQEK...),
+		anonPQProvider:        cfg.AnonPQProvider,
+		onAnonPQError:         cfg.OnAnonPQError,
 		dialLeg:               dialLeg,
 		lwmtsBaseSeed:         baseSeed,
 		xmux:                  newXMUXPacer(cfg.XMUX),
@@ -394,6 +409,85 @@ func (s *Session) ActiveCarrier() string {
 	return out
 }
 
+// HasCarrier reports whether this session currently has at least one active leg using carrier name
+// (treating "mail" and "mail-imap" equivalently when name == "mail") (XV-NC-04).
+func (s *Session) HasCarrier(name string) bool {
+	if s == nil || name == "" {
+		return false
+	}
+	s.legMu.Lock()
+	defer s.legMu.Unlock()
+	for _, al := range s.legs {
+		if al.carrier == name {
+			return true
+		}
+		if name == "mail" && isHighLatencyMailCarrier(al.carrier) {
+			return true
+		}
+	}
+	return false
+}
+
+// UpdateAnonPQKey atomically updates the live R4-wire (HLXA) ML-KEM-768 anonymity epoch and
+// encapsulation key used by subsequent 1-RTT leg handshakes (XV-CP-01).
+// Passing epoch == 0 or empty ek clears the cached key so subsequent legs fall back cleanly.
+func (s *Session) UpdateAnonPQKey(epoch uint64, ek []byte) {
+	if s == nil {
+		return
+	}
+	var ekCopy []byte
+	if epoch > 0 && len(ek) > 0 {
+		ekCopy = append([]byte(nil), ek...)
+	} else {
+		epoch = 0
+	}
+	s.anonPQMu.Lock()
+	s.anonPQEpoch = epoch
+	s.anonPQEK = ekCopy
+	s.anonPQCleared = (epoch == 0)
+	s.anonPQMu.Unlock()
+}
+
+// SetAnonPQProvider installs or clears a dynamic live (epoch, ek) provider queried on every 1-RTT leg (XV-CP-01).
+func (s *Session) SetAnonPQProvider(fn func() (uint64, []byte, bool)) {
+	if s == nil {
+		return
+	}
+	s.anonPQMu.Lock()
+	s.anonPQProvider = fn
+	s.anonPQMu.Unlock()
+}
+
+// SetOnAnonPQError installs or clears an error callback fired when an HLXA 1-RTT handshake fails (XV-CP-01).
+func (s *Session) SetOnAnonPQError(fn func(uint64, error)) {
+	if s == nil {
+		return
+	}
+	s.anonPQMu.Lock()
+	s.onAnonPQError = fn
+	s.anonPQMu.Unlock()
+}
+
+func (s *Session) currentAnonPQKey() (uint64, []byte) {
+	s.anonPQMu.RLock()
+	prov := s.anonPQProvider
+	ep := s.anonPQEpoch
+	ek := s.anonPQEK
+	cleared := s.anonPQCleared
+	s.anonPQMu.RUnlock()
+
+	if prov != nil {
+		if liveEp, liveEK, ok := prov(); ok && liveEp > 0 && len(liveEK) > 0 {
+			return liveEp, append([]byte(nil), liveEK...)
+		}
+		return 0, nil
+	}
+	if cleared || ep == 0 || len(ek) == 0 {
+		return 0, nil
+	}
+	return ep, append([]byte(nil), ek...)
+}
+
 func (s *Session) ActiveLegCount() int {
 	s.legMu.Lock()
 	defer s.legMu.Unlock()
@@ -491,6 +585,14 @@ func (s *Session) Close() error {
 		for _, df := range allFlows {
 			df.closeLocal()
 		}
+
+		s.ctrlExtMu.Lock()
+		s.pendingCtrlExt = nil
+		for i := range s.pendingTxCtrlExt {
+			s.pendingTxCtrlExt[i].release()
+		}
+		s.pendingTxCtrlExt = nil
+		s.ctrlExtMu.Unlock()
 
 		for {
 			select {
@@ -603,6 +705,63 @@ func (s *Session) SetDatagramFastPath(fn func(flowID uint32, seq uint32, payload
 	s.dgramFastPath.Store(&f)
 }
 
+func (s *Session) startCtrlExtWorkerLocked() {
+	if s.ctrlExtStarted {
+		return
+	}
+	if s.ctrlExtCh == nil {
+		s.ctrlExtCh = make(chan ctrlExtItem, 8)
+	}
+	s.ctrlExtStarted = true
+	ch := s.ctrlExtCh
+	go func() {
+		for {
+			select {
+			case <-s.closed:
+				return
+			case item := <-ch:
+				if hp := s.ctrlExtHandler.Load(); hp != nil && *hp != nil {
+					(*hp)(s, item.cmd, item.payload)
+				}
+			}
+		}
+	}()
+}
+
+// enqueueInboundCtrlExt delivers an inbound CmdManifest/CmdUDPMigrate payload to the session's
+// bounded single-worker channel without unbounded goroutine spawning (CF-08).
+func (s *Session) enqueueInboundCtrlExt(cmd byte, cp []byte) {
+	s.ctrlExtMu.Lock()
+	if s.IsClosed() {
+		s.ctrlExtMu.Unlock()
+		return
+	}
+	if hp := s.ctrlExtHandler.Load(); hp != nil && *hp != nil {
+		s.startCtrlExtWorkerLocked()
+		ch := s.ctrlExtCh
+		s.ctrlExtMu.Unlock()
+		item := ctrlExtItem{cmd: cmd, payload: cp}
+		select {
+		case ch <- item:
+		default:
+			// Channel full: drop oldest item and keep freshest control extension.
+			select {
+			case <-ch:
+			default:
+			}
+			select {
+			case ch <- item:
+			default:
+			}
+		}
+		return
+	}
+	if len(s.pendingCtrlExt) < 8 {
+		s.pendingCtrlExt = append(s.pendingCtrlExt, ctrlExtItem{cmd: cmd, payload: cp})
+	}
+	s.ctrlExtMu.Unlock()
+}
+
 // SetControlExtensionHandler installs a callback for v8.1 session control-plane extensions
 // (CmdManifest 0x0E for Signed Server Statements and CmdUDPMigrate 0x0F for Stork UDP offers)
 // and immediately replays any early frames that arrived during the initial attach handshake!
@@ -619,9 +778,20 @@ func (s *Session) SetControlExtensionHandler(fn func(sess *Session, cmd byte, pa
 	s.ctrlExtHandler.Store(&f)
 	pending := s.pendingCtrlExt
 	s.pendingCtrlExt = nil
+	var ch chan ctrlExtItem
+	if len(pending) > 0 && !s.IsClosed() {
+		s.startCtrlExtWorkerLocked()
+		ch = s.ctrlExtCh
+	}
 	s.ctrlExtMu.Unlock()
 	for _, p := range pending {
-		go f(s, p.cmd, p.payload)
+		if ch == nil {
+			break
+		}
+		select {
+		case ch <- p:
+		default:
+		}
 	}
 }
 

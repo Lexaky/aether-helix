@@ -2,8 +2,10 @@ package conflux
 
 import (
 	"encoding/binary"
+	"fmt"
 	"io"
 	"os"
+	"sync/atomic"
 	"time"
 )
 
@@ -15,6 +17,9 @@ func (s *Session) OpenStream() (*Stream, error) {
 func (s *Session) OpenStreamWithTarget(target string) (*Stream, error) {
 	if s.IsClosed() {
 		return nil, io.ErrClosedPipe
+	}
+	if len(target) > maxConnectTargetLen {
+		return nil, fmt.Errorf("conflux connect target length %d exceeds max %d", len(target), maxConnectTargetLen)
 	}
 	s.stMu.Lock()
 	if s.IsClosed() {
@@ -162,7 +167,13 @@ func (s *Session) recordClosedStreamLocked(id uint32, nowUnix int64) {
 		s.closedRing = s.closedRing[:rem]
 		s.closedRingHead = 0
 	}
-	// Evict expired or over-cap tombstones from ring head
+	// Evict expired or over-cap tombstones from ring head.
+	// CF-15: Only advance closedPeerFloor across contiguous closed peer IDs so out-of-order
+	// eviction of a higher stream ID never permanently rejects an open or delayed lower peer ID.
+	firstPeer := uint32(2)
+	if s.isServer {
+		firstPeer = 1
+	}
 	for s.closedRingHead < len(s.closedRing) {
 		ent := s.closedRing[s.closedRingHead]
 		overCap := len(s.closedStreams) >= maxClosedStreamTombstones
@@ -173,8 +184,48 @@ func (s *Session) recordClosedStreamLocked(id uint32, nowUnix int64) {
 		s.closedRingHead++
 		if ts, ok := s.closedStreams[ent.id]; ok && ts == ent.closedUnix {
 			delete(s.closedStreams, ent.id)
-			if !s.isLocalStreamID(ent.id) && ent.id > s.closedPeerFloor {
-				s.closedPeerFloor = ent.id
+			if !s.isLocalStreamID(ent.id) {
+				nextExpected := s.closedPeerFloor + 2
+				if s.closedPeerFloor == 0 {
+					nextExpected = firstPeer
+				}
+				if ent.id == nextExpected {
+					s.closedPeerFloor = ent.id
+					for steps := 0; steps < 64; steps++ {
+						cand := s.closedPeerFloor + 2
+						if cand < s.closedPeerFloor {
+							break
+						}
+						if _, active := s.streams[cand]; active {
+							break
+						}
+						if _, closed := s.closedStreams[cand]; !closed {
+							break
+						}
+						delete(s.closedStreams, cand)
+						s.closedPeerFloor = cand
+					}
+				} else if ent.id > nextExpected {
+					for steps := 0; steps < 64 && nextExpected <= ent.id; steps++ {
+						if _, active := s.streams[nextExpected]; active {
+							break
+						}
+						if nextExpected == ent.id {
+							s.closedPeerFloor = ent.id
+							break
+						}
+						if _, closed := s.closedStreams[nextExpected]; !closed {
+							break
+						}
+						delete(s.closedStreams, nextExpected)
+						s.closedPeerFloor = nextExpected
+						nxt := nextExpected + 2
+						if nxt < nextExpected {
+							break
+						}
+						nextExpected = nxt
+					}
+				}
 			}
 		}
 	}
@@ -340,15 +391,24 @@ func (s *Session) enqueueStreamSYNDataOpt(st *Stream, data []byte, earlyFlush bo
 		s.txMu.Unlock()
 		return 0, false, nil
 	}
+	tb := []byte(st.synTarget)
+	if len(tb) > maxMuxPayload-2 {
+		st.txMu.Unlock()
+		s.txMu.Unlock()
+		return 0, false, fmt.Errorf("conflux syn target length %d exceeds max %d", len(tb), maxMuxPayload-2)
+	}
 	st.synPending = false
 	if st.synTimer != nil {
 		st.synTimer.Stop()
 		st.synTimer = nil
 	}
-	tb := []byte(st.synTarget)
 	n := len(data)
-	if n > maxMuxPayload-2-len(tb) {
-		n = maxMuxPayload - 2 - len(tb)
+	maxData := maxMuxPayload - 2 - len(tb)
+	if n > maxData {
+		n = maxData
+	}
+	if n < 0 {
+		n = 0
 	}
 	pay, pb := allocPooledPayload(2 + len(tb) + n)
 	binary.BigEndian.PutUint16(pay[:2], uint16(len(tb)))
@@ -415,6 +475,43 @@ func (s *Session) enqueueReliable(cmd byte, streamID uint32, streamSeq uint32, p
 	return nil
 }
 
+// enqueueReliableBounded attempts to enqueue a reliable frame waiting at most timeout when the
+// unacked ring is full, returning os.ErrDeadlineExceeded instead of blocking forever (CF-05).
+func (s *Session) enqueueReliableBounded(cmd byte, streamID uint32, streamSeq uint32, payload []byte, pb *pooledBuf, timeout time.Duration) error {
+	s.txMu.Lock()
+	if s.unacked.len() >= maxUnackedFrames && !s.IsClosed() {
+		if timeout <= 0 {
+			s.txMu.Unlock()
+			pb.release()
+			return os.ErrDeadlineExceeded
+		}
+		var expired atomic.Bool
+		timer := time.AfterFunc(timeout, func() {
+			expired.Store(true)
+			s.txMu.Lock()
+			s.txCond.Broadcast()
+			s.txMu.Unlock()
+		})
+		for s.unacked.len() >= maxUnackedFrames && !s.IsClosed() && !expired.Load() {
+			s.txCond.Wait()
+		}
+		timer.Stop()
+		if expired.Load() && s.unacked.len() >= maxUnackedFrames && !s.IsClosed() {
+			s.txMu.Unlock()
+			pb.release()
+			return os.ErrDeadlineExceeded
+		}
+	}
+	if s.IsClosed() {
+		s.txMu.Unlock()
+		pb.release()
+		return io.ErrClosedPipe
+	}
+	s.pushReliableLocked(cmd, streamID, streamSeq, payload, pb)
+	s.txMu.Unlock()
+	return nil
+}
+
 type legAckDelta struct {
 	legID       uint64
 	count       int32
@@ -430,10 +527,33 @@ func (s *Session) processAck(ackSeq uint64) {
 	}
 	nowNs := time.Now().UnixNano()
 	var deltas [maxServerLegs]legAckDelta
+	var extraDeltas []legAckDelta
 	nDeltas := 0
 	dropped := 0
 
 	s.txMu.Lock()
+	// CF-01: Clamp peer ackSeq strictly to the highest locally assigned/unacked sequence
+	// so a peer can never poison s.lastPeerAck with math.MaxUint64 or future sequence numbers.
+	var maxSeq uint64
+	if s.nextSeq > 1 {
+		maxSeq = s.nextSeq - 1
+	}
+	if s.unacked.len() > 0 {
+		if last := s.unacked.at(s.unacked.len() - 1); last != nil && last.frame.seq > maxSeq {
+			maxSeq = last.frame.seq
+		}
+	}
+	if maxSeq == 0 {
+		s.txMu.Unlock()
+		return
+	}
+	if ackSeq > maxSeq {
+		ackSeq = maxSeq
+	}
+	if ackSeq <= s.lastPeerAck.Load() {
+		s.txMu.Unlock()
+		return
+	}
 	for s.unacked.len() > 0 {
 		front := s.unacked.front()
 		if front.frame.seq > ackSeq {
@@ -464,9 +584,26 @@ func (s *Session) processAck(ackSeq uint64) {
 					break
 				}
 			}
-			if !found && nDeltas < len(deltas) {
-				deltas[nDeltas] = legAckDelta{legID: e.legID, count: 1, bytes: wireBytes, sampleRTTUs: rttUs}
-				nDeltas++
+			if !found {
+				for i := range extraDeltas {
+					if extraDeltas[i].legID == e.legID {
+						extraDeltas[i].count++
+						extraDeltas[i].bytes += wireBytes
+						if rttUs > 0 && (extraDeltas[i].sampleRTTUs == 0 || rttUs < extraDeltas[i].sampleRTTUs) {
+							extraDeltas[i].sampleRTTUs = rttUs
+						}
+						found = true
+						break
+					}
+				}
+			}
+			if !found {
+				if nDeltas < len(deltas) {
+					deltas[nDeltas] = legAckDelta{legID: e.legID, count: 1, bytes: wireBytes, sampleRTTUs: rttUs}
+					nDeltas++
+				} else {
+					extraDeltas = append(extraDeltas, legAckDelta{legID: e.legID, count: 1, bytes: wireBytes, sampleRTTUs: rttUs})
+				}
 			}
 		}
 	}
@@ -482,12 +619,10 @@ func (s *Session) processAck(ackSeq uint64) {
 	}
 	s.txMu.Unlock()
 
-	if nDeltas > 0 {
+	if nDeltas > 0 || len(extraDeltas) > 0 {
 		var banditLegs [maxServerLegs]*activeLeg
 		nBandit := 0
-		s.legMu.Lock()
-		for i := 0; i < nDeltas; i++ {
-			d := deltas[i]
+		applyDelta := func(d legAckDelta) {
 			for _, al := range s.legs {
 				if al.id == d.legID {
 					al.onFramesAcked(d.count, d.bytes, d.sampleRTTUs, nowNs)
@@ -504,6 +639,13 @@ func (s *Session) processAck(ackSeq uint64) {
 					break
 				}
 			}
+		}
+		s.legMu.Lock()
+		for i := 0; i < nDeltas; i++ {
+			applyDelta(deltas[i])
+		}
+		for i := range extraDeltas {
+			applyDelta(extraDeltas[i])
 		}
 		s.legMu.Unlock()
 		// Update LinUCB bandit passively from active data/ACK RTT samples (DPI-P0-1: zero idle PINGs needed!).
@@ -540,4 +682,18 @@ func (s *Session) requeueUnackedLocked() {
 	}
 	s.txCond.Broadcast()
 	s.FramesReplayed.Add(replayed)
+}
+
+// clearUnackedLegIDLocked clears stale legID references on unacked entries after a leg is removed (CF-15).
+// Caller MUST hold s.txMu.
+func (s *Session) clearUnackedLegIDLocked(legID uint64) {
+	if legID == 0 {
+		return
+	}
+	for i := 0; i < s.unacked.len(); i++ {
+		e := s.unacked.at(i)
+		if e.legID == legID {
+			e.legID = 0
+		}
+	}
 }

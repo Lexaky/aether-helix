@@ -50,10 +50,13 @@ type ExchangeCarrier interface {
 // Running Cross-Path RLNC on reliable carriers wastes 12.5% bandwidth and CPU without benefit.
 func IsReliableTransportName(name string) bool {
 	switch name {
-	case "direct", "h2connect", "anytls", "huma", "xhttp", "cronet", "censorless", "storage", "imap", "mail", "mail-imap", "sfu-dc":
+	case "direct", "h2connect", "anytls", "huma", "xhttp", "cronet", "censorless", "storage", "imap", "mail", "mail-imap", "sfu-dc", "ztb-direct", "ztb-anytls":
 		return true
 	default:
-		// Also treat suffixed reliable legs (e.g., "anytls-leg2", "direct-2") as reliable.
+		// Also treat suffixed reliable legs (e.g., "anytls-leg2", "direct-2", "ztb-*") as reliable.
+		if len(name) >= 4 && name[:4] == "ztb-" {
+			return true
+		}
 		if len(name) >= 6 && (name[:6] == "direct" || name[:6] == "anytls") {
 			return true
 		}
