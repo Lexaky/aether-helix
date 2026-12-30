@@ -58,9 +58,10 @@ type BenignSamplerConfig struct {
 	DNSServers         []string                                                          // Optional explicit UDP/TCP DNS override (tests only; production uses encrypted DoH/DoT)
 	DialContext        func(ctx context.Context, network, addr string) (net.Conn, error) // Physical NIC / non-TUN dialer
 	OSProfile          string                                                            // "auto" | "desktop" | "android"
-	InitialDelay       time.Duration                                                     // Default 15s after VPN connect
-	Interval           time.Duration                                                     // Default 15m
-	TargetsPerBurst    int                                                               // Default 3
+	OuterPQ            bool                                                              // Match active Helix outer PQ setting (CO-09; default false)
+	InitialDelay       time.Duration                                                     // Default randomized 2-8m after VPN connect (CO-09)
+	Interval           time.Duration                                                     // Default 15m (jittered)
+	TargetsPerBurst    int                                                               // Default 1 (CO-09: avoid synchronized multi-target burst)
 	PerTargetTimeout   time.Duration                                                     // Default 15s
 	InsecureSkipVerify bool                                                              // ONLY for local loopback unit tests
 }
@@ -94,13 +95,14 @@ func StartBenignSampler(parent context.Context, cfg BenignSamplerConfig) *Benign
 		cfg.Targets = append([]BenignTarget(nil), DefaultBenignTargets...)
 	}
 	if cfg.InitialDelay <= 0 {
-		cfg.InitialDelay = 15 * time.Second
+		// CO-09: Randomize initial delay across 2..8m instead of fixed 15s post-connect fingerprint.
+		cfg.InitialDelay = randDurationMs(120_000, 480_000)
 	}
 	if cfg.Interval <= 0 {
 		cfg.Interval = 15 * time.Minute
 	}
 	if cfg.TargetsPerBurst <= 0 {
-		cfg.TargetsPerBurst = 3
+		cfg.TargetsPerBurst = 1
 	}
 	if cfg.PerTargetTimeout <= 0 {
 		cfg.PerTargetTimeout = 15 * time.Second
@@ -172,7 +174,7 @@ func (s *BenignSampler) loop() {
 			if time.Since(lastNetBurst) < 5*time.Minute {
 				continue
 			}
-			settle := time.NewTimer(12 * time.Second)
+			settle := time.NewTimer(randDurationMs(20_000, 90_000))
 			select {
 			case <-s.ctx.Done():
 				settle.Stop()
@@ -205,10 +207,10 @@ func randDurationMs(minMs, maxMs int) time.Duration {
 	if maxMs <= minMs {
 		return time.Duration(minMs) * time.Millisecond
 	}
-	var b [2]byte
+	var b [4]byte
 	_, _ = rand.Read(b[:])
-	span := maxMs - minMs + 1
-	return time.Duration(minMs+int(binary.BigEndian.Uint16(b[:]))%span) * time.Millisecond
+	span := uint64(maxMs - minMs + 1)
+	return time.Duration(minMs+int(uint64(binary.BigEndian.Uint32(b[:]))%span)) * time.Millisecond
 }
 
 // RunBurstOnce executes one bounded sampling burst synchronously (useful for tests).
@@ -240,7 +242,7 @@ func (s *BenignSampler) runBurst() {
 		}
 		s.probeTarget(targets[i])
 		if i+1 < n {
-			gap := time.NewTimer(1500 * time.Millisecond)
+			gap := time.NewTimer(randDurationMs(15_000, 90_000))
 			select {
 			case <-s.ctx.Done():
 				gap.Stop()
@@ -265,13 +267,29 @@ func (s *BenignSampler) probeTarget(tgt BenignTarget) {
 		s.recordProbeErr(tgt, t0, "dns_resolve", rerr)
 		return
 	}
-	paths := tgt.Paths
+	paths := append([]string(nil), tgt.Paths...)
 	if len(paths) == 0 {
 		p := tgt.Path
 		if p == "" {
 			p = "/"
 		}
 		paths = []string{p}
+	} else if len(paths) > 1 {
+		// CO-09: Shuffle path order and pick a randomized subset (at least 5 when available)
+		// to eliminate the fixed /robots.txt -> /favicon.ico 8-request burst signature.
+		for i := len(paths) - 1; i > 0; i-- {
+			var b [4]byte
+			_, _ = rand.Read(b[:])
+			j := int(binary.BigEndian.Uint32(b[:])) % (i + 1)
+			paths[i], paths[j] = paths[j], paths[i]
+		}
+		if len(paths) > 5 {
+			var b [2]byte
+			_, _ = rand.Read(b[:])
+			span := len(paths) - 5 + 1
+			keep := 5 + int(binary.BigEndian.Uint16(b[:]))%span
+			paths = paths[:keep]
+		}
 	}
 	maxBytes := tgt.MaxBytes
 	if maxBytes <= 0 {
@@ -302,14 +320,14 @@ func (s *BenignSampler) probeTarget(tgt BenignTarget) {
 			Workload:      tgt.Workload,
 			ControlSource: "open_world_chrome133_h2multi",
 			SNI:           tgt.Host,
-			OuterPQ:       true,
+			OuterPQ:       s.cfg.OuterPQ,
 		},
 		ServerSide: false,
 		KeepSNI:    true,
 	})
 	defer tapped.Close()
 
-	spec, _, err := reality.ChooseClientHelloSpecForMode(s.cfg.OSProfile, false)
+	spec, _, err := reality.ChooseClientHelloSpecForMode(s.cfg.OSProfile, !s.cfg.OuterPQ)
 	if err != nil {
 		s.recordProbeErr(tgt, t0, "spec", err)
 		return
@@ -496,7 +514,7 @@ func (s *BenignSampler) recordProbeErr(tgt BenignTarget, t0 time.Time, stage str
 	if s.ctx.Err() != nil {
 		return
 	}
-	pq := true
+	pq := s.cfg.OuterPQ
 	s.cfg.Collector.RecordEvent(DPIEvent{
 		Kind:       "benign_probe_err",
 		Carrier:    "benign_h2",

@@ -253,11 +253,12 @@ func startWinTunWithPolicy(
 }
 
 type tunManager struct {
-	engine    *core.ClientEngine
-	dns       *dnsCache
-	dnsPool   *persistentDNSTunnel
-	directIPs *directIPTable
-	dnsSem    chan struct{}
+	engine     *core.ClientEngine
+	dns        *dnsCache
+	dnsPool    *persistentDNSTunnel
+	directIPs  *directIPTable
+	dnsSem     chan struct{}
+	killSwitch *wfpKillSwitch
 
 	lifecycleMu sync.Mutex
 	stackCtx    context.Context
@@ -272,6 +273,7 @@ type tunManager struct {
 	exclusions          atomic.Pointer[tunRouteExclusions]
 	active              atomic.Bool
 	mailMode            atomic.Bool
+	strictMode          atomic.Bool
 	strictRouteDisabled atomic.Bool
 	ipv6Disabled        atomic.Bool
 	outerDNSRR          atomic.Uint32
@@ -283,15 +285,22 @@ func newTunManager(engine *core.ClientEngine) *tunManager {
 		dialFn = engine.DialTargetContext
 	}
 	return &tunManager{
-		engine:    engine,
-		dns:       newDNSCache(),
-		dnsPool:   newPersistentDNSTunnel(dialFn, defaultDNSUpstreams, defaultDNSTimeout),
-		directIPs: newDirectIPTable(),
-		dnsSem:    make(chan struct{}, maxConcurrentDNS),
+		engine:     engine,
+		dns:        newDNSCache(),
+		dnsPool:    newPersistentDNSTunnel(dialFn, defaultDNSUpstreams, defaultDNSTimeout),
+		directIPs:  newDirectIPTable(),
+		dnsSem:     make(chan struct{}, maxConcurrentDNS),
+		killSwitch: newWFPKillSwitch(false),
 	}
 }
 
-func (m *tunManager) Active() bool { return m.active.Load() }
+func (m *tunManager) Active() bool          { return m.active.Load() }
+func (m *tunManager) KillSwitchArmed() bool { return m.killSwitch != nil && m.killSwitch.Armed() }
+func (m *tunManager) SetPersistentKillSwitch(persistent bool) {
+	if m.killSwitch != nil {
+		m.killSwitch.SetPersistent(persistent)
+	}
+}
 
 // Warning returns an explicit user-visible warning when Windows TUN degraded to
 // StrictRoute=false (SMHNR DNS leak risk) or IPv4-only mode (AAAA filtering active).
@@ -340,14 +349,20 @@ func (m *tunManager) Start(cfg core.Config) error {
 	}
 	dllPath := findWintunDLL(exeDir, windowsSystem32Dir())
 
+	// CL-02: StrictMode forces SplitTunnel=false so no traffic bypasses the tunnel or WFP kill switch.
+	if cfg.StrictMode {
+		cfg.SplitTunnel = false
+	}
+
 	// 2. Resolve ServerHost to IPv4/IPv6 BEFORE creating TUN to prevent routing loops!
 	excl, err := buildTunRouteExclusions(context.Background(), cfg, nil)
 	if err != nil {
 		return err
 	}
 
-	// Tear down any previous TUN instance cleanly before starting a fresh one.
-	m.stopLocked()
+	// Tear down any previous TUN instance cleanly before starting a fresh one,
+	// preserving Aether's WFP kill-switch sublayer if StrictMode is enabled (CL-02).
+	m.stopLocked(cfg.StrictMode)
 
 	// 3. Start Windows network & default-interface monitors (required by sing-tun AutoRoute
 	// AND used to bind direct split-tunnel sockets to the physical NIC via IP_UNICAST_IF).
@@ -474,8 +489,31 @@ func (m *tunManager) Start(cfg core.Config) error {
 	m.netMon = netMon
 	m.ifMon = ifMon
 	m.ifMonCb = cbElem
+	m.strictMode.Store(cfg.StrictMode)
 	m.strictRouteDisabled.Store(!effOpts.StrictRoute)
 	m.ipv6Disabled.Store(len(effOpts.Inet6Address) == 0)
+
+	// CL-02: When StrictMode is enabled, arm Aether's dedicated default-deny WFP kill-switch
+	// sublayer (covering ALL non-TUN IPv4/IPv6 ports including DoH/443 & DoT/853).
+	if cfg.StrictMode {
+		var tunLUID uint64
+		if netIf, nerr := net.InterfaceByName(winTunName); nerr == nil && netIf.Index > 0 {
+			if luid, lerr := interfaceIndexToLUID(netIf.Index); lerr == nil {
+				tunLUID = luid
+			}
+		}
+		if tunLUID == 0 {
+			m.stopLocked(false)
+			return fmt.Errorf("%w (не удалось получить LUID интерфейса %s)", ErrStrictModeWFPFailed, winTunName)
+		}
+		if kerr := m.killSwitch.ArmOrUpdate(tunLUID, len(effOpts.Inet6Address) > 0, excl.ServerAddrs); kerr != nil {
+			m.stopLocked(false)
+			return fmt.Errorf("%w (%v)", ErrStrictModeWFPFailed, kerr)
+		}
+	} else if m.killSwitch != nil && m.killSwitch.Armed() {
+		_ = m.killSwitch.Disarm()
+	}
+
 	m.active.Store(true)
 
 	if m.engine != nil {
@@ -500,17 +538,40 @@ func (m *tunManager) Start(cfg core.Config) error {
 	return nil
 }
 
-// Stop tears down Windows TUN cleanly, closing the WinTun adapter (which removes all routes
-// attached to the adapter LUID, closes any WFP StrictRoute filters, and flushes Windows DNS cache).
+// StopForReconnect tears down WinTun adapter & routes while keeping Aether's WFP kill-switch
+// sublayer ARMED (TunLUID=0 -> blocks all non-Aether/non-loopback traffic) until the new TUN
+// comes up (CL-02).
+func (m *tunManager) StopForReconnect(cfg core.Config) {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+	if cfg.StrictMode && m.killSwitch != nil && m.killSwitch.Armed() {
+		var addrs []netip.Addr
+		if excl := m.exclusions.Load(); excl != nil {
+			addrs = excl.ServerAddrs
+		}
+		if err := m.killSwitch.HoldAcrossReconnect(addrs); err != nil && m.engine != nil {
+			m.engine.Logf("WARN: WFP kill-switch reconnect hold error: %v", err)
+		}
+		m.stopLocked(true)
+		return
+	}
+	m.stopLocked(false)
+}
+
+// Stop tears down Windows TUN cleanly, closing the WinTun adapter, disarming Aether's WFP
+// kill-switch sublayer, removing all routes, and flushing Windows DNS cache.
 func (m *tunManager) Stop() {
 	m.lifecycleMu.Lock()
 	defer m.lifecycleMu.Unlock()
-	m.stopLocked()
+	m.stopLocked(false)
 }
 
-func (m *tunManager) stopLocked() {
+func (m *tunManager) stopLocked(keepKillSwitch bool) {
 	wasActive := m.active.Swap(false)
 	m.mailMode.Store(false)
+	if !keepKillSwitch {
+		m.strictMode.Store(false)
+	}
 	m.strictRouteDisabled.Store(false)
 	m.ipv6Disabled.Store(false)
 	if m.engine != nil {
@@ -547,8 +608,17 @@ func (m *tunManager) stopLocked() {
 		_ = m.netMon.Close()
 		m.netMon = nil
 	}
+	if !keepKillSwitch && m.killSwitch != nil && m.killSwitch.Armed() {
+		if err := m.killSwitch.Disarm(); err != nil && m.engine != nil {
+			m.engine.Logf("WARN: WFP kill-switch disarm error: %v", err)
+		}
+	}
 	if wasActive && m.engine != nil {
-		m.engine.Logf("Windows TUN stopped cleanly; routes & DNS cache restored")
+		if keepKillSwitch && m.killSwitch != nil && m.killSwitch.Armed() {
+			m.engine.Logf("Windows TUN stopped for reconnect (WFP Kill Switch remains ARMED)")
+		} else {
+			m.engine.Logf("Windows TUN stopped cleanly; routes & DNS cache restored")
+		}
 	}
 }
 
@@ -758,6 +828,10 @@ func (m *tunManager) dialOuterBypassTUN(ctx context.Context, network, addr strin
 	return nil, err
 }
 
+type proxyOnlyBridger interface {
+	BridgeProxyOnly(io.ReadWriteCloser, string)
+}
+
 func (m *tunManager) bridgeDirectTCP(ctx context.Context, local net.Conn, dstAddr netip.Addr, target string) {
 	// If destination is already excluded from WinTun's routing table (e.g. RFC1918 LAN),
 	// delegate directly to engine.BridgeDirect so multi-homed LANs work and counters update.
@@ -778,9 +852,17 @@ func (m *tunManager) bridgeDirectTCP(ctx context.Context, local net.Conn, dstAdd
 	remote, err := m.dialDirectBypassTUN(dialCtx, netName, target)
 	cancel()
 	if err != nil {
-		// If no physical interface is known right now (e.g. interface flap), fall back
-		// safely to Helix tunnel rather than dropping or looping!
+		// CL-13: If no physical interface is known right now (e.g. interface flap), fall back
+		// strictly through the VPN proxy (never re-entering DialDirectContext in a WinTun loop!).
 		if _, _, _, hasPhys := m.defaultPhysicalInterface(); !hasPhys {
+			if pb, ok := any(m.engine).(proxyOnlyBridger); ok {
+				pb.BridgeProxyOnly(local, target)
+				return
+			}
+			if sr := m.engine.SplitRouter(); sr != nil && sr.Enabled() && sr.MatchIP(dstAddr) == core.RouteDirect {
+				_ = local.Close()
+				return
+			}
 			m.engine.Bridge(local, target)
 			return
 		}
@@ -819,7 +901,8 @@ func (m *tunManager) handleDNSPacket(query []byte, destination M.Socksaddr, writ
 	if m.engine != nil {
 		sr = m.engine.SplitRouter()
 	}
-	splitOn := sr != nil && sr.Enabled()
+	strictOn := m.strictMode.Load()
+	splitOn := !strictOn && sr != nil && sr.Enabled()
 	wantDirect := false
 	qname := ""
 	if splitOn {
@@ -829,15 +912,15 @@ func (m *tunManager) handleDNSPacket(query []byte, destination M.Socksaddr, writ
 		}
 	}
 
-	if cached, hit := m.dns.get(query); hit {
+	if cached, authDirect, hit := m.dns.getWithMeta(query); hit {
 		if ipv6Off {
 			cached, _ = stripDNSAAAARecords(cached)
 		}
 		if splitOn {
 			if addrs, ttl := extractDNSAnswerIPs(cached); len(addrs) > 0 {
-				if wantDirect {
+				if wantDirect && authDirect {
 					m.directIPs.MarkDirect(addrs, ttl, sr)
-				} else {
+				} else if !wantDirect {
 					m.directIPs.Unmark(addrs)
 				}
 			}
@@ -854,13 +937,16 @@ func (m *tunManager) handleDNSPacket(query []byte, destination M.Socksaddr, writ
 	}
 
 	var (
-		resp          []byte
-		err           error
-		usedDirectDNS bool
+		resp           []byte
+		err            error
+		usedDirectDNS  bool
+		directDNSAuth  bool
 	)
 	if wantDirect {
 		dctx, cancel := context.WithTimeout(parentCtx, 2500*time.Millisecond)
-		resp, err = directSecureDNSQueryWithDialer(dctx, qname, query, m.dialDirectBypassTUN)
+		// CL-02 + CL-04: Disable plaintext UDP/53 fallback under StrictMode, and track whether
+		// the direct response was obtained over authenticated encrypted DoT/DoH!
+		resp, directDNSAuth, err = directSecureDNSQueryWithPolicy(dctx, qname, query, m.dialDirectBypassTUN, !strictOn)
 		cancel()
 		if err == nil && len(resp) >= 12 {
 			usedDirectDNS = true
@@ -878,7 +964,8 @@ func (m *tunManager) handleDNSPacket(query []byte, destination M.Socksaddr, writ
 	if splitOn {
 		if addrs, ttl := extractDNSAnswerIPs(resp); len(addrs) > 0 {
 			if wantDirect {
-				if usedDirectDNS {
+				// CL-04: NEVER call MarkDirect on unauthenticated plaintext UDP/53 fallback replies!
+				if usedDirectDNS && directDNSAuth {
 					m.directIPs.MarkDirect(addrs, ttl, sr)
 				}
 			} else {
@@ -886,8 +973,8 @@ func (m *tunManager) handleDNSPacket(query []byte, destination M.Socksaddr, writ
 			}
 		}
 	}
-	if !wantDirect || usedDirectDNS {
-		m.dns.put(query, resp)
+	if !wantDirect || (usedDirectDNS && directDNSAuth) {
+		m.dns.putWithMeta(query, resp, usedDirectDNS && directDNSAuth)
 	}
 	_ = writePooledPacket(writer, resp, destination)
 }
@@ -1009,7 +1096,7 @@ func (h *winTunHandler) NewPacketConnectionEx(ctx context.Context, conn N.Packet
 			return false
 		}
 		addr := dst.Addr.Unmap()
-		if decideUDPRoute(sr, h.mgr.directIPs, addr) != core.RouteDirect {
+		if decideUDPRoutePort(sr, h.mgr.directIPs, addr, dst.Port) != core.RouteDirect {
 			return false
 		}
 		excl := h.mgr.exclusions.Load()
@@ -1186,7 +1273,7 @@ func (r *winUDPSplitRelay) ReadPacket(p []byte) (int, core.UDPAddr, error) {
 
 		if r.sr != nil && r.sr.Enabled() && dst.Addr.IsValid() {
 			addr := dst.Addr.Unmap()
-			if decideUDPRoute(r.sr, r.mgr.directIPs, addr) == core.RouteDirect {
+			if decideUDPRoutePort(r.sr, r.mgr.directIPs, addr, dst.Port) == core.RouteDirect {
 				excl := r.mgr.exclusions.Load()
 				if excl == nil || !excl.Contains(addr) {
 					// Public direct Split-Tunnel UDP (.ru / DNS-learned direct IP):

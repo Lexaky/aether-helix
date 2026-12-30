@@ -1,15 +1,17 @@
-# N9 + N21: Production Web-Server Front-End (nginx kTLS / Caddy) for Aether-Helix v6.0
+# N9 + N21: Production Web-Server Front-End (nginx kTLS / Caddy) for Aether-Helix XHTTP
 
-This folder provides drop-in front-end reverse-proxy configurations for **Approach N9** (real mainstream web server + real CA domain in front of Helix) and **Approach N21** (Linux Kernel TLS `kTLS` + `sendfile` zero-copy offload).
+This folder provides hardened reverse-proxy configurations for **Approach N9** (real mainstream web server + real CA domain in front of Helix-XHTTP) and **Approach N21** (Linux Kernel TLS `kTLS` + `sendfile` zero-copy offload).
 
-## Why this unifies N7 + N8 + N9 + N21
-`aether-server` v6.0 serves the authenticated full-duplex HTTP/2 bidirectional endpoint **`/wt/v6`** (`pkg/aether/h2connect`) and zero-TOFU Classic McEliece public key endpoint **`/api/v1/pdk`**. Putting `nginx` (with OpenSSL kTLS) or `Caddy` on `:443` gives:
-- Authentic **OpenSSL / BoringSSL JA4S**, **NewSessionTicket**, and **post-handshake TLS record sizing** (`H3`),
-- Authentic **CA certificate** (`Let's Encrypt`) and **SNI ↔ IP ↔ RTT consistency** (`N10`),
-- **Android 14–16 N7 Cronet (`android.net.http.HttpEngine`)** native `BidirectionalStream` compatibility with **0 KB APK overhead**,
-- **Linux Kernel TLS (`kTLS`)** offload (`>= 30%` CPU reduction per Gbps at high scale, `N21`).
+## Architecture (`-xhttp-origin` vs Reality `:443`)
+`aether-server`'s primary `-tcp-port` listener is wrapped in `reality.Listener`, which splices any non-Reality TLS ClientHello (including standard Nginx or Caddy TLS backends) directly to the cover donor. Therefore, reverse proxies **must** connect to `aether-server`'s dedicated loopback origin listener (`-xhttp-origin 127.0.0.1:8080`), which serves **`/api/v2/xhttp/`** (`pkg/aether/xhttp_carrier`) without Reality wrapping.
+
+Putting `nginx` (with OpenSSL kTLS) or `Caddy` on `:443` in front of `-xhttp-origin 127.0.0.1:8080` provides:
+- Authentic **OpenSSL / BoringSSL JA4S**, **NewSessionTicket**, and **post-handshake TLS record sizing**,
+- Authentic **CA certificate** (`Let's Encrypt`) and **SNI ↔ IP ↔ RTT consistency**,
+- **Linux Kernel TLS (`kTLS`)** offload (`>= 30%` CPU reduction per Gbps at high scale, `N21`),
+- Strict loopback isolation (or verified TLS 1.3 via `proxy_ssl_verify on` / `tls_trusted_ca_certs` for cross-host hops; never `tls_insecure_skip_verify`), per-IP connection/request rate limits, `server_tokens off`, and uncompressed binary streaming on `/api/v2/xhttp/`.
 
 ## 3-Step Activation (whenever a domain is attached)
-1. Start `aether-server` bound to loopback `-tcp-port 18443`.
-2. Load kernel TLS module: `sudo modprobe tls` (verify via `lsmod | grep tls`).
-3. Replace `YOUR_DOMAIN.EXAMPLE` in `nginx_ktls_h2.conf` (or `Caddyfile`), issue Let's Encrypt cert, and reload `nginx`/`caddy`.
+1. Start `aether-server` with `-xhttp-origin 127.0.0.1:8080` (bound strictly to loopback; keep `-xhttp-path /api/v2/xhttp`).
+2. Load kernel TLS module (for nginx): `sudo modprobe tls` (verify via `lsmod | grep tls`).
+3. Replace `YOUR_DOMAIN.EXAMPLE` in `nginx_ktls_h2.conf` (or `Caddyfile`), issue a Let's Encrypt certificate, and reload `nginx`/`caddy`.

@@ -1,26 +1,60 @@
 openapi: 3.0.0
 info:
   title: Helix-CensorLess Zero-Trust Serverless Bridge
-  version: 1.0.0
+  version: 2.0.0
+  description: >-
+    Stateless zero-trust relay for opaque Aether-Helix ciphertext.
+    Requires a 32+ character BRIDGE_TOKEN environment variable on the target
+    Cloud Function; requests lacking a matching X-Censorless-Token header are
+    rejected (404), and misconfigured functions fail closed (500).
+components:
+  securitySchemes:
+    BridgeToken:
+      type: apiKey
+      in: header
+      name: X-Censorless-Token
 paths:
   /ws:
     x-yc-apigateway-websocket-connect:
       x-yc-apigateway-integration:
         type: cloud_functions
         function_id: <REPLACE_WITH_YOUR_FUNCTION_ID>
+        timeout: "30"
     x-yc-apigateway-websocket-message:
       x-yc-apigateway-integration:
         type: cloud_functions
         function_id: <REPLACE_WITH_YOUR_FUNCTION_ID>
+        timeout: "30"
     x-yc-apigateway-websocket-disconnect:
       x-yc-apigateway-integration:
         type: cloud_functions
         function_id: <REPLACE_WITH_YOUR_FUNCTION_ID>
+        timeout: "30"
   /sync:
     post:
+      security:
+        - BridgeToken: []
+      parameters:
+        - name: X-Censorless-Token
+          in: header
+          required: true
+          schema:
+            type: string
+            minLength: 32
+        - name: X-Censorless-Session
+          in: header
+          required: false
+          schema:
+            type: string
+            maxLength: 256
       x-yc-apigateway-integration:
         type: cloud_functions
         function_id: <REPLACE_WITH_YOUR_FUNCTION_ID>
+        timeout: "30"
       responses:
         "200":
           description: Opaque sync chunk
+        "404":
+          description: Unauthorized / cover response
+        "413":
+          description: Payload exceeds 4 MiB cap

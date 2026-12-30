@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -35,22 +37,87 @@ type ProxyOptions struct {
 	SessionKey          string          // Optional per-session key for per-session resource limits
 }
 
-// Global server-side CmdConnectTCP concurrency cap (M-09 / Code-F-04).
+// Global and per-user server-side CmdConnectTCP concurrency caps & idle timeout (M-09 / CO-04).
 var (
-	maxServerTCPConnects    int64 = 4096
-	activeServerTCPConnects atomic.Int64
+	maxServerTCPConnects       int64 = 4096
+	maxServerTCPConnectsPerUser int64 = 256
+	activeServerTCPConnects    atomic.Int64
+	serverTCPTunnelIdleTimeout = 10 * time.Minute
+	localProxyMaxConns         = 512
 )
 
-func tryAcquireServerTCPConnect() bool {
-	for {
-		cur := activeServerTCPConnects.Load()
-		if cur >= maxServerTCPConnects {
-			return false
-		}
-		if activeServerTCPConnects.CompareAndSwap(cur, cur+1) {
-			return true
+type serverTCPConnectTracker struct {
+	mu        sync.Mutex
+	global    int64
+	perTenant map[string]int64
+}
+
+var serverTCPConnects = &serverTCPConnectTracker{
+	perTenant: make(map[string]int64, 64),
+}
+
+func proxyTenantKey(stream io.ReadWriteCloser, carrier string, opts ProxyOptions) string {
+	if opts.SessionKey != "" {
+		return opts.SessionKey
+	}
+	if up, ok := stream.(interface{ UserID() ([8]byte, bool) }); ok {
+		if uid, has := up.UserID(); has && uid != ([8]byte{}) {
+			return "user:" + hex.EncodeToString(uid[:])
 		}
 	}
+	if sp, ok := stream.(interface{ SessionID() string }); ok {
+		if id := sp.SessionID(); id != "" {
+			return "sess:" + id
+		}
+	}
+	if ra, ok := stream.(interface{ RemoteAddr() net.Addr }); ok {
+		if addr := ra.RemoteAddr(); addr != nil {
+			if host, _, err := net.SplitHostPort(addr.String()); err == nil && host != "" {
+				return "peer:" + host
+			}
+		}
+	}
+	return ""
+}
+
+func tryAcquireServerTCPConnectFor(tenantKey string) (func(), bool) {
+	serverTCPConnects.mu.Lock()
+	if serverTCPConnects.global >= maxServerTCPConnects {
+		serverTCPConnects.mu.Unlock()
+		return nil, false
+	}
+	if tenantKey != "" && maxServerTCPConnectsPerUser > 0 && serverTCPConnects.perTenant[tenantKey] >= maxServerTCPConnectsPerUser {
+		serverTCPConnects.mu.Unlock()
+		return nil, false
+	}
+	serverTCPConnects.global++
+	if tenantKey != "" {
+		serverTCPConnects.perTenant[tenantKey]++
+	}
+	activeServerTCPConnects.Store(serverTCPConnects.global)
+	serverTCPConnects.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			serverTCPConnects.mu.Lock()
+			serverTCPConnects.global--
+			if tenantKey != "" {
+				if n := serverTCPConnects.perTenant[tenantKey] - 1; n <= 0 {
+					delete(serverTCPConnects.perTenant, tenantKey)
+				} else {
+					serverTCPConnects.perTenant[tenantKey] = n
+				}
+			}
+			activeServerTCPConnects.Store(serverTCPConnects.global)
+			serverTCPConnects.mu.Unlock()
+		})
+	}, true
+}
+
+func tryAcquireServerTCPConnect() bool {
+	_, ok := tryAcquireServerTCPConnectFor("")
+	return ok
 }
 
 var blockedUpstreamPrefixes = []netip.Prefix{
@@ -283,14 +350,16 @@ func HandleServerStreamFullWithOptions(stream io.ReadWriteCloser, carrier string
 	if zt, ok := stream.(interface{ ZeroRTTTarget() string }); ok {
 		if target := zt.ZeroRTTTarget(); target != "" {
 			defer stream.Close()
-			if !tryAcquireServerTCPConnect() {
+			tenantKey := proxyTenantKey(stream, carrier, opts)
+			releaseTCP, ok := tryAcquireServerTCPConnectFor(tenantKey)
+			if !ok {
 				if rec != nil {
-					rec.Record(diag.Event{Level: "warn", Carrier: carrier, Kind: "stream_err", Target: target, ErrClass: "tcp_limit_exceeded", Error: "global CmdConnectTCP concurrency limit reached"})
+					rec.Record(diag.Event{Level: "warn", Carrier: carrier, Kind: "stream_err", Target: target, ErrClass: "tcp_limit_exceeded", Error: "CmdConnectTCP concurrency limit reached"})
 					rec.Record(diag.Event{Carrier: carrier, Kind: "stream_done"})
 				}
 				return
 			}
-			defer activeServerTCPConnects.Add(-1)
+			defer releaseTCP()
 			dialStart := time.Now()
 			dialCtx, dialCancel := context.WithTimeout(parentCtx, 10*time.Second)
 			remote, err := DialUpstreamContext(dialCtx, target, opts.AllowPrivateForTest)
@@ -311,7 +380,7 @@ func HandleServerStreamFullWithOptions(stream io.ReadWriteCloser, carrier string
 			if rec != nil {
 				rec.Record(diag.Event{Carrier: carrier, Kind: "stream_ok", Target: target, DurationMs: dialMs})
 			}
-			tx, rx, ttfbMs, errUp, errDown := pipeBidirectionalStatsContext(parentCtx, stream, remote, nil, nil)
+			tx, rx, ttfbMs, errUp, errDown := pipeBidirectionalStatsContextWithIdle(parentCtx, stream, remote, nil, nil, serverTCPTunnelIdleTimeout)
 			if rec != nil {
 				if ttfbMs > 0 {
 					rec.Record(diag.Event{Carrier: carrier, Kind: "ttfb", Target: target, DurationMs: ttfbMs})
@@ -426,15 +495,17 @@ func HandleServerStreamFullWithOptions(stream io.ReadWriteCloser, carrier string
 		return
 	case CmdConnectTCP:
 		target := string(tb)
-		if !tryAcquireServerTCPConnect() {
+		tenantKey := proxyTenantKey(stream, carrier, opts)
+		releaseTCP, ok := tryAcquireServerTCPConnectFor(tenantKey)
+		if !ok {
 			if rec != nil {
-				rec.Record(diag.Event{Level: "warn", Carrier: carrier, Kind: "stream_err", Target: target, ErrClass: "tcp_limit_exceeded", Error: "global CmdConnectTCP concurrency limit reached"})
+				rec.Record(diag.Event{Level: "warn", Carrier: carrier, Kind: "stream_err", Target: target, ErrClass: "tcp_limit_exceeded", Error: "CmdConnectTCP concurrency limit reached"})
 				rec.Record(diag.Event{Carrier: carrier, Kind: "stream_done"})
 			}
 			_, _ = stream.Write([]byte{0x01})
 			return
 		}
-		defer activeServerTCPConnects.Add(-1)
+		defer releaseTCP()
 		dialStart := time.Now()
 		dialCtx, dialCancel := context.WithTimeout(parentCtx, 10*time.Second)
 		remote, err := DialUpstreamContext(dialCtx, target, opts.AllowPrivateForTest)
@@ -464,7 +535,7 @@ func HandleServerStreamFullWithOptions(stream io.ReadWriteCloser, carrier string
 		if rec != nil {
 			rec.Record(diag.Event{Carrier: carrier, Kind: "stream_ok", Target: target, DurationMs: dialMs})
 		}
-		tx, rx, ttfbMs, errUp, errDown := pipeBidirectionalStatsContext(parentCtx, stream, remote, nil, nil)
+		tx, rx, ttfbMs, errUp, errDown := pipeBidirectionalStatsContextWithIdle(parentCtx, stream, remote, nil, nil, serverTCPTunnelIdleTimeout)
 		if rec != nil {
 			if ttfbMs > 0 {
 				rec.Record(diag.Event{Carrier: carrier, Kind: "ttfb", Target: target, DurationMs: ttfbMs})
@@ -537,6 +608,11 @@ func pipeBidirectionalStats(a, b io.ReadWriteCloser, txCounter, rxCounter *atomi
 // pipeBidirectionalStatsContext splices a <-> b and immediately closes both sides when ctx is
 // canceled (e.g. Server.Close() or ClientEngine.Stop()), preventing 15s half-close wedges (MEM-P1-3).
 func pipeBidirectionalStatsContext(ctx context.Context, a, b io.ReadWriteCloser, txCounter, rxCounter *atomic.Int64) (tx, rx int64, ttfbMs float64, errAB, errBA error) {
+	return pipeBidirectionalStatsContextWithIdle(ctx, a, b, txCounter, rxCounter, 0)
+}
+
+// pipeBidirectionalStatsContextWithIdle splices a <-> b with an optional bidirectional idle timeout (CO-04).
+func pipeBidirectionalStatsContextWithIdle(ctx context.Context, a, b io.ReadWriteCloser, txCounter, rxCounter *atomic.Int64, idleTimeout time.Duration) (tx, rx int64, ttfbMs float64, errAB, errBA error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -553,14 +629,17 @@ func pipeBidirectionalStatsContext(ctx context.Context, a, b io.ReadWriteCloser,
 		baDone         atomic.Bool
 		lastABProgress atomic.Int64
 		lastBAProgress atomic.Int64
+		lastAnyProg    atomic.Int64
 
 		graceMu      sync.Mutex
 		graceTimer   *time.Timer
+		idleTimer    *time.Timer
 		pipeFinished bool
 	)
 	nowNs := started.UnixNano()
 	lastABProgress.Store(nowNs)
 	lastBAProgress.Store(nowNs)
+	lastAnyProg.Store(nowNs)
 
 	// Immediately tear down both sockets on server/engine shutdown without waiting for half-close grace.
 	stopCtxWatch := context.AfterFunc(ctx, func() {
@@ -570,11 +649,46 @@ func pipeBidirectionalStatsContext(ctx context.Context, a, b io.ReadWriteCloser,
 			graceTimer.Stop()
 			graceTimer = nil
 		}
+		if idleTimer != nil {
+			idleTimer.Stop()
+			idleTimer = nil
+		}
 		graceMu.Unlock()
 		_ = a.Close()
 		_ = b.Close()
 	})
 	defer stopCtxWatch()
+
+	if idleTimeout > 0 {
+		var checkIdle func()
+		checkIdle = func() {
+			graceMu.Lock()
+			if pipeFinished {
+				graceMu.Unlock()
+				return
+			}
+			idle := time.Since(time.Unix(0, lastAnyProg.Load()))
+			if idle < idleTimeout && ctx.Err() == nil {
+				rem := idleTimeout - idle
+				if rem < 10*time.Millisecond {
+					rem = 10 * time.Millisecond
+				}
+				idleTimer = time.AfterFunc(rem, checkIdle)
+				graceMu.Unlock()
+				return
+			}
+			pipeFinished = true
+			idleTimer = nil
+			graceMu.Unlock()
+			_ = a.Close()
+			_ = b.Close()
+		}
+		graceMu.Lock()
+		if !pipeFinished {
+			idleTimer = time.AfterFunc(idleTimeout, checkIdle)
+		}
+		graceMu.Unlock()
+	}
 
 	scheduleHalfCloseGuard := func(grace time.Duration, lastAct *atomic.Int64) {
 		if ctx.Err() != nil {
@@ -618,7 +732,9 @@ func pipeBidirectionalStatsContext(ctx context.Context, a, b io.ReadWriteCloser,
 		for {
 			nr, rerr := a.Read(buf)
 			if nr > 0 {
-				lastABProgress.Store(time.Now().UnixNano())
+				ts := time.Now().UnixNano()
+				lastABProgress.Store(ts)
+				lastAnyProg.Store(ts)
 				nw, werr := b.Write(buf[:nr])
 				total += int64(nw)
 				if txCounter != nil && nw > 0 {
@@ -678,7 +794,9 @@ func pipeBidirectionalStatsContext(ctx context.Context, a, b io.ReadWriteCloser,
 		for {
 			nr, rerr := b.Read(buf)
 			if nr > 0 {
-				lastBAProgress.Store(time.Now().UnixNano())
+				ts := time.Now().UnixNano()
+				lastBAProgress.Store(ts)
+				lastAnyProg.Store(ts)
 				if first {
 					ttfbMs = float64(time.Since(started).Milliseconds())
 					first = false
@@ -738,8 +856,67 @@ func pipeBidirectionalStatsContext(ctx context.Context, a, b io.ReadWriteCloser,
 	if graceTimer != nil {
 		graceTimer.Stop()
 	}
+	if idleTimer != nil {
+		idleTimer.Stop()
+	}
 	graceMu.Unlock()
 	return tx, rx, ttfbMs, errAB, errBA
+}
+
+// isLocalProxyTargetBlocked enforces CL-06 local proxy target safety:
+//   - ALWAYS blocks self-proxy loops targeting the proxy listener's own address (preventing self-recursion DoS).
+//   - Blocks loopback and unspecified targets (127.0.0.0/8, ::1, localhost, 0.0.0.0, ::, ::ffff:127.0.0.0/104)
+//     unless AllowPrivateForTest is explicitly enabled for local loopback tests.
+func isLocalProxyTargetBlocked(target string, listenerAddr net.Addr) (bool, string) {
+	host, portStr, err := net.SplitHostPort(strings.TrimSpace(target))
+	if err != nil || host == "" || portStr == "" {
+		return true, "invalid target"
+	}
+	port, perr := strconv.Atoi(portStr)
+	if perr != nil || port < 1 || port > 65535 {
+		return true, "invalid port"
+	}
+	cleanHost := strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
+	ip, ipErr := netip.ParseAddr(cleanHost)
+	isLoopOrUnspec := cleanHost == "localhost" || strings.HasSuffix(cleanHost, ".localhost")
+	if ipErr == nil {
+		u := ip.WithZone("").Unmap()
+		if u.IsLoopback() || u.IsUnspecified() {
+			isLoopOrUnspec = true
+		}
+	}
+
+	// Self-proxy recursion check ALWAYS enforced (even when AllowPrivateForTest is set).
+	if listenerAddr != nil {
+		if lHost, lPortStr, lerr := net.SplitHostPort(listenerAddr.String()); lerr == nil && lPortStr == portStr {
+			cleanLHost := strings.ToLower(strings.Trim(strings.TrimSpace(lHost), "[]"))
+			if cleanHost == cleanLHost || isLoopOrUnspec {
+				return true, "self-proxy target blocked"
+			}
+		}
+	}
+
+	if !AllowPrivateForTest.Load() && isLoopOrUnspec {
+		return true, "loopback target blocked"
+	}
+	return false, ""
+}
+
+// hasForbiddenProxyBrowserHeader reports whether req carries Origin or Sec-Fetch-* headers
+// indicating a cross-origin browser/DNS-rebinding request to the local proxy (CL-06).
+func hasForbiddenProxyBrowserHeader(hdr http.Header) bool {
+	if hdr == nil {
+		return false
+	}
+	if strings.TrimSpace(hdr.Get("Origin")) != "" {
+		return true
+	}
+	for k := range hdr {
+		if strings.HasPrefix(strings.ToLower(k), "sec-fetch-") {
+			return true
+		}
+	}
+	return false
 }
 
 // =============================================================================
@@ -767,13 +944,27 @@ func ServeSOCKS5ObservedContext(ctx context.Context, ln net.Listener, dialFn Dia
 
 // ServeSOCKS5WithUDPContext runs a standard RFC 1928 SOCKS5 server supporting both CONNECT (0x01)
 // and UDP ASSOCIATE (0x03, when udpFn != nil, loopback-only UDP socket torn down on TCP close).
+// CL-06: Bounds concurrent local proxy handler goroutines with a semaphore (default 512).
 func ServeSOCKS5WithUDPContext(ctx context.Context, ln net.Listener, dialFn DialTargetFunc, udpFn UDPRelayFunc, txCounter, rxCounter, activeConns *atomic.Int64, logf func(string, ...any), obs ProxyObserver) {
+	maxC := localProxyMaxConns
+	if maxC <= 0 {
+		maxC = 512
+	}
+	sem := make(chan struct{}, maxC)
 	for {
 		c, err := ln.Accept()
 		if err != nil {
 			return
 		}
-		go handleSOCKS5Conn(ctx, c, dialFn, udpFn, txCounter, rxCounter, activeConns, logf, obs)
+		select {
+		case sem <- struct{}{}:
+			go func(conn net.Conn) {
+				defer func() { <-sem }()
+				handleSOCKS5Conn(ctx, conn, dialFn, udpFn, txCounter, rxCounter, activeConns, logf, obs)
+			}(c)
+		default:
+			_ = c.Close()
+		}
 	}
 }
 
@@ -846,6 +1037,14 @@ func handleSOCKS5Conn(ctx context.Context, c net.Conn, dialFn DialTargetFunc, ud
 	}
 
 	target := net.JoinHostPort(host, strconv.Itoa(int(port)))
+	// CL-06: Reject loopback/self-proxy targets to prevent local service pivoting and self-recursion DoS.
+	if blocked, reason := isLocalProxyTargetBlocked(target, c.LocalAddr()); blocked {
+		if logf != nil {
+			logf("SOCKS5 target %s rejected (%s)", target, reason)
+		}
+		_, _ = c.Write([]byte{0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		return
+	}
 
 	t0 := time.Now()
 	remote, err := dialFn(target)
@@ -986,12 +1185,25 @@ func ServeHTTPProxyObserved(ln net.Listener, dialFn DialTargetFunc, txCounter, r
 }
 
 func ServeHTTPProxyObservedContext(ctx context.Context, ln net.Listener, dialFn DialTargetFunc, txCounter, rxCounter, activeConns *atomic.Int64, logf func(string, ...any), obs ProxyObserver) {
+	maxC := localProxyMaxConns
+	if maxC <= 0 {
+		maxC = 512
+	}
+	sem := make(chan struct{}, maxC)
 	for {
 		c, err := ln.Accept()
 		if err != nil {
 			return
 		}
-		go handleHTTPProxyConn(ctx, c, dialFn, txCounter, rxCounter, activeConns, logf, obs)
+		select {
+		case sem <- struct{}{}:
+			go func(conn net.Conn) {
+				defer func() { <-sem }()
+				handleHTTPProxyConn(ctx, conn, dialFn, txCounter, rxCounter, activeConns, logf, obs)
+			}(c)
+		default:
+			_ = c.Close()
+		}
 	}
 }
 
@@ -1008,13 +1220,39 @@ func handleHTTPProxyConn(ctx context.Context, c net.Conn, dialFn DialTargetFunc,
 		return
 	}
 	_ = c.SetReadDeadline(time.Time{})
-	target := req.Host
+
+	// CL-06: Reject browser DNS-rebinding / cross-origin requests carrying Origin or Sec-Fetch-* headers.
+	if hasForbiddenProxyBrowserHeader(req.Header) {
+		_, _ = c.Write([]byte("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"))
+		return
+	}
+	// CL-06: Reject origin-form HTTP requests (e.g. GET / HTTP/1.1); require CONNECT or absolute-form http(s):// URL.
+	if req.Method != http.MethodConnect {
+		if req.URL == nil || !req.URL.IsAbs() || strings.TrimSpace(req.URL.Host) == "" ||
+			(!strings.EqualFold(req.URL.Scheme, "http") && !strings.EqualFold(req.URL.Scheme, "https")) {
+			_, _ = c.Write([]byte("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"))
+			return
+		}
+	}
+
+	target := strings.TrimSpace(req.Host)
+	if target == "" && req.URL != nil {
+		target = strings.TrimSpace(req.URL.Host)
+	}
 	if _, _, err := net.SplitHostPort(target); err != nil {
 		if req.Method == http.MethodConnect {
 			target = net.JoinHostPort(target, "443")
 		} else {
 			target = net.JoinHostPort(target, "80")
 		}
+	}
+	// CL-06: Reject loopback/self-proxy targets to prevent local service pivoting and self-recursion DoS.
+	if blocked, reason := isLocalProxyTargetBlocked(target, c.LocalAddr()); blocked {
+		if logf != nil {
+			logf("HTTP proxy target %s rejected (%s)", target, reason)
+		}
+		_, _ = c.Write([]byte("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"))
+		return
 	}
 
 	t0 := time.Now()

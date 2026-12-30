@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -620,6 +621,26 @@ var hrrMagicRandom = [32]byte{
 	0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
 }
 
+// sanitizeSNI clamps SNI to <=253 bytes of printable RFC 1035 hostname ASCII ([A-Za-z0-9.-]) (CO-10).
+func sanitizeSNI(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if len(raw) > 253 {
+		raw = raw[:253]
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
 // tryParseClientHelloSummary extracts safe structural metadata from a reassembled ClientHello.
 // Returns nil until the full handshake length is buffered. Never copies SessionID or Random!
 func tryParseClientHelloSummary(hs []byte, recLens []int, interUs []int64, keepSNI bool) *ClientHelloSummary {
@@ -688,7 +709,7 @@ func tryParseClientHelloSummary(hs []byte, recLens []int, interUs []int64, keepS
 			if keepSNI && len(extData) >= 5 {
 				nameLen := int(binary.BigEndian.Uint16(extData[3:5]))
 				if 5+nameLen <= len(extData) && extData[2] == 0x00 {
-					sum.SNI = string(extData[5 : 5+nameLen])
+					sum.SNI = sanitizeSNI(string(extData[5 : 5+nameLen]))
 				}
 			}
 		case 0x0010: // ALPN

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -582,6 +583,12 @@ func (t *udpRelaySlotTracker) stats(sessionKey string) (global, sess int64) {
 func udpRelaySessionKey(stream io.ReadWriteCloser, carrier string, opts ProxyOptions) string {
 	if opts.SessionKey != "" {
 		return opts.SessionKey
+	}
+	// CO-04: Prefer per-user identity, then per-session conflux.Stream.SessionID(), fixing "carrier:helix" collision.
+	if up, ok := stream.(interface{ UserID() ([8]byte, bool) }); ok {
+		if uid, has := up.UserID(); has && uid != ([8]byte{}) {
+			return "user:" + hex.EncodeToString(uid[:])
+		}
 	}
 	if sp, ok := stream.(interface{ SessionID() string }); ok {
 		if id := sp.SessionID(); id != "" {
@@ -1339,6 +1346,19 @@ func handleServerUDPDatagram(parentCtx context.Context, sess *conflux.Session, f
 		return
 	}
 
+	// CO-04: Validate framed datagram syntax (and literal SSRF) BEFORE allocating map entry, channel, goroutine, or UDP socket!
+	dst, _, derr := decodeUDPDatagramBytes(firstPayload)
+	if derr != nil || !dst.IsValid() {
+		return
+	}
+	bypassSSRF := opts.AllowPrivateForTest || AllowPrivateForTest.Load()
+	if !bypassSSRF && dst.Addr.IsValid() && IsBlockedUpstreamIP(dst.Addr) {
+		if rec != nil {
+			rec.Record(diag.Event{Level: "warn", Carrier: "helix", Kind: "stream_err", Target: dst.String(), ErrClass: "ssrf_blocked", Error: ErrSSRFBlocked.Error()})
+		}
+		return
+	}
+
 	pkt := make([]byte, len(firstPayload))
 	copy(pkt, firstPayload)
 	key := serverDatagramFlowKey{sess: sess, flowID: flowID}
@@ -1350,9 +1370,14 @@ func handleServerUDPDatagram(parentCtx context.Context, sess *conflux.Session, f
 		return
 	}
 
+	// CO-04: Key slot quotas per-user (user:<hex>) when authenticated, else per-session.
 	sessKey := opts.SessionKey
 	if sessKey == "" {
-		sessKey = "conflux:" + sess.IDHex
+		if uid, ok := sess.UserID(); ok && uid != ([8]byte{}) {
+			sessKey = "user:" + hex.EncodeToString(uid[:])
+		} else {
+			sessKey = "conflux:" + sess.IDHex
+		}
 	}
 	releaseSlot, ok := serverUDPRelaySlots.acquire(sessKey)
 	if !ok {
@@ -1767,14 +1792,15 @@ func (e *ClientEngine) BridgeUDPWithRoute(ctx context.Context, local PacketRelay
 	}()
 
 	var (
-		stateMu      sync.Mutex
-		localWriteMu sync.Mutex
-		relaySess    *UDPRelaySession
-		directSocks  *relayUDPSocketPair
-		directCache  map[string]cachedUDPIP
-		closed       bool
-		wg           sync.WaitGroup
-		lastAct      atomic.Int64
+		stateMu            sync.Mutex
+		localWriteMu       sync.Mutex
+		relaySess          *UDPRelaySession
+		directSocks        *relayUDPSocketPair
+		directCache        map[string]cachedUDPIP
+		directAllowedPeers = newAllowedUDPPeerLRU(udpRelayAllowedPeersCap) // CO-12: filter unsolicited direct UDP RX
+		closed             bool
+		wg                 sync.WaitGroup
+		lastAct            atomic.Int64
 	)
 	lastAct.Store(time.Now().UnixNano())
 
@@ -1823,6 +1849,10 @@ func (e *ClientEngine) BridgeUDPWithRoute(ctx context.Context, local PacketRelay
 						continue
 					}
 					return
+				}
+				// CO-12: Enforce Address-Restricted Cone filtering on client direct UDP RX (drop unsolicited peers without refreshing lastAct).
+				if !directAllowedPeers.Contains(from.Addr().Unmap()) {
+					continue
 				}
 				lastAct.Store(time.Now().UnixNano())
 				src := UDPAddrFromAddrPort(from)
@@ -1998,6 +2028,7 @@ func (e *ClientEngine) BridgeUDPWithRoute(ctx context.Context, local PacketRelay
 				}
 				continue
 			}
+			directAllowedPeers.Allow(dstAP.Addr())
 			nw, werr := ds.WriteTo(readBuf[:n], dstAP)
 			if werr != nil {
 				if bridgeCtx.Err() != nil {

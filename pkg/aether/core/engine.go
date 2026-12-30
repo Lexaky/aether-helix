@@ -159,6 +159,7 @@ type ClientEngine struct {
 	carrierWinsMu     sync.Mutex
 	carrierWins       map[string]int64
 	udpAttachActive   atomic.Bool
+	certPinIdx        atomic.Int32 // CO-07: active index into dual ECDSA/RSA SPKI ServerCertPin list
 	lastConnectErr    string
 	lastConnectReason string
 
@@ -661,9 +662,36 @@ func (e *ClientEngine) Start(cfg Config) error {
 	if cfg.SNI == "" {
 		cfg.SNI = defaultSNIFromDonor()
 	}
+	// CO-01: Force split tunneling OFF under StrictMode and reject overbroad DirectDomains.
+	if cfg.StrictMode {
+		cfg.SplitTunnel = false
+	}
+	for _, rule := range cfg.DirectDomains {
+		if err := ValidateDirectDomainRule(rule); err != nil {
+			return err
+		}
+	}
+	// TR-11: Reject test-only insecure switches unless target host is loopback.
+	if err := validateTestOnlyInsecureFlags(cfg); err != nil {
+		return err
+	}
+	// CO-01 / CL-06: Enforce strict loopback bind on non-empty SocksAddr/HTTPAddr (empty disables listening).
+	socksAddr := strings.TrimSpace(cfg.SocksAddr)
+	httpAddr := strings.TrimSpace(cfg.HTTPAddr)
+	if !cfg.AllowNonLoopbackProxyForTest {
+		if socksAddr != "" && !IsLoopbackListenAddr(socksAddr) {
+			return fmt.Errorf("socks_addr %q must be a loopback address (127.0.0.1 or ::1)", cfg.SocksAddr)
+		}
+		if httpAddr != "" && !IsLoopbackListenAddr(httpAddr) {
+			return fmt.Errorf("http_addr %q must be a loopback address (127.0.0.1 or ::1)", cfg.HTTPAddr)
+		}
+	}
+	cfg.SocksAddr = socksAddr
+	cfg.HTTPAddr = httpAddr
 
-	// CODE-P1-07 / M-01: Fail closed immediately if ServerStaticPub (spub), ServerCertPin (certpin),
-	// ShortID, or production PSK entropy is invalid.
+	// CODE-P1-07 / M-01 / CO-03: Fail closed immediately if ServerStaticPub (spub), ServerCertPin (certpin),
+	// ShortID, or production PSK entropy is invalid across top-level config AND ALL Endpoints[0..N].
+	e.certPinIdx.Store(0)
 	if _, err := e.buildRealityDialOptions(cfg); err != nil {
 		return err
 	}
@@ -680,9 +708,12 @@ func (e *ClientEngine) Start(cfg Config) error {
 			return err
 		}
 	}
-	// CODE-P0-06: Explicit cronet mode strictly requires a valid WebPKI domain host (never raw IP).
+	if err := validateAllEndpoints(cfg, false); err != nil {
+		return err
+	}
+	// CODE-P0-06 / CL-09: Explicit cronet mode strictly requires a valid unpinned WebPKI domain host.
 	if cfg.Carrier == CarrierCronet && !IsCronetEligible(cfg) {
-		return fmt.Errorf("cronet carrier requires a WebPKI domain host (not raw IP %q)", cfg.ServerHost)
+		return fmt.Errorf("cronet carrier requires an unpinned WebPKI domain host (not raw IP or pinned Reality host %q)", cfg.ServerHost)
 	}
 
 	runCtx, runCancel := context.WithCancel(context.Background())
@@ -732,16 +763,25 @@ func (e *ClientEngine) Start(cfg Config) error {
 		}
 	}
 
-	socksLn, err := netutil.ListenTCPNoMPTCP(context.Background(), "tcp", cfg.SocksAddr)
-	if err != nil {
-		e.stopLocked()
-		return fmt.Errorf("listen socks5 %s: %w", cfg.SocksAddr, err)
+	var socksLn, httpLn net.Listener
+	if cfg.SocksAddr != "" {
+		var err error
+		socksLn, err = netutil.ListenTCPNoMPTCP(context.Background(), "tcp", cfg.SocksAddr)
+		if err != nil {
+			e.stopLocked()
+			return fmt.Errorf("listen socks5 %s: %w", cfg.SocksAddr, err)
+		}
 	}
-	httpLn, err := netutil.ListenTCPNoMPTCP(context.Background(), "tcp", cfg.HTTPAddr)
-	if err != nil {
-		_ = socksLn.Close()
-		e.stopLocked()
-		return fmt.Errorf("listen http %s: %w", cfg.HTTPAddr, err)
+	if cfg.HTTPAddr != "" {
+		var err error
+		httpLn, err = netutil.ListenTCPNoMPTCP(context.Background(), "tcp", cfg.HTTPAddr)
+		if err != nil {
+			if socksLn != nil {
+				_ = socksLn.Close()
+			}
+			e.stopLocked()
+			return fmt.Errorf("listen http %s: %w", cfg.HTTPAddr, err)
+		}
 	}
 
 	e.mu.Lock()
@@ -801,14 +841,19 @@ func (e *ClientEngine) Start(cfg Config) error {
 			return e.BridgeUDPWithRoute(assocCtx, local, nil, 0)
 		}
 	}
-	go ServeSOCKS5WithUDPContext(runCtx, socksLn, e.DialTarget, socksUDPFn, &e.txBytes, &e.rxBytes, &e.activeConns, e.Logf, obs)
-	go ServeHTTPProxyObservedContext(runCtx, httpLn, e.DialTarget, &e.txBytes, &e.rxBytes, &e.activeConns, e.Logf, obs)
+	if socksLn != nil {
+		go ServeSOCKS5WithUDPContext(runCtx, socksLn, e.DialTarget, socksUDPFn, &e.txBytes, &e.rxBytes, &e.activeConns, e.Logf, obs)
+	}
+	if httpLn != nil {
+		go ServeHTTPProxyObservedContext(runCtx, httpLn, e.DialTarget, &e.txBytes, &e.rxBytes, &e.activeConns, e.Logf, obs)
+	}
 
 	if col := e.getTelemetry(); col != nil {
 		if col.HostRole() == "pc" {
 			col.SetNetType(telemetry.DetectLocalNetType())
 		}
-		if col.Dir() != "" && !isLoopbackTestHost(cfg.ServerHost) && cfg.Carrier != CarrierMail && !e.disableBenignSampler.Load() {
+		// CO-09: Gate BenignSampler strictly OFF under StrictMode (in addition to loopback/Mail/explicit disable).
+		if col.Dir() != "" && !cfg.StrictMode && !isLoopbackTestHost(cfg.ServerHost) && cfg.Carrier != CarrierMail && !e.disableBenignSampler.Load() {
 			osProf := reality.OSProfileAuto
 			if col.HostRole() == "android" {
 				osProf = reality.OSProfileAndroid
@@ -824,6 +869,7 @@ func (e *ClientEngine) Start(cfg Config) error {
 					return netutil.NewNoMPTCPDialer(10*time.Second).DialContext(dctx, network, addr)
 				},
 				OSProfile: osProf,
+				OuterPQ:   cfg.OuterPQ,
 			})
 			e.telemetryMu.Lock()
 			prev := e.benignSampler

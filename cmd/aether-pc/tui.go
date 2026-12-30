@@ -173,6 +173,7 @@ type tuiModel struct {
 	modalTitle    string
 	modalHint     string
 	modalFieldKey string
+	modalSecret   bool
 	inputRunes    []rune
 	inputCursor   int
 }
@@ -422,10 +423,18 @@ func (m tuiModel) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func zeroRunes(rs []rune) {
+	for i := range rs {
+		rs[i] = 0
+	}
+}
+
 func (m tuiModel) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.Type {
 	case tea.KeyEsc:
 		m.modal = modalNone
+		m.modalSecret = false
+		zeroRunes(m.inputRunes)
 		m.inputRunes = nil
 		m.inputCursor = 0
 		return m, nil
@@ -435,6 +444,8 @@ func (m tuiModel) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		kind := m.modal
 		fieldKey := m.modalFieldKey
 		m.modal = modalNone
+		m.modalSecret = false
+		zeroRunes(m.inputRunes)
 		m.inputRunes = nil
 		m.inputCursor = 0
 
@@ -505,6 +516,7 @@ func (m tuiModel) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.KeyCtrlU:
+		zeroRunes(m.inputRunes)
 		m.inputRunes = nil
 		m.inputCursor = 0
 		return m, nil
@@ -622,8 +634,10 @@ func (m tuiModel) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	case "i":
 		m.modal = modalImportURI
+		m.modalSecret = false
 		m.modalTitle = "Импорт конфигурации aether://"
 		m.modalHint = "Ctrl+V вставить из буфера Windows • Enter импортировать (или пустой Enter = из буфера) • Esc отмена"
+		zeroRunes(m.inputRunes)
 		m.inputRunes = nil
 		m.inputCursor = 0
 		return m, nil
@@ -707,13 +721,22 @@ func (m tuiModel) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			if item.kind == fieldBool || item.kind == fieldEnum {
 				m.cycleCurrentSetting(1)
 			} else if keyStr == "enter" {
-				curVal := m.rawSettingValue(item.key)
 				m.modal = modalEditField
 				m.modalFieldKey = item.key
 				m.modalTitle = "Изменить: " + item.label
-				m.modalHint = item.hint + " • Ctrl+V вставка • Ctrl+U очистить • Enter сохранить • Esc отмена"
-				m.inputRunes = []rune(curVal)
-				m.inputCursor = len(m.inputRunes)
+				if item.kind == fieldSecret {
+					// CL-07: Never pre-populate or echo plaintext PSK/MailPass inside TUI edit modal!
+					m.modalSecret = true
+					m.modalHint = "Введите новое значение (оставьте пустым чтобы не менять) • Ctrl+V вставка • Enter сохранить • Esc отмена"
+					m.inputRunes = nil
+					m.inputCursor = 0
+				} else {
+					curVal := m.rawSettingValue(item.key)
+					m.modalSecret = false
+					m.modalHint = item.hint + " • Ctrl+V вставка • Ctrl+U очистить • Enter сохранить • Esc отмена"
+					m.inputRunes = []rune(curVal)
+					m.inputCursor = len(m.inputRunes)
+				}
 			}
 		default:
 			switch hk {
@@ -810,13 +833,9 @@ func (m tuiModel) triggerReconnectApply() (tea.Model, tea.Cmd) {
 	wasTun := m.tunActive
 	m.busyLabel = "Применение настроек..."
 	return m, func() tea.Msg {
-		if err := app.Connect(); err != nil {
+		// CL-02: Reconnect keeps Aether's StrictMode WFP kill-switch armed across TUN restart!
+		if err := app.Reconnect(wasTun); err != nil {
 			return actionDoneMsg{notice: "Ошибка переподключения: " + err.Error(), isErr: true}
-		}
-		if wasTun {
-			if err := app.ToggleTUN(true); err != nil {
-				return actionDoneMsg{notice: "Переподключено, но TUN не поднялся: " + err.Error(), isErr: true}
-			}
 		}
 		return actionDoneMsg{notice: "Настройки применены, туннель перезапущен"}
 	}
@@ -870,6 +889,10 @@ func (m tuiModel) triggerToggleSplit() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	c := m.app.Config()
+	if c.StrictMode && !c.SplitTunnel {
+		m.setNotice("Split Tunneling недоступен при активном StrictMode (WFP Kill Switch)", true)
+		return m, nil
+	}
 	c.SplitTunnel = !c.SplitTunnel
 	if err := m.app.saveConfig(c); err != nil {
 		m.setNotice("Ошибка сохранения конфига: "+err.Error(), true)
@@ -1039,9 +1062,16 @@ func (m *tuiModel) cycleCurrentSetting(delta int) {
 	c := m.app.Config()
 	switch item.key {
 	case "split_tunnel":
+		if c.StrictMode && !c.SplitTunnel {
+			m.setNotice("Split Tunneling запрещён при активном StrictMode (отключите StrictMode сначала)", true)
+			return
+		}
 		c.SplitTunnel = !c.SplitTunnel
 	case "strict_mode":
 		c.StrictMode = !c.StrictMode
+		if c.StrictMode {
+			c.SplitTunnel = false
+		}
 	case "udp_relay":
 		c.UDPRelay = !c.UDPRelay
 	case "donor_auto":
@@ -1133,7 +1163,13 @@ func (m *tuiModel) applyTextField(key, val string) error {
 	case "alt_snis":
 		c.AltSNIs = parseCSVList(val)
 	case "direct_domains":
-		c.DirectDomains = parseCSVList(val)
+		parsed := parseCSVList(val)
+		for _, entry := range parsed {
+			if !isSafeDirectDomainEntry(entry) {
+				return fmt.Errorf("недопустимый широкий диапазон или домен в direct_domains: %q", entry)
+			}
+		}
+		c.DirectDomains = parsed
 	case "proxy_domains":
 		c.ProxyDomains = parseCSVList(val)
 	case "spub":
@@ -1158,10 +1194,16 @@ func (m *tuiModel) applyTextField(key, val string) error {
 		if val == "" {
 			val = "127.0.0.1:10808"
 		}
+		if !isLoopbackHostPort(val) {
+			return fmt.Errorf("локальный SOCKS5 должен быть loopback (127.0.0.1 / [::1] / localhost)")
+		}
 		c.SocksAddr = val
 	case "http_addr":
 		if val == "" {
 			val = "127.0.0.1:10809"
+		}
+		if !isLoopbackHostPort(val) {
+			return fmt.Errorf("локальный HTTP Proxy должен быть loopback (127.0.0.1 / [::1] / localhost)")
 		}
 		c.HTTPAddr = val
 	case "mail_imap":
@@ -1901,8 +1943,15 @@ func (m tuiModel) renderModal(w, h int) string {
 	}
 	inW := boxW - 6
 
-	// Build horizontal scrolling window around inputCursor
+	// Build horizontal scrolling window around inputCursor (masked with '*' for secret fields, CL-07).
 	rs := m.inputRunes
+	if m.modalSecret && len(rs) > 0 {
+		masked := make([]rune, len(rs))
+		for i := range masked {
+			masked[i] = '*'
+		}
+		rs = masked
+	}
 	cur := m.inputCursor
 	if cur < 0 {
 		cur = 0

@@ -22,6 +22,7 @@ Adversarial DPI Oracle (4 independent hostile detectors):
 """
 
 import argparse
+import atexit
 import json
 import math
 import os
@@ -123,13 +124,29 @@ def _js_divergence_bits(p: Dict[Any, float], q: Dict[Any, float]) -> float:
     return 0.5 * (kl_pm + kl_qm)
 
 
+_CENSOREMU_TMPDIR: Optional[tempfile.TemporaryDirectory] = None
 _CENSOREMU_BIN: Optional[Path] = None
 _CENSOREMU_CACHE: Dict[Tuple[str, bool], Dict[str, Any]] = {}
 
 
+def _cleanup_censoremu_tmpdir() -> None:
+    global _CENSOREMU_TMPDIR, _CENSOREMU_BIN
+    tmpdir = _CENSOREMU_TMPDIR
+    _CENSOREMU_TMPDIR = None
+    _CENSOREMU_BIN = None
+    if tmpdir is not None:
+        try:
+            tmpdir.cleanup()
+        except OSError:
+            pass
+
+
+atexit.register(_cleanup_censoremu_tmpdir)
+
+
 def _ensure_censoremu_binary() -> Optional[Path]:
-    """Builds tools/censoremu_eval once into a temp exe for fast deterministic loopback scoring (R9)."""
-    global _CENSOREMU_BIN
+    """Builds tools/censoremu_eval once into a private 0700 temp dir cleaned on exit (R9, OP-10)."""
+    global _CENSOREMU_TMPDIR, _CENSOREMU_BIN
     if _CENSOREMU_BIN is not None and _CENSOREMU_BIN.exists():
         return _CENSOREMU_BIN
     if shutil.which("go") is None:
@@ -137,8 +154,10 @@ def _ensure_censoremu_binary() -> Optional[Path]:
     repo_root = Path(__file__).resolve().parents[2]
     if not (repo_root / "tools" / "censoremu_eval" / "main.go").exists():
         return None
+    _cleanup_censoremu_tmpdir()
+    tmpdir = tempfile.TemporaryDirectory(prefix="aether_censoremu_")
     suffix = ".exe" if os.name == "nt" else ""
-    out_bin = Path(tempfile.gettempdir()) / f"aether_censoremu_eval_{os.getpid()}{suffix}"
+    out_bin = Path(tmpdir.name) / f"aether_censoremu_eval{suffix}"
     proc = subprocess.run(
         ["go", "build", "-o", str(out_bin), "./tools/censoremu_eval"],
         cwd=str(repo_root),
@@ -147,7 +166,9 @@ def _ensure_censoremu_binary() -> Optional[Path]:
         timeout=90,
     )
     if proc.returncode != 0 or not out_bin.exists():
+        tmpdir.cleanup()
         return None
+    _CENSOREMU_TMPDIR = tmpdir
     _CENSOREMU_BIN = out_bin
     return _CENSOREMU_BIN
 

@@ -68,17 +68,7 @@ type optServerCarriers struct {
 	cover http.Handler
 }
 
-func newStaticCoverHandler() http.Handler {
-	const page = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Edge Gateway</title></head><body><h1>Service Operational</h1></body></html>"
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "public, max-age=300")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(page))
-	})
-}
-
-func startOptServerCarriers(_ context.Context, _ ServerConfig, _ tls.Certificate, _ *http.ServeMux, _ *conflux.ServerRegistry, _ *diag.Recorder, _ ProxyOptions, _ func(*http.Request) bool) (*optServerCarriers, error) {
+func startOptServerCarriers(_ context.Context, _ ServerConfig, _ string, _ tls.Certificate, _ *http.ServeMux, _ *conflux.ServerRegistry, _ *diag.Recorder, _ ProxyOptions, _ func(*http.Request) bool) (*optServerCarriers, error) {
 	return &optServerCarriers{cover: newStaticCoverHandler()}, nil
 }
 

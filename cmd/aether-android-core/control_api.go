@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -25,6 +26,7 @@ type tunController interface {
 	Active() bool
 	ResetDNSConn()
 	SetMailMode(enabled bool)
+	SetIPv6Disabled(disabled bool)
 	ResetNetwork()
 	StopTun()
 }
@@ -113,13 +115,76 @@ func writeJSONError(w http.ResponseWriter, code int, msg string) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
 }
 
+func isLoopbackHost(raw string) bool {
+	h := strings.Trim(strings.TrimSpace(raw), "[]")
+	if h == "" {
+		return false
+	}
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(h)
+	return err == nil && ip.Unmap().IsLoopback()
+}
+
+func isLoopbackHostPort(addr string) bool {
+	h, p, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil || strings.TrimSpace(p) == "" {
+		return false
+	}
+	return isLoopbackHost(h)
+}
+
+// validateAndroidProxyAddrs enforces CL-06: Android TUN disables local SOCKS5/HTTP listeners by default,
+// and if an address is explicitly supplied it must be strictly loopback.
+func validateAndroidProxyAddrs(cfg core.Config) error {
+	if s := strings.TrimSpace(cfg.SocksAddr); s != "" && !isLoopbackHostPort(s) {
+		return fmt.Errorf("socks_addr must be empty or loopback (got %q)", s)
+	}
+	if h := strings.TrimSpace(cfg.HTTPAddr); h != "" && !isLoopbackHostPort(h) {
+		return fmt.Errorf("http_addr must be empty or loopback (got %q)", h)
+	}
+	return nil
+}
+
+// validateAndroidTestFlags enforces TR-11: insecure test toggles (xhttp_insecure_test / mail_plain_test)
+// may ONLY target loopback addresses and are rejected for all remote hosts across /api/start, /api/probe,
+// and /api/mail-probe.
+func validateAndroidTestFlags(cfg core.Config) error {
+	if cfg.XHTTPInsecureSkipVerify {
+		target := strings.TrimSpace(cfg.XHTTPDialIP)
+		if target == "" {
+			target = strings.TrimSpace(cfg.ServerHost)
+		}
+		if !isLoopbackHost(target) {
+			return fmt.Errorf("xhttp_insecure_test is only permitted for loopback hosts")
+		}
+	}
+	for i, ep := range cfg.Endpoints {
+		if !ep.XHTTPInsecureSkipVerify {
+			continue
+		}
+		target := strings.TrimSpace(ep.XHTTPDialIP)
+		if target == "" {
+			target = strings.TrimSpace(ep.ServerHost)
+		}
+		if !isLoopbackHost(target) {
+			return fmt.Errorf("endpoints[%d].xhttp_insecure_test is only permitted for loopback hosts", i)
+		}
+	}
+	if cfg.MailInsecurePlainTCP {
+		imapAddr := strings.TrimSpace(cfg.EffectiveMailIMAPAddr())
+		if !isLoopbackHostPort(imapAddr) {
+			return fmt.Errorf("mail_plain_test is only permitted for loopback IMAP addresses")
+		}
+	}
+	return nil
+}
+
 func applyAndroidConfigDefaults(cfg *core.Config) {
-	if cfg.SocksAddr == "" {
-		cfg.SocksAddr = "127.0.0.1:10808"
-	}
-	if cfg.HTTPAddr == "" {
-		cfg.HTTPAddr = "127.0.0.1:10809"
-	}
+	// CL-06: Do NOT open unused 127.0.0.1:10808/10809 TCP proxies on Android TUN by default.
+	cfg.SocksAddr = strings.TrimSpace(cfg.SocksAddr)
+	cfg.HTTPAddr = strings.TrimSpace(cfg.HTTPAddr)
 	if cfg.TCPPort == 0 {
 		cfg.TCPPort = core.DefaultTCPPort
 	}
@@ -190,8 +255,9 @@ func newControlMuxWithDialer(engine *core.ClientEngine, tunMgr tunController, cr
 			return
 		}
 		var netMeta struct {
-			NetType   string   `json:"net_type"`
-			SystemDNS []string `json:"system_dns"`
+			NetType      string   `json:"net_type"`
+			SystemDNS    []string `json:"system_dns"`
+			IPv6Disabled *bool    `json:"ipv6_disabled"`
 		}
 		if json.Unmarshal(rawBody, &netMeta) == nil {
 			if strings.TrimSpace(netMeta.NetType) != "" {
@@ -203,8 +269,21 @@ func newControlMuxWithDialer(engine *core.ClientEngine, tunMgr tunController, cr
 			if nid := buildAndroidNetIdentity(netMeta.NetType, netMeta.SystemDNS); nid != "" {
 				engine.NotifyNetworkIdentity(nid)
 			}
+			if netMeta.IPv6Disabled != nil {
+				tunMgr.SetIPv6Disabled(*netMeta.IPv6Disabled)
+			}
 		}
 		applyAndroidConfigDefaults(&cfg)
+		if err := validateAndroidProxyAddrs(cfg); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := validateAndroidTestFlags(cfg); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		// CL-10: Cleanly detach any stale Go TUN reader before restarting the engine.
+		tunMgr.StopTun()
 		tunMgr.SetMailMode(cfg.Carrier == core.CarrierMail)
 		if err := engine.Start(cfg); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -212,6 +291,28 @@ func newControlMuxWithDialer(engine *core.ClientEngine, tunMgr tunController, cr
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(engine.Status())
+	})
+
+	// CL-10: Allows Android VpnService to notify Go core when IPv6 TUN route setup fails
+	// so handleDNSPacket strips AAAA/HTTPS/SVCB records (preventing silent IPv6 bypass leaks).
+	mux.HandleFunc("/api/tun-config", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSONError(w, http.StatusMethodNotAllowed, "POST only")
+			return
+		}
+		var req struct {
+			IPv6Disabled bool `json:"ipv6_disabled"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		tunMgr.SetIPv6Disabled(req.IPv6Disabled)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":            true,
+			"ipv6_disabled": req.IPv6Disabled,
+		})
 	})
 
 	mux.HandleFunc("/api/stop", func(w http.ResponseWriter, r *http.Request) {
@@ -288,6 +389,14 @@ func newControlMuxWithDialer(engine *core.ClientEngine, tunMgr tunController, cr
 			return
 		}
 		applyAndroidConfigDefaults(&cfg)
+		if err := validateAndroidProxyAddrs(cfg); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := validateAndroidTestFlags(cfg); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		rep := engine.RunSelfProbe(cfg)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(rep)
@@ -315,6 +424,14 @@ func newControlMuxWithDialer(engine *core.ClientEngine, tunMgr tunController, cr
 			outer.SetSystemDNS(netMeta.SystemDNS)
 		}
 		applyAndroidConfigDefaults(&cfg)
+		if err := validateAndroidProxyAddrs(cfg); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := validateAndroidTestFlags(cfg); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		res, perr := engine.ProbeMailCarrierContext(r.Context(), cfg)
 		out := struct {
 			OK           bool    `json:"ok"`

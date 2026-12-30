@@ -1,25 +1,39 @@
 # =============================================================================
 # N9: Production Caddy v2 Front-End (Automatic ACME TLS + Native HTTP/2 & HTTP/3)
-#     in front of Aether-Helix v6.0 `/wt/v6` & `/api/v1/pdk`
+#     in front of Aether-Helix `-xhttp-origin` (`/api/v2/xhttp/`)
+#
+# Security hardening (OP-07):
+#   - Routes strictly `/api/v2/xhttp*` to local loopback `-xhttp-origin 127.0.0.1:8080`
+#     (NEVER to reality.Listener `:18443`, and NEVER with `tls_insecure_skip_verify`).
+#   - Removes deleted `/api/v1/pdk` and `/api/v1/watm` endpoints.
+#   - Applies `encode zstd gzip` ONLY to the static cover site, never over encrypted
+#     reverse-proxied tunnel streams.
 # =============================================================================
 
 YOUR_DOMAIN.EXAMPLE {
-    encode zstd gzip
-
-    # N8/N7 Full-duplex unbuffered reverse proxy to local Aether-Helix v6.0 backend
-    @helix_wt path /wt/v6 /api/v1/pdk /api/v1/watm /api/v1/probe
-    handle @helix_wt {
-        reverse_proxy https://127.0.0.1:18443 {
+    # Helix-XHTTP Split-HTTP carrier -> local loopback `aether-server -xhttp-origin 127.0.0.1:8080`
+    # IMPORTANT: Only use plaintext `http://127.0.0.1:8080` on the same host loopback.
+    # For cross-host hops, use `https://origin.internal.example:8443` with strict TLS verification
+    # (`tls_trusted_ca_certs` + `tls_server_name`) and NEVER `tls_insecure_skip_verify`.
+    @helix_xhttp path /api/v2/xhttp /api/v2/xhttp/*
+    handle @helix_xhttp {
+        request_body {
+            max_size 4MB
+        }
+        reverse_proxy http://127.0.0.1:8080 {
             flush_interval -1
             transport http {
-                tls_insecure_skip_verify
-                versions h2 1.1
+                versions 1.1
+                # Cross-host TLS upstream template (if using `https://` backend):
+                # tls_trusted_ca_certs /etc/caddy/certs/aether-origin-ca.pem
+                # tls_server_name origin.internal.example
             }
         }
     }
 
-    # Authentic public cover site for any active prober
+    # Authentic public cover site for any active prober (compression scoped strictly here)
     handle {
+        encode zstd gzip
         root * /var/www/html
         file_server
     }

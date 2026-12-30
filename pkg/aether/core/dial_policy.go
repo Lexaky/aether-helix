@@ -4,8 +4,10 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -27,6 +29,8 @@ import (
 
 const (
 	defaultNetworkProfileTTL  = 24 * time.Hour
+	maxNetworkProfileTTL      = 7 * 24 * time.Hour // CO-13: cap loaded profile ExpiresAt <= now+7d
+	maxNetworkStoreReadBytes  = 1 << 20            // CO-13: bound AttachStore read to 1 MiB
 	defaultMaxNetworkProfiles = 32
 
 	// silentDropStrikes is how many independent plain ClientHello timeouts are blamed on the SNI
@@ -180,13 +184,31 @@ func (p *DialPolicy) AttachStore(path string) error {
 	if p.storePath == "" {
 		return nil
 	}
-	raw, err := os.ReadFile(p.storePath)
-	if err != nil {
-		if os.IsNotExist(err) {
+	// CO-13: Reject symlinks/non-regular files and bound store read to 1 MiB.
+	fi, lerr := os.Lstat(p.storePath)
+	if lerr != nil {
+		if os.IsNotExist(lerr) {
 			return nil
 		}
-		// Unreadable store must not prevent startup (§C2.4).
 		p.storeRecoveries++
+		return nil
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		p.storeRecoveries++
+		p.storePath = ""
+		return nil
+	}
+	f, err := os.Open(p.storePath)
+	if err != nil {
+		p.storeRecoveries++
+		return nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxNetworkStoreReadBytes+1))
+	_ = f.Close()
+	if err != nil || len(raw) > maxNetworkStoreReadBytes {
+		p.storeRecoveries++
+		_, _ = rand.Read(p.netSalt[:])
+		p.netProfiles = make(map[string]NetworkProfile, 8)
 		return nil
 	}
 	var st persistedNetworkStore
@@ -206,10 +228,14 @@ func (p *DialPolicy) AttachStore(path string) error {
 	}
 	copy(p.netSalt[:], saltBytes)
 	now := p.now()
+	maxExpires := now.Add(maxNetworkProfileTTL)
 	loaded := make(map[string]NetworkProfile, len(st.Profiles))
 	for k, prof := range st.Profiles {
 		if k == "" || now.After(prof.ExpiresAt) {
 			continue
+		}
+		if prof.ExpiresAt.After(maxExpires) {
+			prof.ExpiresAt = maxExpires
 		}
 		loaded[k] = prof
 	}
@@ -257,15 +283,29 @@ func (p *DialPolicy) persistLocked() {
 	if err != nil {
 		return
 	}
+	if fi, lerr := os.Lstat(p.storePath); lerr == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			return
+		}
+	}
 	dir := filepath.Dir(p.storePath)
 	if dir != "" && dir != "." {
-		_ = os.MkdirAll(dir, 0700)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return
+		}
 	}
 	tmp, err := os.CreateTemp(dir, ".aether-netprof-*")
 	if err != nil {
 		return
 	}
 	tmpName := tmp.Name()
+	if runtime.GOOS != "windows" {
+		if err := tmp.Chmod(0o600); err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+			return
+		}
+	}
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
@@ -276,7 +316,12 @@ func (p *DialPolicy) persistLocked() {
 		_ = os.Remove(tmpName)
 		return
 	}
-	_ = os.Chmod(tmpName, 0600)
+	if fi, lerr := os.Lstat(p.storePath); lerr == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			_ = os.Remove(tmpName)
+			return
+		}
+	}
 	if err := os.Rename(tmpName, p.storePath); err != nil {
 		_ = os.Remove(tmpName)
 	}
@@ -350,8 +395,14 @@ func (p *DialPolicy) AllowedArms(candidates []string, cfg Config, carrier string
 }
 
 // NetworkKey returns the local salted BLAKE3-128 hex key for a raw local network identity.
-// Never contains plaintext SSID/gateway/interface strings.
+// Never contains plaintext SSID/gateway/interface strings. Protected by p.mu (CO-13).
 func (p *DialPolicy) NetworkKey(rawIdentity string) string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.networkKeyLocked(rawIdentity)
+}
+
+func (p *DialPolicy) networkKeyLocked(rawIdentity string) string {
 	norm := strings.ToLower(strings.TrimSpace(rawIdentity))
 	if norm == "" {
 		return ""
@@ -556,7 +607,7 @@ func (p *DialPolicy) currentSNILocked(candidates []string, fallbackSNI string, n
 func (p *DialPolicy) RememberedProfile(rawIdentity string) (NetworkProfile, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	k := p.NetworkKey(rawIdentity)
+	k := p.networkKeyLocked(rawIdentity)
 	if k == "" {
 		return NetworkProfile{}, false
 	}
@@ -679,7 +730,7 @@ func (p *DialPolicy) Observe(ev DialEvent) DialDecision {
 
 	switch ev.Kind {
 	case DialEventNetworkChanged:
-		newKey := p.NetworkKey(ev.NetworkIdentity)
+		newKey := p.networkKeyLocked(ev.NetworkIdentity)
 		// §2.4: Same-network route flap on Windows (identical salted network key) MUST NOT
 		// wipe learned working state (WorkingSNI, fragmentation suppression, OuterPQ choice).
 		if newKey != "" && newKey == p.currentNetKey {

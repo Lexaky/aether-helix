@@ -32,8 +32,9 @@ var (
 )
 
 type dnsCacheEntry struct {
-	resp      []byte
-	expiresAt time.Time
+	resp       []byte
+	expiresAt  time.Time
+	authDirect bool
 }
 
 type dnsCache struct {
@@ -211,23 +212,32 @@ func parseDNSMinTTL(resp []byte) (time.Duration, bool) {
 }
 
 func (c *dnsCache) get(query []byte) ([]byte, bool) {
+	resp, _, ok := c.getWithMeta(query)
+	return resp, ok
+}
+
+func (c *dnsCache) getWithMeta(query []byte) ([]byte, bool, bool) {
 	k := dnsCacheKey(query)
 	if k == "" {
-		return nil, false
+		return nil, false, false
 	}
 	now := c.now()
 	c.mu.RLock()
 	ent, ok := c.entries[k]
 	c.mu.RUnlock()
 	if !ok || now.After(ent.expiresAt) || len(ent.resp) < 12 {
-		return nil, false
+		return nil, false, false
 	}
 	out := append([]byte(nil), ent.resp...)
 	out[0], out[1] = query[0], query[1]
-	return out, true
+	return out, ent.authDirect, true
 }
 
 func (c *dnsCache) put(query, resp []byte) {
+	c.putWithMeta(query, resp, false)
+}
+
+func (c *dnsCache) putWithMeta(query, resp []byte, authDirect bool) {
 	k := dnsCacheKey(query)
 	if k == "" {
 		return
@@ -254,8 +264,9 @@ func (c *dnsCache) put(query, resp []byte) {
 		}
 	}
 	c.entries[k] = dnsCacheEntry{
-		resp:      append([]byte(nil), resp...),
-		expiresAt: now.Add(ttl),
+		resp:       append([]byte(nil), resp...),
+		expiresAt:  now.Add(ttl),
+		authDirect: authDirect,
 	}
 	c.mu.Unlock()
 }

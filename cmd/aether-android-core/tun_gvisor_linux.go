@@ -22,11 +22,10 @@ type trackedGVisorLinuxTun struct {
 }
 
 func (t *trackedGVisorLinuxTun) WritePacket(pkt *stack.PacketBuffer) (int, error) {
-	if t.closing.Load() {
+	if !t.enterIO() {
 		return 0, os.ErrClosed
 	}
-	t.wg.Add(1)
-	defer t.wg.Done()
+	defer t.leaveIO()
 	return t.gvisor.WritePacket(pkt)
 }
 
@@ -40,11 +39,10 @@ type trackedGVisorTun struct {
 }
 
 func (t *trackedGVisorTun) WritePacket(pkt *stack.PacketBuffer) (int, error) {
-	if t.closing.Load() {
+	if !t.enterIO() {
 		return 0, os.ErrClosed
 	}
-	t.wg.Add(1)
-	defer t.wg.Done()
+	defer t.leaveIO()
 	return t.gvisor.WritePacket(pkt)
 }
 

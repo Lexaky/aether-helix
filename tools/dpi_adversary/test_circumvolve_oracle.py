@@ -41,6 +41,14 @@ class TestCircumvolveRealCensorEmuOracle(unittest.TestCase):
         self.assertTrue(sc_oob["rst_single_seg_ch"])
         self.assertFalse(sc_oob["yota_aws_freeze_urg"])
 
+        # OP-10: verify binary lives in a private TemporaryDirectory and cleans up cleanly
+        self.assertIsNotNone(circumvolve._CENSOREMU_TMPDIR)
+        tmp_dir = Path(circumvolve._CENSOREMU_TMPDIR.name)
+        self.assertTrue(tmp_dir.name.startswith("aether_censoremu_"))
+        self.assertEqual(circumvolve._CENSOREMU_BIN.parent, tmp_dir)
+        circumvolve._cleanup_censoremu_tmpdir()
+        self.assertFalse(tmp_dir.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

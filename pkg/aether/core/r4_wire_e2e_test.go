@@ -204,14 +204,14 @@ func TestR4WireXHTTPAndHLXAEndToEnd(t *testing.T) {
 	sawR4Header := false
 	authHdrMu.Lock()
 	for _, h := range observedAuthHeaders {
-		if strings.HasPrefix(h, "Bearer r4.") {
+		if strings.HasPrefix(h, "Bearer r4v2.") || strings.HasPrefix(h, "Bearer r4.") {
 			sawR4Header = true
 			break
 		}
 	}
 	authHdrMu.Unlock()
 	if !sawR4Header {
-		t.Fatalf("mock CDN edge did not observe any 'Bearer r4.' PQ anonymous auth header")
+		t.Fatalf("mock CDN edge did not observe any 'Bearer r4v2.'/'Bearer r4.' PQ anonymous auth header")
 	}
 
 	// 3. Verify Alice's revocation kicks her active R4-wire session immediately!

@@ -24,9 +24,10 @@ var (
 	procOpenClip      = user32DLL.NewProc("OpenClipboard")
 	procCloseClip     = user32DLL.NewProc("CloseClipboard")
 	procEmptyClip     = user32DLL.NewProc("EmptyClipboard")
-	procGetClipData   = user32DLL.NewProc("GetClipboardData")
-	procSetClipData   = user32DLL.NewProc("SetClipboardData")
-	procGlobalAlloc   = kernel32DLL.NewProc("GlobalAlloc")
+	procGetClipData           = user32DLL.NewProc("GetClipboardData")
+	procSetClipData           = user32DLL.NewProc("SetClipboardData")
+	procRegisterClipboardFmtW = user32DLL.NewProc("RegisterClipboardFormatW")
+	procGlobalAlloc           = kernel32DLL.NewProc("GlobalAlloc")
 	procGlobalFree    = kernel32DLL.NewProc("GlobalFree")
 	procGlobalLock    = kernel32DLL.NewProc("GlobalLock")
 	procGlobalUnlock  = kernel32DLL.NewProc("GlobalUnlock")
@@ -115,7 +116,58 @@ func readClipboardText() (string, error) {
 	return string(utf16.Decode(raw[:n])), nil
 }
 
-// writeClipboardText writes plain UTF-16 text to the Windows clipboard.
+// registerClipboardFormat registers a named Win32 clipboard format (e.g.
+// CanIncludeInClipboardHistory / ExcludeClipboardContentFromMonitorProcessing, CL-07).
+func registerClipboardFormat(name string) uintptr {
+	ptr, err := syscall.UTF16PtrFromString(name)
+	if err != nil {
+		return 0
+	}
+	fmtID, _, _ := procRegisterClipboardFmtW.Call(uintptr(unsafe.Pointer(ptr)))
+	return fmtID
+}
+
+// allocClipboardDWORD allocates a moveable 4-byte HGLOBAL containing a DWORD value.
+func allocClipboardDWORD(val uint32) uintptr {
+	hMem, _, _ := procGlobalAlloc.Call(gmemMoveable, 4)
+	if hMem == 0 {
+		return 0
+	}
+	ptr, _, _ := procGlobalLock.Call(hMem)
+	if ptr == 0 {
+		_, _, _ = procGlobalFree.Call(hMem)
+		return 0
+	}
+	_, _, _ = procRtlMoveMemory.Call(ptr, uintptr(unsafe.Pointer(&val)), 4)
+	_, _, _ = procGlobalUnlock.Call(hMem)
+	return hMem
+}
+
+// setSensitiveClipboardMarkers attaches Windows 10/11 privacy formats so copied secrets
+// (aether:// URIs containing PSK) are excluded from Clipboard History (Win+V),
+// Cloud Clipboard Sync, and clipboard monitor tools (CL-07).
+func setSensitiveClipboardMarkers() {
+	for _, fmtName := range []string{
+		"CanIncludeInClipboardHistory",
+		"ExcludeClipboardContentFromMonitorProcessing",
+	} {
+		fmtID := registerClipboardFormat(fmtName)
+		if fmtID == 0 {
+			continue
+		}
+		hZero := allocClipboardDWORD(0)
+		if hZero == 0 {
+			continue
+		}
+		r, _, _ := procSetClipData.Call(fmtID, hZero)
+		if r == 0 {
+			_, _, _ = procGlobalFree.Call(hZero)
+		}
+	}
+}
+
+// writeClipboardText writes plain UTF-16 text to the Windows clipboard and marks it sensitive
+// (excluding it from Windows Clipboard History and Cloud Sync, CL-07).
 // Allocates and populates the HGLOBAL buffer BEFORE calling OpenClipboard/EmptyClipboard
 // and locks OS thread affinity so allocation failures never wipe the user's clipboard
 // and CloseClipboard always runs on the owning OS thread (M-14 / Code-F-07).
@@ -169,5 +221,7 @@ func writeClipboardText(text string) error {
 		return errors.New("SetClipboardData failed")
 	}
 	// Ownership of hMem transferred to Windows clipboard on success.
+	// Attach Windows Clipboard History & Monitor exclusion markers (DWORD 0, CL-07).
+	setSensitiveClipboardMarkers()
 	return nil
 }

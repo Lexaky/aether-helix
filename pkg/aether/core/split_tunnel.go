@@ -1,11 +1,81 @@
 package core
 
 import (
+	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"slices"
 	"strings"
 )
+
+// ErrOverbroadSplitRule is returned when a direct_domains rule is a catch-all or overbroad CIDR
+// that would bypass the VPN tunnel for broad public internet ranges (CO-01 / CL-03).
+var ErrOverbroadSplitRule = errors.New("overbroad direct_domains rule rejected")
+
+// ValidateDirectDomainRule validates a single user/URI-supplied direct_domains entry (CO-01).
+// Rejects catch-alls (".", "*", "*."), wildcard-bearing labels, single-label TLD catch-alls ("com", "net"),
+// unspecified IPs ("0.0.0.0", "::"), IPv4 CIDRs broader than /16, and IPv6 CIDRs broader than /32.
+func ValidateDirectDomainRule(raw string) error {
+	trimmed := strings.TrimSpace(strings.ToLower(raw))
+	if trimmed == "" {
+		return fmt.Errorf("%w: empty rule", ErrOverbroadSplitRule)
+	}
+	s := strings.TrimPrefix(trimmed, "domain:")
+	s = strings.TrimPrefix(s, "full:")
+	s = strings.TrimSpace(s)
+	if s == "" || s == "." || s == "*" || s == "*." {
+		return fmt.Errorf("%w: catch-all rule %q", ErrOverbroadSplitRule, raw)
+	}
+	s = strings.TrimPrefix(s, "*.")
+	if strings.Contains(s, "*") {
+		return fmt.Errorf("%w: wildcard rule %q", ErrOverbroadSplitRule, raw)
+	}
+	s = strings.TrimLeft(s, ".")
+	s = strings.TrimRight(s, ".")
+	if s == "" {
+		return fmt.Errorf("%w: catch-all rule %q", ErrOverbroadSplitRule, raw)
+	}
+	if strings.ContainsAny(s, " \t\r\n") {
+		return fmt.Errorf("%w: whitespace in rule %q", ErrOverbroadSplitRule, raw)
+	}
+	if pfx, err := netip.ParsePrefix(s); err == nil {
+		addr := pfx.Addr()
+		bits := pfx.Bits()
+		if addr.Is4In6() {
+			if bits-96 < 16 {
+				return fmt.Errorf("%w: IPv4-mapped CIDR %q broader than /16", ErrOverbroadSplitRule, raw)
+			}
+			return nil
+		}
+		if addr.Is4() {
+			if bits < 16 {
+				return fmt.Errorf("%w: IPv4 CIDR %q broader than /16", ErrOverbroadSplitRule, raw)
+			}
+			return nil
+		}
+		if bits < 32 {
+			return fmt.Errorf("%w: IPv6 CIDR %q broader than /32", ErrOverbroadSplitRule, raw)
+		}
+		return nil
+	}
+	if ip, err := netip.ParseAddr(s); err == nil {
+		if ip.WithZone("").Unmap().IsUnspecified() {
+			return fmt.Errorf("%w: unspecified IP %q", ErrOverbroadSplitRule, raw)
+		}
+		return nil
+	}
+	if strings.Contains(s, "/") {
+		return fmt.Errorf("%w: invalid CIDR %q", ErrOverbroadSplitRule, raw)
+	}
+	if !strings.Contains(s, ".") {
+		return fmt.Errorf("%w: single-label TLD catch-all %q", ErrOverbroadSplitRule, raw)
+	}
+	if strings.Contains(s, "..") {
+		return fmt.Errorf("%w: empty label in %q", ErrOverbroadSplitRule, raw)
+	}
+	return nil
+}
 
 // RouteAction determines whether a destination is sent through the Helix tunnel or dialed directly.
 type RouteAction uint8
@@ -169,9 +239,11 @@ type SplitRouter struct {
 }
 
 // NewSplitRouter builds an immutable SplitRouter from Config.
+// When cfg.StrictMode is true, split tunneling is forced OFF (CO-01).
+// Catch-all or overbroad DirectDomains entries are rejected defensively.
 func NewSplitRouter(cfg Config) *SplitRouter {
 	r := &SplitRouter{
-		enabled:            cfg.SplitTunnel,
+		enabled:            cfg.SplitTunnel && !cfg.StrictMode,
 		forceProxyDomains:  make(map[string]struct{}, len(defaultForceProxyDomains)+len(cfg.ProxyDomains)),
 		forceProxyPrefixes: slices.Clone(defaultForceProxyPrefixes),
 		directTLDs:         make(map[string]struct{}, len(defaultDirectTLDs)),
@@ -188,6 +260,9 @@ func NewSplitRouter(cfg Config) *SplitRouter {
 		r.directDomains[d] = struct{}{}
 	}
 	for _, raw := range cfg.DirectDomains {
+		if err := ValidateDirectDomainRule(raw); err != nil {
+			continue
+		}
 		if norm := normalizeRuleHost(raw); norm != "" {
 			if pfx, err := netip.ParsePrefix(norm); err == nil {
 				r.directPrefixes = append(r.directPrefixes, pfx)

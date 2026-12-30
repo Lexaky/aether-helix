@@ -151,6 +151,11 @@ func TestConfigSplitTunnelURIRoundTrip(t *testing.T) {
 }
 
 func TestClientEngineSplitTunnelDirectBypassSOCKS5AndHTTP(t *testing.T) {
+	// CL-06 blocks loopback targets on local SOCKS5/HTTP proxies by default; opt in explicitly
+	// for this loopback echo split-tunnel bypass test.
+	prevPriv := AllowPrivateForTest.Swap(true)
+	defer AllowPrivateForTest.Store(prevPriv)
+
 	// Start a local TCP echo server (loopback IP -> matched as Direct when SplitTunnel=true).
 	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

@@ -255,16 +255,26 @@ public final class AetherCoreBridge {
     public static boolean sendTunFd(Context ctx, FileDescriptor fd) {
         String sockPath = getTunSockPath(ctx);
         for (int attempt = 0; attempt < 10; attempt++) {
+            String token = loadSessionToken(ctx);
+            if (token == null || token.isEmpty()) {
+                Log.w(TAG, "sendTunFd attempt " + attempt + " skipped: session API token unavailable");
+                try { Thread.sleep(150); } catch (InterruptedException ignored) {}
+                continue;
+            }
             try (LocalSocket ls = new LocalSocket(LocalSocket.SOCKET_STREAM)) {
                 ls.connect(new LocalSocketAddress(sockPath, LocalSocketAddress.Namespace.FILESYSTEM));
                 ls.setSoTimeout(3000);
                 verifySameUidPeer(ls);
                 ls.setFileDescriptorsForSend(new FileDescriptor[]{fd});
+                // CL-15: Authenticate SCM_RIGHTS FD attachment with per-session AETHER_API_TOKEN.
                 OutputStream os = ls.getOutputStream();
-                os.write(new byte[]{1});
+                os.write(token.getBytes(StandardCharsets.UTF_8));
                 os.flush();
                 int ack = ls.getInputStream().read();
-                return ack == 1;
+                if (ack == 1) {
+                    return true;
+                }
+                invalidateTokenCache();
             } catch (Exception e) {
                 Log.w(TAG, "sendTunFd attempt " + attempt + " failed: " + e.getMessage());
                 try { Thread.sleep(150); } catch (InterruptedException ignored) {}

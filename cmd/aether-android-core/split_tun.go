@@ -27,9 +27,128 @@ const (
 // Domestic UDP fallback used ONLY for .ru / RU GeoDNS when encrypted Yandex DoT (77.88.8.8:853)
 // is unavailable. Foreign 1.1.1.1:53 / 8.8.8.8:53 plaintext UDP is NEVER used over Russian ISPs
 // to prevent MSK-IX UDP/53 NXDOMAIN hijacking (v8.2.4).
+// CL-04: Answers obtained from this plaintext fallback MUST NEVER populate directIPTable.
 var defaultDirectDNSUpstreams = []string{
 	"77.88.8.8:53",
 	"77.88.8.1:53",
+}
+
+// domesticDirectPrefixes enumerates verified RU/CIS domestic allocations eligible for
+// DNS-learned directIPTable entries (CL-04). Prevents a malicious or compromised direct domain
+// from injecting arbitrary foreign/STUN/bogon/C2 IP addresses into the split-tunnel bypass cache.
+var domesticDirectPrefixes = []netip.Prefix{
+	// Yandex (AS13238)
+	netip.MustParsePrefix("5.45.192.0/18"),
+	netip.MustParsePrefix("5.255.192.0/18"),
+	netip.MustParsePrefix("37.9.64.0/18"),
+	netip.MustParsePrefix("37.140.128.0/18"),
+	netip.MustParsePrefix("77.88.0.0/18"),
+	netip.MustParsePrefix("84.201.128.0/18"),
+	netip.MustParsePrefix("87.250.224.0/19"),
+	netip.MustParsePrefix("93.158.128.0/18"),
+	netip.MustParsePrefix("95.108.128.0/17"),
+	netip.MustParsePrefix("141.8.128.0/18"),
+	netip.MustParsePrefix("178.154.128.0/17"),
+	netip.MustParsePrefix("213.180.192.0/19"),
+	netip.MustParsePrefix("2a02:6b8::/32"),
+	// VK / Mail.ru (AS47541 / AS47542 / AS47764)
+	netip.MustParsePrefix("87.240.128.0/18"),
+	netip.MustParsePrefix("94.100.176.0/20"),
+	netip.MustParsePrefix("95.142.192.0/20"),
+	netip.MustParsePrefix("95.213.0.0/16"),
+	netip.MustParsePrefix("128.140.168.0/21"),
+	netip.MustParsePrefix("185.16.148.0/22"),
+	netip.MustParsePrefix("185.32.248.0/22"),
+	netip.MustParsePrefix("217.20.144.0/20"),
+	netip.MustParsePrefix("217.69.128.0/20"),
+	netip.MustParsePrefix("2a00:1148::/32"),
+	// Sber / T-Bank / Alfa / VTB / Gosuslugi / Rostelecom / Ozon / WB / MTS / Selectel / RuNet
+	netip.MustParsePrefix("5.188.0.0/16"),
+	netip.MustParsePrefix("31.177.64.0/18"),
+	netip.MustParsePrefix("46.61.0.0/16"),
+	netip.MustParsePrefix("79.137.128.0/17"),
+	netip.MustParsePrefix("80.249.128.0/19"),
+	netip.MustParsePrefix("81.19.64.0/19"),
+	netip.MustParsePrefix("85.26.128.0/17"),
+	netip.MustParsePrefix("89.108.64.0/18"),
+	netip.MustParsePrefix("91.194.226.0/23"),
+	netip.MustParsePrefix("91.213.144.0/22"),
+	netip.MustParsePrefix("94.127.0.0/16"),
+	netip.MustParsePrefix("109.207.0.0/18"),
+	netip.MustParsePrefix("178.248.232.0/21"),
+	netip.MustParsePrefix("185.71.76.0/22"),
+	netip.MustParsePrefix("185.157.96.0/22"),
+	netip.MustParsePrefix("188.93.56.0/21"),
+	netip.MustParsePrefix("188.127.224.0/19"),
+	netip.MustParsePrefix("188.170.0.0/16"),
+	netip.MustParsePrefix("193.104.0.0/16"),
+	netip.MustParsePrefix("194.54.14.0/23"),
+	netip.MustParsePrefix("194.84.0.0/16"),
+	netip.MustParsePrefix("194.186.0.0/16"),
+	netip.MustParsePrefix("195.208.0.0/16"),
+	netip.MustParsePrefix("212.11.128.0/19"),
+	netip.MustParsePrefix("212.193.0.0/16"),
+	netip.MustParsePrefix("213.59.0.0/16"),
+	netip.MustParsePrefix("217.12.96.0/20"),
+	netip.MustParsePrefix("2a00:1370::/32"),
+	netip.MustParsePrefix("2a00:f940::/32"),
+}
+
+var (
+	cgnatPrefix     = netip.MustParsePrefix("100.64.0.0/10")
+	benchmarkPrefix = netip.MustParsePrefix("198.18.0.0/15")
+	testNet1Prefix  = netip.MustParsePrefix("192.0.2.0/24")
+	testNet2Prefix  = netip.MustParsePrefix("198.51.100.0/24")
+	testNet3Prefix  = netip.MustParsePrefix("203.0.113.0/24")
+	docV6Prefix     = netip.MustParsePrefix("2001:db8::/32")
+)
+
+func isBogonOrNonPublicAddr(a netip.Addr) bool {
+	if !a.IsValid() {
+		return true
+	}
+	a = a.Unmap()
+	if a.IsLoopback() || a.IsUnspecified() || a.IsPrivate() ||
+		a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() || a.IsMulticast() ||
+		a.IsInterfaceLocalMulticast() {
+		return true
+	}
+	if a.Is4() {
+		b := a.As4()
+		if b[0] == 0 || b[0] >= 240 {
+			return true
+		}
+		if cgnatPrefix.Contains(a) || benchmarkPrefix.Contains(a) ||
+			testNet1Prefix.Contains(a) || testNet2Prefix.Contains(a) || testNet3Prefix.Contains(a) {
+			return true
+		}
+	} else if docV6Prefix.Contains(a) {
+		return true
+	}
+	return false
+}
+
+func isVerifiedDomesticDirectIP(a netip.Addr) bool {
+	a = a.Unmap()
+	if isBogonOrNonPublicAddr(a) {
+		return false
+	}
+	for _, p := range domesticDirectPrefixes {
+		if p.Contains(a) {
+			return true
+		}
+	}
+	return false
+}
+
+// isBlockedDirectUDPPort keeps QUIC (443) and STUN/TURN/WebRTC ports inside the tunnel
+// so DNS-learned directIPTable entries can never leak WebRTC/STUN or QUIC directly (CL-04).
+func isBlockedDirectUDPPort(port uint16) bool {
+	switch port {
+	case 443, 3478, 3479, 5349:
+		return true
+	}
+	return port >= 19302 && port <= 19309
 }
 
 // parseDNSQuestionName extracts the first question's QNAME as a lowercase dotted string
@@ -229,6 +348,10 @@ func (t *directIPTable) MarkDirect(addrs []netip.Addr, ttl time.Duration, router
 		if router != nil && router.IsForceProxyIP(a) {
 			continue
 		}
+		// CL-04: Only verified domestic public prefixes may enter the dynamic bypass table.
+		if !isVerifiedDomesticDirectIP(a) {
+			continue
+		}
 		t.entries[a] = exp
 	}
 }
@@ -265,18 +388,182 @@ func (t *directIPTable) Clear() {
 	t.mu.Unlock()
 }
 
-// directSecureDNSQuery resolves a Split-Tunnel direct domain using encrypted IP-pinned DoT/DoH
-// (immune to MSK-IX plaintext UDP/53 hijacking):
-//   - Domestic .ru/RU domains -> encrypted Yandex DoT (77.88.8.8:853) with domestic 77.88.8.8:53 fallback
-//   - Non-RU direct domains   -> strictly encrypted Foreign DoH/DoT (1.1.1.1:443 / 8.8.8.8:443 / 9.9.9.9:443)
-func directSecureDNSQuery(ctx context.Context, qname string, query []byte) ([]byte, error) {
+// directSecureDNSQueryAuth resolves a Split-Tunnel direct domain using encrypted IP-pinned DoT/DoH
+// and reports whether the answer was cryptographically authenticated (DoT/DoH = true, plaintext UDP/53 = false).
+// CL-04: Callers MUST NOT call MarkDirect on unauthenticated plaintext fallback answers.
+func directSecureDNSQueryAuth(ctx context.Context, qname string, query []byte) ([]byte, bool, error) {
 	if netutil.IsDomesticRUDomain(qname) {
 		if resp, err := netutil.QueryWireSecureDNS(ctx, query, netutil.DomesticSecureDNSUpstreams, nil); err == nil {
-			return resp, nil
+			return resp, true, nil
 		}
-		return directUDPDNSQuery(ctx, query, defaultDirectDNSUpstreams)
+		resp, err := directUDPDNSQuery(ctx, query, defaultDirectDNSUpstreams)
+		return resp, false, err
 	}
-	return netutil.QueryWireSecureDNS(ctx, query, netutil.ForeignSecureDNSUpstreams, nil)
+	resp, err := netutil.QueryWireSecureDNS(ctx, query, netutil.ForeignSecureDNSUpstreams, nil)
+	return resp, err == nil, err
+}
+
+// directSecureDNSQuery preserves the legacy signature for callers that do not inspect authentication state.
+func directSecureDNSQuery(ctx context.Context, qname string, query []byte) ([]byte, error) {
+	resp, _, err := directSecureDNSQueryAuth(ctx, qname, query)
+	return resp, err
+}
+
+func firstDNSQuestionType(msg []byte) (uint16, bool) {
+	if len(msg) < 17 {
+		return 0, false
+	}
+	if binary.BigEndian.Uint16(msg[4:6]) == 0 {
+		return 0, false
+	}
+	off, ok := skipDNSName(msg, 12)
+	if !ok || off+4 > len(msg) {
+		return 0, false
+	}
+	return binary.BigEndian.Uint16(msg[off : off+2]), true
+}
+
+func isDNSAAAAQuery(msg []byte) bool {
+	qtype, ok := firstDNSQuestionType(msg)
+	return ok && qtype == 28
+}
+
+func isDNSSVCBOrHTTPSQuery(msg []byte) bool {
+	qtype, ok := firstDNSQuestionType(msg)
+	return ok && (qtype == 64 || qtype == 65)
+}
+
+// buildEmptyDNSNoErrorResponse synthesizes a valid NOERROR/NODATA DNS response for
+// suppressed AAAA / SVCB / HTTPS queries when IPv6 TUN capture is disabled (CL-10).
+func buildEmptyDNSNoErrorResponse(query []byte) []byte {
+	if len(query) < 12 {
+		return nil
+	}
+	qdCount := int(binary.BigEndian.Uint16(query[4:6]))
+	off := 12
+	for q := 0; q < qdCount; q++ {
+		var ok bool
+		off, ok = skipDNSName(query, off)
+		if !ok || off+4 > len(query) {
+			return nil
+		}
+		off += 4
+	}
+	resp := make([]byte, off)
+	copy(resp, query[:off])
+	resp[2] = 0x80 | (query[2] & 0x01) // QR=1, preserve RD
+	resp[3] = 0x80                     // RA=1, NOERROR
+	binary.BigEndian.PutUint16(resp[4:6], uint16(qdCount))
+	binary.BigEndian.PutUint16(resp[6:8], 0)
+	binary.BigEndian.PutUint16(resp[8:10], 0)
+	binary.BigEndian.PutUint16(resp[10:12], 0)
+	return resp
+}
+
+// stripSVCBIPv6Hint removes SvcParamKey 6 (ipv6hint, RFC 9460) from SVCB (64) / HTTPS (65) RDATA.
+func stripSVCBIPv6Hint(rdata []byte) ([]byte, bool) {
+	if len(rdata) < 3 {
+		return nil, false
+	}
+	off, ok := skipDNSName(rdata, 2)
+	if !ok || off > len(rdata) {
+		return nil, false
+	}
+	if off == len(rdata) {
+		return rdata, true
+	}
+	out := make([]byte, 0, len(rdata))
+	out = append(out, rdata[:off]...)
+	for off < len(rdata) {
+		if off+4 > len(rdata) {
+			return nil, false
+		}
+		key := binary.BigEndian.Uint16(rdata[off : off+2])
+		valLen := int(binary.BigEndian.Uint16(rdata[off+2 : off+4]))
+		if off+4+valLen > len(rdata) {
+			return nil, false
+		}
+		if key != 6 { // omit ipv6hint (SvcParamKey 6)
+			out = append(out, rdata[off:off+4+valLen]...)
+		}
+		off += 4 + valLen
+	}
+	return out, true
+}
+
+// stripDNSIPv6Records strips AAAA (28) RRs and SVCB/HTTPS (64/65) ipv6hint parameters
+// from a wire-format DNS response when IPv6 TUN capture is disabled (CL-10).
+func stripDNSIPv6Records(resp []byte) []byte {
+	if len(resp) < 12 {
+		return resp
+	}
+	qdCount := int(binary.BigEndian.Uint16(resp[4:6]))
+	anCount := int(binary.BigEndian.Uint16(resp[6:8]))
+	nsCount := int(binary.BigEndian.Uint16(resp[8:10]))
+	arCount := int(binary.BigEndian.Uint16(resp[10:12]))
+
+	off := 12
+	for q := 0; q < qdCount; q++ {
+		var ok bool
+		off, ok = skipDNSName(resp, off)
+		if !ok || off+4 > len(resp) {
+			return resp
+		}
+		off += 4
+	}
+	qEnd := off
+	out := make([]byte, 0, len(resp))
+	out = append(out, resp[:qEnd]...)
+
+	filterSection := func(count int) (int, bool) {
+		kept := 0
+		for i := 0; i < count; i++ {
+			rrStart := off
+			var ok bool
+			off, ok = skipDNSName(resp, off)
+			if !ok || off+10 > len(resp) {
+				return kept, false
+			}
+			rrType := binary.BigEndian.Uint16(resp[off : off+2])
+			rdLen := int(binary.BigEndian.Uint16(resp[off+8 : off+10]))
+			rdataStart := off + 10
+			if rdataStart+rdLen > len(resp) {
+				return kept, false
+			}
+			rrEnd := rdataStart + rdLen
+			off = rrEnd
+			if rrType == 28 {
+				continue
+			}
+			if rrType == 64 || rrType == 65 {
+				cleaned, valid := stripSVCBIPv6Hint(resp[rdataStart:rrEnd])
+				if !valid {
+					continue
+				}
+				out = append(out, resp[rrStart:rdataStart-2]...)
+				var lenBuf [2]byte
+				binary.BigEndian.PutUint16(lenBuf[:], uint16(len(cleaned)))
+				out = append(out, lenBuf[:]...)
+				out = append(out, cleaned...)
+				kept++
+				continue
+			}
+			out = append(out, resp[rrStart:rrEnd]...)
+			kept++
+		}
+		return kept, true
+	}
+
+	newAN, ok1 := filterSection(anCount)
+	newNS, ok2 := filterSection(nsCount)
+	newAR, ok3 := filterSection(arCount)
+	if !ok1 || !ok2 || !ok3 {
+		return resp
+	}
+	binary.BigEndian.PutUint16(out[6:8], uint16(newAN))
+	binary.BigEndian.PutUint16(out[8:10], uint16(newNS))
+	binary.BigEndian.PutUint16(out[10:12], uint16(newAR))
+	return out
 }
 
 // directUDPDNSQuery resolves a Split-Tunnel direct domain via direct UDP DNS (bypassing TUN automatically

@@ -334,16 +334,20 @@ public class AetherVpnService extends VpnService {
                     ? cfg.optBoolean("udp_relay", AetherConfigStore.DEFAULT_UDP_RELAY)
                     : AetherConfigStore.isUdpRelayEnabled(this);
             cfg.put("udp_relay", udpRelay);
+            // CL-06: Android TUN never uses local SOCKS5/HTTP TCP proxies — leave empty so libaether_core.so
+            // does not open unauthenticated 127.0.0.1:10808 / :10809 listeners to third-party apps.
+            cfg.put("socks_addr", "");
+            cfg.put("http_addr", "");
             cfg.put("net_type", detectCurrentUnderlyingNetType());
             JSONArray sysDns = detectUnderlyingSystemDns(this);
             if (sysDns.length() > 0) {
                 cfg.put("system_dns", sysDns);
             }
 
-            // Step 1: Close any stale TUN and start the Aether-Helix v8.3.0 engine FIRST over the real
-            // underlying Wi-Fi/LTE network so the initial handshake completes BEFORE tun0 captures routes
-            // (eliminating the pre-attach blackhole window that breaks Android NetworkMonitor/Private DNS on Wi-Fi).
-            closeInterfaceOnly();
+            // CL-10: Keep any existing tun0 interface active across reconnect until the replacement
+            // Builder.establish() succeeds atomically (eliminates 25-35s cleartext leak gap!).
+            // Our own package is excluded via addDisallowedApplication(), so /api/start dials out
+            // over physical Wi-Fi/LTE cleanly even while the previous tun0 protects other apps.
             if (isStaleGen(myGen)) return;
 
             JSONObject status = AetherCoreBridge.httpJson(this, "POST", "/api/start", cfg, isMailCarrier ? 35000 : 25000);
@@ -374,16 +378,15 @@ public class AetherVpnService extends VpnService {
                 b.setUnderlyingNetworks(null); // Seamless Android 10+ Wi-Fi <-> LTE roaming; inherits metered status (AUD-22)
             }
             // Dual-stack IPv6 TUN capture closes Russian LTE/5G & GPON Wi-Fi IPv6 bypass leaks.
+            // CL-10: Track failure explicitly and notify Go core to suppress AAAA/HTTPS/SVCB records.
+            boolean ipv6Disabled = false;
             try {
                 b.addAddress("fd88::1", 126);
                 b.addRoute("::", 0);
                 b.addDnsServer("2606:4700:4700::1111");
             } catch (Exception e) {
-                Log.w(TAG, "IPv6 TUN route warning: " + e.getMessage());
-            }
-            // Android 13+ (API 33+): exclude LAN/link-local/multicast so local Wi-Fi router & LAN devices stay direct.
-            if (Build.VERSION.SDK_INT >= 33) {
-                Api33RouteHelper.excludeLocalSubnets(b);
+                ipv6Disabled = true;
+                Log.w(TAG, "IPv6 TUN route failed (enabling Go AAAA/HTTPS/SVCB suppression): " + e.getMessage());
             }
             // Exclude our own package (UI + :vpn + libaether_core.so) so outer tunnel and Split-Tunnel direct sockets never loop.
             try {
@@ -391,7 +394,11 @@ public class AetherVpnService extends VpnService {
             } catch (Exception e) {
                 Log.w(TAG, "addDisallowedApplication warning: " + e.getMessage());
             }
+            // CL-10: Gate LAN/link-local/multicast route exclusions strictly on splitTunnel!
             if (splitTunnel) {
+                if (Build.VERSION.SDK_INT >= 33) {
+                    Api33RouteHelper.excludeLocalSubnets(b);
+                }
                 for (String pkg : BYPASS_RU_PACKAGES) {
                     try {
                         b.addDisallowedApplication(pkg);
@@ -409,6 +416,7 @@ public class AetherVpnService extends VpnService {
                 try { AetherCoreBridge.httpJson(getApplicationContext(), "POST", "/api/stop", new JSONObject(), 2000); } catch (Exception ignored) {}
                 return;
             }
+            ParcelFileDescriptor prevVpn;
             synchronized (tunLock) {
                 if (isStaleGen(myGen)) {
                     try { localVpn.close(); } catch (Exception ignored) {}
@@ -416,7 +424,22 @@ public class AetherVpnService extends VpnService {
                     try { AetherCoreBridge.httpJson(getApplicationContext(), "POST", "/api/stop", new JSONObject(), 2000); } catch (Exception ignored) {}
                     return;
                 }
+                prevVpn = vpnInterface;
                 vpnInterface = localVpn;
+            }
+            // Atomically replaced old tun0 -> now safe to close previous descriptor.
+            if (prevVpn != null && prevVpn != localVpn) {
+                try { prevVpn.close(); } catch (Exception ignored) {}
+            }
+
+            // CL-10: Inform Go core whether IPv6 TUN capture succeeded so AAAA/HTTPS/SVCB records are
+            // filtered (NODATA) whenever IPv6 route installation failed.
+            try {
+                JSONObject tunCfg = new JSONObject();
+                tunCfg.put("ipv6_disabled", ipv6Disabled);
+                AetherCoreBridge.httpJson(this, "POST", "/api/tun-config", tunCfg, 2000);
+            } catch (Exception e) {
+                Log.w(TAG, "POST /api/tun-config warning: " + e.getMessage());
             }
 
             // Step 3: Immediately attach TUN fd to user-space sing-tun gVisor stack inside libaether_core.so

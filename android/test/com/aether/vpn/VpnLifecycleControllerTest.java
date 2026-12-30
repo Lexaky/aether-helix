@@ -166,12 +166,52 @@ public final class VpnLifecycleControllerTest {
         passed++;
     }
 
+    private static void testBroadDirectDomainValidation() {
+        // CL-01 / CL-13: Broad catch-all entries and CIDRs < /16 (v4) or < /32 (v6) must be flagged!
+        check(VpnLifecycleController.isBroadDirectDomainEntry("*"), "wildcard * is broad");
+        check(VpnLifecycleController.isBroadDirectDomainEntry("."), "root dot is broad");
+        check(VpnLifecycleController.isBroadDirectDomainEntry("0.0.0.0/0"), "0.0.0.0/0 is broad");
+        check(VpnLifecycleController.isBroadDirectDomainEntry("0.0.0.0/1"), "0.0.0.0/1 is broad");
+        check(VpnLifecycleController.isBroadDirectDomainEntry("128.0.0.0/8"), "/8 is broad");
+        check(VpnLifecycleController.isBroadDirectDomainEntry("::/0"), "::/0 is broad");
+        check(VpnLifecycleController.isBroadDirectDomainEntry("2000::/3"), "v6 /3 is broad");
+        check(!VpnLifecycleController.isSafeDirectDomainEntry("0.0.0.0/0"), "0.0.0.0/0 unsafe");
+        check(!VpnLifecycleController.isSafeDirectDomainEntry("  "), "blank unsafe");
+
+        check(VpnLifecycleController.isSafeDirectDomainEntry("gosuslugi.ru"), "normal domain safe");
+        check(VpnLifecycleController.isSafeDirectDomainEntry("194.54.14.0/24"), "v4 /24 safe");
+        check(VpnLifecycleController.isSafeDirectDomainEntry("2a02:6b8::/32"), "v6 /32 safe");
+        passed++;
+    }
+
+    private static void testExternalImportMailCredentialClearing() {
+        // CL-01: External import switching to mail or changing IMAP server/provider MUST clear saved IMAP creds.
+        check(VpnLifecycleController.shouldClearMailCredentialsOnExternalImport(
+                "auto", "yandex", "imap.yandex.ru:993", "mail", false, "", false, ""),
+                "switching carrier to mail clears creds");
+        check(VpnLifecycleController.shouldClearMailCredentialsOnExternalImport(
+                "mail", "yandex", "imap.yandex.ru:993", "mail", false, "", true, "evil.attacker:993"),
+                "changing mail_imap_addr clears creds");
+        check(VpnLifecycleController.shouldClearMailCredentialsOnExternalImport(
+                "mail", "yandex", "imap.yandex.ru:993", "mail", true, "rambler", false, ""),
+                "changing mail_provider clears creds");
+        check(!VpnLifecycleController.shouldClearMailCredentialsOnExternalImport(
+                "auto", "yandex", "imap.yandex.ru:993", "helix", false, "", false, ""),
+                "normal non-mail import without mail field changes keeps creds");
+        check(!VpnLifecycleController.shouldClearMailCredentialsOnExternalImport(
+                "mail", "yandex", "imap.yandex.ru:993", "mail", true, "yandex", true, "imap.yandex.ru:993"),
+                "same mail provider and IMAP address keeps creds");
+        passed++;
+    }
+
     public static void main(String[] args) {
         testStartupConnectAndDisconnectSerialization();
         testVpnPermissionRevoke();
         testNetworkChangePropagationAndDebounce();
         testExtractAetherUriDeepLinkAndQr();
         testUiConnectingStatePreservedAcrossPolls();
-        System.out.println("VpnLifecycleControllerTest: " + passed + "/5 PASS");
+        testBroadDirectDomainValidation();
+        testExternalImportMailCredentialClearing();
+        System.out.println("VpnLifecycleControllerTest: " + passed + "/7 PASS");
     }
 }

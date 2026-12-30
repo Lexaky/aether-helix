@@ -2,6 +2,7 @@ package com.aether.vpn;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.StatusBarManager;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -20,6 +21,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.PersistableBundle;
 import android.os.PowerManager;
 import android.provider.Settings;
 import android.text.InputType;
@@ -46,10 +48,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public class MainActivity extends Activity {
-    public static final String EXTRA_AUTO_CONNECT = "com.aether.vpn.AUTO_CONNECT";
     private static final int REQ_VPN = 4201;
     private static final int REQ_NOTIF = 4202;
-    private static final int REQ_QR_SCAN = 4203;
     private static final String DEFAULT_SNI = "github.com";
 
     private static final String[] CARRIER_KEYS = {"auto", "mail", "helix", "xhttp"};
@@ -115,6 +115,10 @@ public class MainActivity extends Activity {
     private Spinner spCarrier, spStealthProfile, spDesyncMode, spMailProvider, spMailWorkers;
     private Switch swSplitTunnel, swUdpRelay;
 
+    // XV-CO-03: Retain full base JSONObject across URI import & save so non-UI fields
+    // (exit_static_pub, exit_psk, outer_pq, xhttp_down_host, xhttp_dial_ip, udp_fast_path,
+    // udp_sidecar_port, udp_bulk_mbps, etc.) are never silently stripped.
+    private JSONObject savedBaseConfig = new JSONObject();
     private boolean donorAutoFlag = false;
     private boolean savedMultiUserAuth = false;
     private String savedShortId = "";
@@ -138,7 +142,6 @@ public class MainActivity extends Activity {
     });
     private final AtomicBoolean pollInFlight = new AtomicBoolean(false);
     private boolean pendingConnectAfterVpn = false;
-    private boolean pendingAutoConnect = false;
     private boolean configLoaded = false;
     private boolean currentlyRunning = false;
     private boolean currentlyConnecting = false;
@@ -201,6 +204,8 @@ public class MainActivity extends Activity {
 
     private void handleIncomingIntent(Intent intent) {
         if (intent == null) return;
+        // CL-01: Exported MainActivity MUST NEVER auto-connect on external Intent extras
+        // (Quick Tile auto-connect now goes through non-exported TileConnectActivity).
         String action = intent.getAction();
         String incoming = null;
         if (Intent.ACTION_VIEW.equals(action) && intent.getData() != null) {
@@ -214,21 +219,9 @@ public class MainActivity extends Activity {
             intent.setData(null);
             uiHandler.postDelayed(() -> {
                 if (isFinishing() || isDestroyed()) return;
-                etUri.setText(extracted);
-                onImportUri();
+                // CL-01: Always require explicit user confirmation dialog before applying external imports!
+                onImportUri(extracted, true);
             }, 200);
-        }
-        if (intent.getBooleanExtra(EXTRA_AUTO_CONNECT, false)) {
-            intent.removeExtra(EXTRA_AUTO_CONNECT);
-            if (configLoaded) {
-                uiHandler.post(() -> {
-                    if (!isFinishing() && !isDestroyed() && !currentlyRunning && !currentlyConnecting) {
-                        onToggleConnect();
-                    }
-                });
-            } else {
-                pendingAutoConnect = true;
-            }
         }
     }
 
@@ -398,10 +391,10 @@ public class MainActivity extends Activity {
         statusCard.addView(quickRow);
         root.addView(statusCard);
 
-        // URI Import/Export Card (§7.5 QR deep-link & scanner support)
+        // URI Import/Export Card (§7.5 QR deep-link & scanner support; CL-07 masked input)
         LinearLayout uriCard = makeCard();
         uriCard.addView(makeSectionLabel("Быстрый импорт / QR / экспорт aether://"));
-        etUri = makeInput("Вставьте aether://... URI с сервера или отсканируйте QR", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        etUri = makeInput("Вставьте aether://... URI с сервера или отсканируйте QR", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         uriCard.addView(etUri);
 
         LinearLayout uriBtns = new LinearLayout(this);
@@ -816,23 +809,34 @@ public class MainActivity extends Activity {
     }
 
     private JSONObject buildConfigJson() throws Exception {
-        JSONObject o = new JSONObject();
-        o.put("name", "Aether Android");
+        // XV-CO-03: Clone the retained base JSONObject first so non-UI fields (exit_static_pub,
+        // exit_psk, outer_pq, xhttp_down_host, xhttp_dial_ip, udp_fast_path, udp_sidecar_port,
+        // udp_bulk_mbps, strict_mode, etc.) are preserved intact across URI import & save.
+        JSONObject o = (savedBaseConfig != null && savedBaseConfig.length() > 0)
+                ? new JSONObject(savedBaseConfig.toString())
+                : new JSONObject();
+        if (!o.has("name") || o.optString("name", "").trim().isEmpty()) {
+            o.put("name", "Aether Android");
+        }
         o.put("host", etHost.getText().toString().trim());
         o.put("tcp_port", parseIntOr(etTcpPort, 443));
         o.put("quic_port", parseIntOr(etQuicPort, 443));
         o.put("rtc_port", parseIntOr(etRtcPort, 8444));
         o.put("psk", etPsk.getText().toString().trim());
         String spub = etServerStaticPub.getText().toString().trim();
-        if (!spub.isEmpty()) o.put("server_static_pub", spub);
+        if (!spub.isEmpty()) o.put("server_static_pub", spub); else o.remove("server_static_pub");
         String cpin = etCertPin.getText().toString().trim();
-        if (!cpin.isEmpty()) o.put("cert_pin", cpin);
+        if (!cpin.isEmpty()) o.put("cert_pin", cpin); else o.remove("cert_pin");
         if (savedShortId != null && !savedShortId.isEmpty()) o.put("short_id", savedShortId);
         if (savedMultiUserAuth) o.put("user_auth", true);
         if (donorAutoFlag) o.put("donor_auto", true);
         if (savedXhttpPath != null && !savedXhttpPath.isEmpty()) o.put("xhttp_path", savedXhttpPath);
         if (savedAltSnis != null && savedAltSnis.length() > 0) o.put("alt_snis", savedAltSnis);
-        if (savedDirectDomains != null && savedDirectDomains.length() > 0) o.put("direct_domains", savedDirectDomains);
+        if (savedDirectDomains != null && savedDirectDomains.length() > 0) {
+            o.put("direct_domains", savedDirectDomains);
+        } else {
+            o.remove("direct_domains");
+        }
         if (savedProxyDomains != null && savedProxyDomains.length() > 0) o.put("proxy_domains", savedProxyDomains);
         if (savedEndpoints != null && savedEndpoints.length() > 0) o.put("endpoints", savedEndpoints);
         o.put("split_tunnel", swSplitTunnel != null && swSplitTunnel.isChecked());
@@ -846,8 +850,9 @@ public class MainActivity extends Activity {
         o.put("stealth_profile", selectedStealthProfile());
         String dm = selectedDesyncMode();
         o.put("desync_mode", dm);
-        o.put("socks_addr", "127.0.0.1:10808");
-        o.put("http_addr", "127.0.0.1:10809");
+        // CL-06: Disable unused local SOCKS5/HTTP TCP proxy listeners on Android TUN.
+        o.put("socks_addr", "");
+        o.put("http_addr", "");
         o.put("video_ppf", parseIntOr(etVideoPpf, 5));
 
         // Whitelist Mail Drafts (IMAP) fields — persisted encrypted inside Android Keystore even when switching modes.
@@ -861,12 +866,20 @@ public class MainActivity extends Activity {
         boolean hasMailFields = AetherConfigStore.CARRIER_MAIL.equals(car) || !mUser.isEmpty() || !mPass.isEmpty() || !mAddr.isEmpty();
         if (hasMailFields) {
             o.put("mail_provider", mProv);
-            if (!mAddr.isEmpty()) o.put("mail_imap_addr", mAddr);
-            if (!mUser.isEmpty()) o.put("mail_user", mUser);
-            if (!mPass.isEmpty()) o.put("mail_pass", mPass);
-            if (!mFolder.isEmpty()) o.put("mail_folder", mFolder);
-            if (!mChan.isEmpty()) o.put("mail_channel", mChan);
-            if (mWorkers > 0) o.put("mail_workers", mWorkers);
+            if (!mAddr.isEmpty()) o.put("mail_imap_addr", mAddr); else o.remove("mail_imap_addr");
+            if (!mUser.isEmpty()) o.put("mail_user", mUser); else o.remove("mail_user");
+            if (!mPass.isEmpty()) o.put("mail_pass", mPass); else o.remove("mail_pass");
+            if (!mFolder.isEmpty()) o.put("mail_folder", mFolder); else o.remove("mail_folder");
+            if (!mChan.isEmpty()) o.put("mail_channel", mChan); else o.remove("mail_channel");
+            if (mWorkers > 0) o.put("mail_workers", mWorkers); else o.remove("mail_workers");
+        } else {
+            o.remove("mail_provider");
+            o.remove("mail_imap_addr");
+            o.remove("mail_user");
+            o.remove("mail_pass");
+            o.remove("mail_folder");
+            o.remove("mail_channel");
+            o.remove("mail_workers");
         }
         return o;
     }
@@ -928,11 +941,10 @@ public class MainActivity extends Activity {
                     setSplitSwitch(fallbackSplit);
                     setUdpSwitch(fallbackUdp);
                     configLoaded = true;
-                    pendingAutoConnect = false;
                     return;
                 }
                 try {
-                    applyConfigJson(new JSONObject(raw), fallbackProfile, fallbackSplit, fallbackDesync, fallbackUdp);
+                    applyConfigJson(new JSONObject(raw), fallbackProfile, fallbackSplit, fallbackDesync, fallbackUdp, false);
                 } catch (Exception ignored) {
                     selectStealthSpinner(fallbackProfile);
                     selectDesyncSpinner(fallbackDesync);
@@ -940,12 +952,6 @@ public class MainActivity extends Activity {
                     setUdpSwitch(fallbackUdp);
                 }
                 configLoaded = true;
-                if (pendingAutoConnect) {
-                    pendingAutoConnect = false;
-                    if (!currentlyRunning && !currentlyConnecting) {
-                        onToggleConnect();
-                    }
-                }
             });
         });
     }
@@ -1068,15 +1074,12 @@ public class MainActivity extends Activity {
     }
 
     private void onScanQrCode() {
-        try {
-            Intent scan = new Intent("com.google.zxing.client.android.SCAN");
-            scan.putExtra("SCAN_MODE", "QR_CODE_MODE");
-            startActivityForResult(scan, REQ_QR_SCAN);
-            return;
-        } catch (Exception ignored) {}
+        // CL-01: Do NOT invoke implicit "com.google.zxing.client.android.SCAN" intent
+        // (hijackable by arbitrary third-party apps). System camera QR scans route directly
+        // through our ACTION_VIEW handler into the mandatory confirmation AlertDialog.
         Toast.makeText(
                 this,
-                "Наведите обычную камеру телефона на QR-код с aether:// — ссылка откроется и импортируется прямо в Aether",
+                "Отсканируйте QR-код встроенной камерой телефона — ссылка aether:// откроется в Aether с окном подтверждения",
                 Toast.LENGTH_LONG
         ).show();
     }
@@ -1100,7 +1103,61 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void applyConfigJson(JSONObject c, String fallbackStealthProfile, boolean fallbackSplit, String fallbackDesync, boolean fallbackUdp) {
+    private static JSONArray filterSafeDirectDomains(JSONArray raw) {
+        if (raw == null || raw.length() == 0) {
+            return null;
+        }
+        JSONArray safe = new JSONArray();
+        for (int i = 0; i < raw.length(); i++) {
+            String entry = raw.optString(i, "").trim();
+            if (VpnLifecycleController.isSafeDirectDomainEntry(entry)) {
+                safe.put(entry);
+            }
+        }
+        return safe.length() > 0 ? safe : null;
+    }
+
+    private void applyConfigJson(JSONObject c, String fallbackStealthProfile, boolean fallbackSplit, String fallbackDesync, boolean fallbackUdp, boolean isExternalImport) {
+        String prevCarrier = selectedCarrier();
+        String prevProvider = selectedMailProvider();
+        String prevImapAddr = etMailImapAddr != null ? etMailImapAddr.getText().toString().trim() : "";
+
+        // XV-CO-03: Preserve complete base JSONObject (including non-UI fields such as
+        // exit_static_pub, exit_psk, outer_pq, xhttp_down_host, xhttp_dial_ip, udp_fast_path,
+        // udp_sidecar_port, udp_bulk_mbps, etc.).
+        JSONObject baseCopy;
+        try {
+            baseCopy = new JSONObject(c.toString());
+        } catch (Exception e) {
+            baseCopy = new JSONObject();
+        }
+        baseCopy.remove("socks_addr");
+        baseCopy.remove("http_addr");
+
+        JSONArray filteredDirect = filterSafeDirectDomains(c.optJSONArray("direct_domains"));
+        if (filteredDirect != null) {
+            try { baseCopy.put("direct_domains", filteredDirect); } catch (Exception ignored) {}
+        } else {
+            baseCopy.remove("direct_domains");
+        }
+
+        String newCarrier = c.optString("carrier", "auto");
+        boolean clearMailCreds = isExternalImport && VpnLifecycleController.shouldClearMailCredentialsOnExternalImport(
+                prevCarrier,
+                prevProvider,
+                prevImapAddr,
+                newCarrier,
+                c.has("mail_provider"),
+                c.optString("mail_provider", ""),
+                c.has("mail_imap_addr"),
+                c.optString("mail_imap_addr", "")
+        );
+        if (clearMailCreds) {
+            baseCopy.remove("mail_user");
+            baseCopy.remove("mail_pass");
+        }
+        savedBaseConfig = baseCopy;
+
         etHost.setText(c.optString("host", ""));
         etTcpPort.setText(String.valueOf(c.optInt("tcp_port", 443)));
         etQuicPort.setText(String.valueOf(c.optInt("quic_port", 443)));
@@ -1113,7 +1170,7 @@ public class MainActivity extends Activity {
         donorAutoFlag = c.optBoolean("donor_auto", false);
         savedXhttpPath = c.optString("xhttp_path", "").trim();
         savedAltSnis = c.optJSONArray("alt_snis");
-        savedDirectDomains = c.optJSONArray("direct_domains");
+        savedDirectDomains = filteredDirect;
         savedProxyDomains = c.optJSONArray("proxy_domains");
         savedEndpoints = c.optJSONArray("endpoints");
         boolean splitVal = c.has("split_tunnel") ? c.optBoolean("split_tunnel", fallbackSplit) : fallbackSplit;
@@ -1127,17 +1184,21 @@ public class MainActivity extends Activity {
         etSni.setText(sni);
         etQuicSni.setText(qsni);
         etVideoPpf.setText(String.valueOf(c.optInt("video_ppf", 5)));
-        String car = c.optString("carrier", "auto");
         int carIdx = 0;
         for (int i = 0; i < CARRIER_KEYS.length; i++) {
-            if (CARRIER_KEYS[i].equalsIgnoreCase(car)) {
+            if (CARRIER_KEYS[i].equalsIgnoreCase(newCarrier)) {
                 carIdx = i;
                 break;
             }
         }
         spCarrier.setSelection(carIdx);
 
-        // Apply Whitelist Mail Drafts (IMAP) settings (preserve existing UI credentials if importing a standard aether:// URI without mail fields).
+        // CL-01: Clear saved IMAP credentials whenever an external import modifies mail_imap_addr,
+        // modifies mail_provider, or switches carrier to "mail" (prevents credential exfiltration).
+        if (clearMailCreds) {
+            etMailUser.setText("");
+            etMailPass.setText("");
+        }
         if (c.has("mail_provider")) {
             String mp = AetherConfigStore.normalizeMailProvider(c.optString("mail_provider", AetherConfigStore.MAIL_PROVIDER_YANDEX));
             for (int i = 0; i < MAIL_PROVIDER_KEYS.length; i++) {
@@ -1150,11 +1211,13 @@ public class MainActivity extends Activity {
         if (c.has("mail_imap_addr")) {
             etMailImapAddr.setText(c.optString("mail_imap_addr", ""));
         }
-        if (c.has("mail_user")) {
-            etMailUser.setText(c.optString("mail_user", ""));
-        }
-        if (c.has("mail_pass")) {
-            etMailPass.setText(c.optString("mail_pass", ""));
+        if (!clearMailCreds) {
+            if (c.has("mail_user")) {
+                etMailUser.setText(c.optString("mail_user", ""));
+            }
+            if (c.has("mail_pass")) {
+                etMailPass.setText(c.optString("mail_pass", ""));
+            }
         }
         String mf = c.optString("mail_folder", "").trim();
         if (!mf.isEmpty()) {
@@ -1182,9 +1245,152 @@ public class MainActivity extends Activity {
         selectDesyncSpinner(c.has("desync_mode") ? c.optString("desync_mode", fallbackDesync) : fallbackDesync);
     }
 
+    private String buildImportConfirmationMessage(JSONObject cfg, boolean willClearMailCreds) {
+        StringBuilder sb = new StringBuilder();
+        String host = cfg.optString("host", "").trim();
+        int tcpPort = cfg.optInt("tcp_port", 443);
+        String carrier = cfg.optString("carrier", "auto").trim();
+        sb.append("Сервер: ").append(host.isEmpty() ? "(не указан)" : (host + ":" + tcpPort)).append('\n');
+        sb.append("Носитель (carrier): ").append(carrier.toUpperCase()).append('\n');
+
+        if (AetherConfigStore.CARRIER_MAIL.equalsIgnoreCase(carrier) || cfg.has("mail_imap_addr") || cfg.has("mail_provider")) {
+            String prov = cfg.optString("mail_provider", "");
+            String imap = cfg.optString("mail_imap_addr", "");
+            sb.append("IMAP: ").append(prov.isEmpty() ? "-" : prov);
+            if (!imap.isEmpty()) sb.append(" (").append(imap).append(')');
+            sb.append('\n');
+        }
+
+        String spub = cfg.optString("server_static_pub", "").trim();
+        String cpin = cfg.optString("cert_pin", "").trim();
+        if (!spub.isEmpty() || !cpin.isEmpty()) {
+            sb.append("Пининг: ");
+            if (!spub.isEmpty()) sb.append("spub ✓ ");
+            if (!cpin.isEmpty()) sb.append("cert_pin ✓");
+            sb.append('\n');
+        } else {
+            sb.append("⚠ Пининг сервера (spub/cert_pin) отсутствует\n");
+        }
+
+        String exitPub = cfg.optString("exit_static_pub", "").trim();
+        String exitPsk = cfg.optString("exit_psk", "").trim();
+        if (!exitPub.isEmpty() || !exitPsk.isEmpty()) {
+            sb.append("ZTB Exit Bridge: ")
+              .append(!exitPub.isEmpty() ? "exit_static_pub ✓" : "нет exit_static_pub")
+              .append(!exitPsk.isEmpty() ? ", exit_psk ✓" : "")
+              .append('\n');
+        }
+
+        JSONArray eps = cfg.optJSONArray("endpoints");
+        if (eps != null && eps.length() > 0) {
+            sb.append("\nСкрытые endpoints[] (").append(eps.length()).append("):\n");
+            int limit = Math.min(eps.length(), 8);
+            for (int i = 0; i < limit; i++) {
+                JSONObject ep = eps.optJSONObject(i);
+                if (ep == null) continue;
+                String epHost = ep.optString("host", "?");
+                int epPort = ep.optInt("tcp_port", 443);
+                String epTier = ep.optString("tier", "direct");
+                String epCar = ep.optString("carrier", "");
+                sb.append("  • [").append(epTier).append("] ").append(epHost).append(':').append(epPort);
+                if (!epCar.isEmpty()) sb.append(" (").append(epCar).append(')');
+                if (!ep.optString("exit_static_pub", "").trim().isEmpty()) sb.append(" [ZTB]");
+                sb.append('\n');
+            }
+            if (eps.length() > limit) {
+                sb.append("  ... и ещё ").append(eps.length() - limit).append('\n');
+            }
+        }
+
+        JSONArray dd = cfg.optJSONArray("direct_domains");
+        if (dd != null && dd.length() > 0) {
+            int broadCount = 0;
+            StringBuilder broadList = new StringBuilder();
+            StringBuilder safeList = new StringBuilder();
+            int shownSafe = 0;
+            for (int i = 0; i < dd.length(); i++) {
+                String entry = dd.optString(i, "").trim();
+                if (entry.isEmpty()) continue;
+                if (VpnLifecycleController.isBroadDirectDomainEntry(entry)) {
+                    broadCount++;
+                    if (broadList.length() > 0) broadList.append(", ");
+                    broadList.append(entry);
+                } else if (shownSafe < 8) {
+                    if (safeList.length() > 0) safeList.append(", ");
+                    safeList.append(entry);
+                    shownSafe++;
+                }
+            }
+            sb.append("\ndirect_domains[] (").append(dd.length()).append("): ")
+              .append(safeList.length() > 0 ? safeList.toString() : "(нет безопасных)").append('\n');
+            if (broadCount > 0) {
+                sb.append("⚠ ВНИМАНИЕ: Обнаружены опасные широкие CIDR/wildcard (")
+                  .append(broadList)
+                  .append(") — они будут автоматически удалены!\n");
+            }
+        }
+
+        if (willClearMailCreds) {
+            sb.append("\n⚠ Импорт меняет настройки БС-Почты: сохранённые логин/пароль IMAP будут очищены ради безопасности.\n");
+        }
+        return sb.toString().trim();
+    }
+
+    private void showImportConfirmationDialog(
+            JSONObject cfg,
+            String fallbackProf,
+            boolean fallbackSplit,
+            String fallbackDesync,
+            boolean fallbackUdp,
+            boolean isExternal
+    ) {
+        String prevCarrier = selectedCarrier();
+        String prevProvider = selectedMailProvider();
+        String prevImapAddr = etMailImapAddr != null ? etMailImapAddr.getText().toString().trim() : "";
+        boolean willClearMail = isExternal && VpnLifecycleController.shouldClearMailCredentialsOnExternalImport(
+                prevCarrier,
+                prevProvider,
+                prevImapAddr,
+                cfg.optString("carrier", "auto"),
+                cfg.has("mail_provider"),
+                cfg.optString("mail_provider", ""),
+                cfg.has("mail_imap_addr"),
+                cfg.optString("mail_imap_addr", "")
+        );
+        String msg = buildImportConfirmationMessage(cfg, willClearMail);
+        new AlertDialog.Builder(this)
+                .setTitle(isExternal ? "Подтвердить внешний импорт профиля?" : "Подтвердить импорт профиля?")
+                .setMessage(msg)
+                .setCancelable(true)
+                .setNegativeButton("Отмена", (d, w) -> Toast.makeText(this, "Импорт отменён", Toast.LENGTH_SHORT).show())
+                .setPositiveButton("Применить", (d, w) -> applyAndSaveImportedConfig(cfg, fallbackProf, fallbackSplit, fallbackDesync, fallbackUdp, isExternal))
+                .show();
+    }
+
+    private void applyAndSaveImportedConfig(
+            JSONObject cfg,
+            String fallbackProf,
+            boolean fallbackSplit,
+            String fallbackDesync,
+            boolean fallbackUdp,
+            boolean isExternal
+    ) {
+        applyConfigJson(cfg, fallbackProf, fallbackSplit, fallbackDesync, fallbackUdp, isExternal);
+        // CL-07: Clear URI input after import so raw PSK is not left visible in EditText.
+        etUri.setText("");
+        saveConfigAsync(
+                () -> Toast.makeText(this, "Конфигурация импортирована и зашифрована Keystore!", Toast.LENGTH_SHORT).show(),
+                () -> Toast.makeText(this, "Ошибка шифрования Android Keystore — конфигурация не сохранена!", Toast.LENGTH_LONG).show()
+        );
+    }
+
     private void onImportUri() {
-        String uri = etUri.getText().toString().trim();
-        if (uri.isEmpty()) {
+        onImportUri(null, false);
+    }
+
+    private void onImportUri(String explicitUri, boolean isExternal) {
+        String uri = explicitUri != null ? explicitUri.trim() : etUri.getText().toString().trim();
+        if (uri.isEmpty() && !isExternal) {
             ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
             if (cm != null && cm.hasPrimaryClip() && cm.getPrimaryClip() != null && cm.getPrimaryClip().getItemCount() > 0) {
                 CharSequence cs = cm.getPrimaryClip().getItemAt(0).getText();
@@ -1207,12 +1413,16 @@ public class MainActivity extends Activity {
                 boolean fallbackUdp = AetherConfigStore.isUdpRelayEnabled(getApplicationContext());
                 uiHandler.post(() -> {
                     if (isFinishing() || isDestroyed()) return;
-                    applyConfigJson(cfg, fallbackProf, fallbackSplit, fallbackDesync, fallbackUdp);
-                    etUri.setText(finalUri);
-                    saveConfigAsync(
-                            () -> Toast.makeText(this, "Конфигурация импортирована и зашифрована Keystore!", Toast.LENGTH_SHORT).show(),
-                            () -> Toast.makeText(this, "Ошибка шифрования Android Keystore — конфигурация не сохранена!", Toast.LENGTH_LONG).show()
-                    );
+                    boolean hasHiddenOrRisky = isExternal
+                            || (cfg.optJSONArray("endpoints") != null && cfg.optJSONArray("endpoints").length() > 0)
+                            || (cfg.optJSONArray("direct_domains") != null && cfg.optJSONArray("direct_domains").length() > 0)
+                            || !cfg.optString("exit_static_pub", "").trim().isEmpty()
+                            || AetherConfigStore.CARRIER_MAIL.equalsIgnoreCase(cfg.optString("carrier", ""));
+                    if (hasHiddenOrRisky) {
+                        showImportConfirmationDialog(cfg, fallbackProf, fallbackSplit, fallbackDesync, fallbackUdp, isExternal);
+                    } else {
+                        applyAndSaveImportedConfig(cfg, fallbackProf, fallbackSplit, fallbackDesync, fallbackUdp, false);
+                    }
                 });
             } catch (Exception e) {
                 uiHandler.post(() -> Toast.makeText(this, "Ошибка URI: " + e.getMessage(), Toast.LENGTH_LONG).show());
@@ -1236,9 +1446,19 @@ public class MainActivity extends Activity {
                 String uri = resp.optString("uri", "");
                 uiHandler.post(() -> {
                     ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-                    if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("aether", uri));
-                    etUri.setText(uri);
-                    Toast.makeText(this, "aether:// URI скопирован в буфер!", Toast.LENGTH_SHORT).show();
+                    if (cm != null) {
+                        ClipData clip = ClipData.newPlainText("aether", uri);
+                        // CL-07: Mark copied URI as sensitive (ClipDescription.EXTRA_IS_SENSITIVE)
+                        // so Android 13+ hides the PSK from clipboard preview overlays & keyboard history.
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                            PersistableBundle extras = new PersistableBundle();
+                            extras.putBoolean("android.content.extra.IS_SENSITIVE", true);
+                            clip.getDescription().setExtras(extras);
+                        }
+                        cm.setPrimaryClip(clip);
+                    }
+                    etUri.setText("");
+                    Toast.makeText(this, "aether:// URI скопирован в буфер (sensitive)!", Toast.LENGTH_SHORT).show();
                 });
             } catch (Exception e) {
                 uiHandler.post(() -> Toast.makeText(this, "Ошибка: " + e.getMessage(), Toast.LENGTH_SHORT).show());
@@ -1417,16 +1637,6 @@ public class MainActivity extends Activity {
             pendingConnectAfterVpn = false;
             launchVpnService();
             return;
-        }
-        if (req == REQ_QR_SCAN && res == RESULT_OK && data != null) {
-            String raw = data.getStringExtra("SCAN_RESULT");
-            String uri = VpnLifecycleController.extractAetherUri(raw);
-            if (uri != null) {
-                etUri.setText(uri);
-                onImportUri();
-            } else {
-                Toast.makeText(this, "В QR-коде не найден aether:// URI", Toast.LENGTH_LONG).show();
-            }
         }
     }
 

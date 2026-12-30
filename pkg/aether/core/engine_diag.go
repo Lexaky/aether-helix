@@ -225,7 +225,8 @@ func (e *ClientEngine) FetchServerDiagContext(parent context.Context, cfg Config
 		return nil, fmt.Errorf("server diag HTTP %d", resp.StatusCode)
 	}
 	var snap diag.Snapshot
-	if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
+	// XV-NC-06: Bound diagnostic response body to 4 MiB before JSON decoding.
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&snap); err != nil {
 		return nil, fmt.Errorf("server diag decode: %w", err)
 	}
 	return &snap, nil

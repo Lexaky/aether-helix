@@ -316,4 +316,91 @@ public final class VpnLifecycleController {
         }
         return null;
     }
+
+    /**
+     * CL-01 / CL-13: Identifies overly broad or catch-all direct_domains[] split-tunnel entries
+     * (such as "*", ".", "0.0.0.0/0", "0.0.0.0/1", "::/0", "::/1", IPv4 prefix < /16, IPv6 prefix < /32)
+     * that a malicious imported URI could use to silently bypass the VPN for all traffic.
+     */
+    public static boolean isBroadDirectDomainEntry(String raw) {
+        if (raw == null) {
+            return true;
+        }
+        String s = raw.trim().toLowerCase(Locale.US);
+        if (s.isEmpty()) {
+            return true;
+        }
+        if ("*".equals(s) || ".".equals(s) || "*.".equals(s) || "all".equals(s) || "any".equals(s)) {
+            return true;
+        }
+        if (s.startsWith("*.")) {
+            s = s.substring(2);
+        } else if (s.startsWith(".")) {
+            s = s.substring(1);
+        }
+        if (s.isEmpty() || "*".equals(s)) {
+            return true;
+        }
+        int slash = s.indexOf('/');
+        if (slash >= 0) {
+            String ipPart = s.substring(0, slash).trim();
+            String maskPart = s.substring(slash + 1).trim();
+            if (ipPart.isEmpty() || maskPart.isEmpty()) {
+                return true;
+            }
+            int prefix;
+            try {
+                prefix = Integer.parseInt(maskPart);
+            } catch (NumberFormatException e) {
+                return true;
+            }
+            boolean isV6 = ipPart.indexOf(':') >= 0;
+            if (isV6) {
+                return prefix < 32 || prefix > 128;
+            }
+            return prefix < 16 || prefix > 32;
+        }
+        return false;
+    }
+
+    public static boolean isSafeDirectDomainEntry(String raw) {
+        return !isBroadDirectDomainEntry(raw);
+    }
+
+    /**
+     * CL-01: Returns true when an external URI import modifies mail_imap_addr or mail_provider
+     * or switches the carrier to "mail" so saved IMAP credentials (etMailUser / etMailPass)
+     * MUST be cleared rather than silently reused against an attacker-controlled IMAP server.
+     */
+    public static boolean shouldClearMailCredentialsOnExternalImport(
+            String prevCarrier,
+            String prevProvider,
+            String prevImapAddr,
+            String newCarrier,
+            boolean hasNewProvider,
+            String newProvider,
+            boolean hasNewImapAddr,
+            String newImapAddr
+    ) {
+        String pCar = prevCarrier != null ? prevCarrier.trim().toLowerCase(Locale.US) : "";
+        String nCar = newCarrier != null ? newCarrier.trim().toLowerCase(Locale.US) : "";
+        if ("mail".equals(nCar) && !"mail".equals(pCar)) {
+            return true;
+        }
+        if (hasNewProvider) {
+            String pProv = prevProvider != null ? prevProvider.trim().toLowerCase(Locale.US) : "";
+            String nProv = newProvider != null ? newProvider.trim().toLowerCase(Locale.US) : "";
+            if (!nProv.isEmpty() && !nProv.equals(pProv)) {
+                return true;
+            }
+        }
+        if (hasNewImapAddr) {
+            String pAddr = prevImapAddr != null ? prevImapAddr.trim().toLowerCase(Locale.US) : "";
+            String nAddr = newImapAddr != null ? newImapAddr.trim().toLowerCase(Locale.US) : "";
+            if (!nAddr.isEmpty() && !nAddr.equals(pAddr)) {
+                return true;
+            }
+        }
+        return false;
+    }
 }

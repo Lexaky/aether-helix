@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"proto-lab/pkg/aether/conflux"
 	"proto-lab/pkg/aether/diag"
 	"proto-lab/pkg/aether/helix_crypto"
@@ -14,6 +15,7 @@ import (
 	"proto-lab/pkg/aether/telemetry"
 	"proto-lab/pkg/aether/udpsidecar"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 )
@@ -32,12 +34,69 @@ func (e *ClientEngine) makeOuterUDPDialer() func(ctx context.Context, addr strin
 			return uc, nil
 		}
 		_ = c.Close()
-		raddr, rerr := net.ResolveUDPAddr("udp", addr)
-		if rerr != nil {
-			return nil, rerr
-		}
-		return net.DialUDP("udp", nil, raddr)
+		// CO-05: NEVER silently drop a wrapped outerDialer conn and fall back to raw net.DialUDP outside outerDialer!
+		return nil, fmt.Errorf("outer UDP dialer returned unsupported conn type %T (refusing raw net.DialUDP fallback)", c)
 	}
+}
+
+// isAllowedUDPMigrationOffer strictly validates Stork CmdUDPMigrate offers (CO-05):
+// accepts ONLY literal public IPs matching a configured server/endpoint or verified signed manifest DirectUDPHost,
+// rejecting hostnames, loopback, RFC1918/private/blocked IPs, StrictMode, Stage 2/3 CDN/Bridge (unless opted in), and Mail.
+func isAllowedUDPMigrationOffer(offer udpsidecar.MigrationOffer, cfg Config, usedEp EndpointConfig, fm *FailoverManager) bool {
+	if cfg.StrictMode {
+		return false
+	}
+	if usedEp.Carrier == CarrierMail || cfg.Carrier == CarrierMail {
+		return false
+	}
+	if NormalizeTier(usedEp.Tier) != TierDirect && !cfg.AllowDirectUDPMigration && !cfg.AllowDirectUDPMigrationForTest {
+		return false
+	}
+	rawHost := strings.Trim(strings.TrimSpace(offer.DirectHost), "[]")
+	if rawHost == "" || offer.DirectPort == 0 {
+		return false
+	}
+	// Strictly literal IP only — never trigger DNS resolution from a migration offer!
+	ip, err := netip.ParseAddr(rawHost)
+	if err != nil || ip.Zone() != "" || ip.Is4In6() {
+		return false
+	}
+	unmapped := ip.Unmap()
+	if IsBlockedUpstreamIP(ip) {
+		if !(cfg.AllowDirectUDPMigrationForTest && unmapped.IsLoopback()) {
+			return false
+		}
+	}
+	// Target IP MUST match a configured server/endpoint literal IP or verified signed manifest DirectUDPHost.
+	matchHost := func(h string) bool {
+		h = strings.Trim(strings.TrimSpace(h), "[]")
+		if h == "" {
+			return false
+		}
+		if parsed, perr := netip.ParseAddr(h); perr == nil && parsed.Unmap() == unmapped {
+			return true
+		}
+		return false
+	}
+	if matchHost(cfg.ServerHost) || matchHost(usedEp.ServerHost) {
+		return true
+	}
+	for _, ep := range cfg.Endpoints {
+		if matchHost(ep.ServerHost) {
+			return true
+		}
+	}
+	if fm != nil {
+		if matchHost(fm.ManifestDirectUDPHost()) {
+			return true
+		}
+		for i := 0; i < fm.Count(); i++ {
+			if ep, ok := fm.EndpointAt(i); ok && matchHost(ep.ServerHost) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (e *ClientEngine) dialSessionForEndpoint(baseCfg Config, fm *FailoverManager, epIdx int, ep EndpointConfig) (*conflux.Session, error) {
@@ -80,9 +139,17 @@ func (e *ClientEngine) dialSessionForEndpoint(baseCfg Config, fm *FailoverManage
 		EnableScheduleDriven:     normStealth == StealthDAITAMax,
 	}
 	if epCfg.MultiUserAuth && fm != nil {
-		if ep, ek, ok := fm.ManifestAnonPQWire(); ok {
-			if uid, uerr := ParseShortID(epCfg.ShortID); uerr == nil && uid != ([8]byte{}) {
-				hOpts.AnonPQUserID = uid
+		if uid, uerr := ParseShortID(epCfg.ShortID); uerr == nil && uid != ([8]byte{}) {
+			hOpts.AnonPQUserID = uid
+			// XV-CP-01: Wire dynamic AnonPQProvider & OnAnonPQError so rotated R4 epochs propagate
+			// seamlessly to future legs and stale epochs clear immediately on failure.
+			mpCfg.AnonPQProvider = fm.ManifestAnonPQWire
+			mpCfg.OnAnonPQError = func(failedEpoch uint64, _ error) {
+				if failedEpoch > 0 {
+					fm.ClearManifestAnonPQKey()
+				}
+			}
+			if ep, ek, ok := fm.ManifestAnonPQWire(); ok {
 				hOpts.AnonPQEpoch = ep
 				hOpts.AnonPQEK = ek
 			}
@@ -240,7 +307,19 @@ func (e *ClientEngine) ensureHelixContext(ctx context.Context) (*conflux.Session
 	go func() {
 		t0 := time.Now()
 		usedIdx, usedEp := activeIdx, activeEp
+		var hadCachedAnonPQ bool
+		if fm != nil && cfg.MultiUserAuth {
+			if ep0, _, ok := fm.ManifestAnonPQWire(); ok && ep0 > 0 {
+				hadCachedAnonPQ = true
+			}
+		}
 		sess, err := e.dialSessionForEndpoint(cfg, fm, activeIdx, activeEp)
+		// XV-CP-01: If initial session setup failed with a cached (possibly evicted) AnonPQ epoch,
+		// clear the stale cached key and retry once to re-sync cleanly!
+		if err != nil && hadCachedAnonPQ && runCtx.Err() == nil && fm != nil {
+			fm.ClearManifestAnonPQKey()
+			sess, err = e.dialSessionForEndpoint(cfg, fm, activeIdx, activeEp)
+		}
 
 		// Phase B Event-Driven Tiered Failover: only when primary fails AND multiple endpoints exist,
 		// run bounded tiered burst probe (Stage 1 direct -> Stage 2 cdn -> Stage 3 bridge) without 20s beacons!
@@ -313,14 +392,14 @@ func (e *ClientEngine) ensureHelixContext(ctx context.Context) (*conflux.Session
 						return
 					}
 					if applied, m, aerr := fm.ApplySignedManifest(stmt, exitSpubB); aerr == nil && applied {
+						// XV-CP-01: Push rotated ML-KEM-768 anonymity key directly into active session!
+						if pqEp, pqEK, ok := fm.ManifestAnonPQWire(); ok {
+							targetSess.UpdateAnonPQKey(pqEp, pqEK)
+						}
 						e.Logf("Aether-Manifest v8.1 applied signed statement (epoch=%d, endpoints=%d, altSNIs=%d, caps=%v)",
 							m.Epoch, len(m.Endpoints), len(m.AltSNIs), m.Capabilities)
 					}
 				case conflux.CmdUDPMigrate:
-					// Whitelist Mail mode must NEVER send direct UDP packets to the VPS IP!
-					if usedEp.Carrier == CarrierMail || cfg.Carrier == CarrierMail {
-						return
-					}
 					if (!cfg.UDPFastPath && cfg.UDPBulkPacingMbps <= 0) || NormalizeStealthProfile(cfg.StealthProfile) == StealthDAITAMax {
 						return
 					}
@@ -331,6 +410,11 @@ func (e *ClientEngine) ensureHelixContext(ctx context.Context) (*conflux.Session
 					}
 					offer, oerr := udpsidecar.UnmarshalMigrationOffer(payload)
 					if oerr != nil {
+						return
+					}
+					// CO-05: Strictly validate Stork migration offer (literal public IP matching allowed endpoint,
+					// never under StrictMode, CarrierMail, Stage 2/3 without explicit opt-in, loopback, or RFC1918).
+					if !isAllowedUDPMigrationOffer(offer, cfg, usedEp, fm) {
 						return
 					}
 					e.sessMu.Lock()
@@ -485,6 +569,7 @@ func (e *ClientEngine) SplitRouter() *SplitRouter {
 }
 
 // DialDirectContext opens a direct (non-tunneled) TCP connection to target, used by Split Tunneling.
+// CO-12: Routes through e.getOuterDialer() when set so Windows/Android TUN bypass never loops.
 func (e *ClientEngine) DialDirectContext(ctx context.Context, target string) (io.ReadWriteCloser, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -493,11 +578,21 @@ func (e *ClientEngine) DialDirectContext(ctx context.Context, target string) (io
 		return nil, ctx.Err()
 	}
 	t0 := time.Now()
-	d := netutil.DisableMultipathTCPDialer(&net.Dialer{
-		Timeout:   8 * time.Second,
-		KeepAlive: 30 * time.Second,
-	})
-	conn, err := d.DialContext(ctx, "tcp", target)
+	var (
+		conn net.Conn
+		err  error
+	)
+	if outer := e.getOuterDialer(); outer != nil {
+		dctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		conn, err = outer(dctx, "tcp", target)
+		cancel()
+	} else {
+		d := netutil.DisableMultipathTCPDialer(&net.Dialer{
+			Timeout:   8 * time.Second,
+			KeepAlive: 30 * time.Second,
+		})
+		conn, err = d.DialContext(ctx, "tcp", target)
+	}
 	durMs := float64(time.Since(t0).Milliseconds())
 	if err != nil {
 		if e.Diag != nil {
@@ -547,6 +642,23 @@ func (e *ClientEngine) DialTargetContext(ctx context.Context, target string) (io
 	if sr := e.splitRouter.Load(); sr != nil && sr.MatchTarget(target) == RouteDirect {
 		return e.DialDirectContext(ctx, target)
 	}
+	return e.dialProxyOnlyContext(ctx, target)
+}
+
+// DialProxyOnlyContext opens a strictly tunneled (proxy-only) TCP connection to `target`,
+// unconditionally bypassing SplitRouter (CL-13: prevents TUN routing loops on fallback).
+func (e *ClientEngine) DialProxyOnlyContext(ctx context.Context, target string) (io.ReadWriteCloser, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	e.totalConns.Add(1)
+	return e.dialProxyOnlyContext(ctx, target)
+}
+
+func (e *ClientEngine) dialProxyOnlyContext(ctx context.Context, target string) (io.ReadWriteCloser, error) {
 	e.mu.Lock()
 	cfg := e.cfg
 	carrier := e.activeCarrier
@@ -567,20 +679,32 @@ func (e *ClientEngine) DialTargetContext(ctx context.Context, target string) (io
 			if ctx.Err() != nil {
 				return nil, false, ctx.Err()
 			}
-			// Phase C (Mode 2): When UDPBulkPacingMbps > 0 and UDP-Sidecar is healthy,
-			// route streams over Brutal-paced reliable UDP (with instant fallback to TCP Conflux)!
+			// Phase C (Mode 2) / XV-NC-05: When UDPBulkPacingMbps > 0 and UDP-Sidecar is healthy,
+			// route streams over Brutal-paced reliable UDP with a strict 3s deadline + ctx watchdog
+			// so dropped UDP replies immediately fall back to TCP Conflux!
 			if cfg.UDPBulkPacingMbps > 0 {
 				e.sessMu.Lock()
 				uc := e.udpSidecar
 				e.sessMu.Unlock()
 				if uc != nil && uc.Healthy() {
 					if bst, berr := uc.OpenBulkStream(cfg.UDPBulkPacingMbps); berr == nil {
-						if werr := WriteConnectHeader(bst, target); werr == nil {
-							if rerr := ReadConnectReply(bst); rerr == nil {
-								return bst, false, nil
-							}
+						_ = bst.SetDeadline(time.Now().Add(3 * time.Second))
+						stopBstCtx := context.AfterFunc(ctx, func() { _ = bst.Close() })
+						bstWD := time.AfterFunc(3*time.Second, func() { _ = bst.Close() })
+						werr := WriteConnectHeader(bst, target)
+						if werr == nil {
+							werr = ReadConnectReply(bst)
+						}
+						bstWD.Stop()
+						stopBstCtx()
+						if werr == nil && ctx.Err() == nil {
+							_ = bst.SetDeadline(time.Time{})
+							return bst, false, nil
 						}
 						_ = bst.Close()
+						if ctx.Err() != nil {
+							return nil, false, ctx.Err()
+						}
 					}
 				}
 			}
@@ -704,6 +828,26 @@ func (e *ClientEngine) Bridge(local io.ReadWriteCloser, target string) {
 		runCtx = context.Background()
 	}
 	remote, err := e.DialTargetContext(runCtx, target)
+	if err != nil {
+		return
+	}
+	defer remote.Close()
+	e.activeConns.Add(1)
+	defer e.activeConns.Add(-1)
+	pipeBidirectionalContext(runCtx, local, remote, &e.txBytes, &e.rxBytes)
+}
+
+// BridgeProxyOnly dials `target` strictly through the Aether proxy tunnel (bypassing SplitRouter)
+// and splices it bidirectionally with `local` (CL-13: safe TUN fallback without direct-dial routing loop).
+func (e *ClientEngine) BridgeProxyOnly(local io.ReadWriteCloser, target string) {
+	defer local.Close()
+	e.mu.Lock()
+	runCtx := e.runCtx
+	e.mu.Unlock()
+	if runCtx == nil {
+		runCtx = context.Background()
+	}
+	remote, err := e.DialProxyOnlyContext(runCtx, target)
 	if err != nil {
 		return
 	}

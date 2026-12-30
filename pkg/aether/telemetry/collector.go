@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -387,15 +389,26 @@ func (c *Collector) HashPeer(ip string) string {
 	return hex.EncodeToString(sum[:8])
 }
 
+var reDayUTC = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}$`)
+
+func sanitizeDayUTC(dayUTC string, fallback time.Time) string {
+	d := strings.TrimSpace(dayUTC)
+	if reDayUTC.MatchString(d) {
+		if _, err := time.Parse("2006-01-02", d); err == nil {
+			return d
+		}
+	}
+	return fallback.UTC().Format("2006-01-02")
+}
+
 // RecordFlow enqueues one sanitized FlowRecord asynchronously (non-blocking; drops if queue is full).
 func (c *Collector) RecordFlow(rec FlowRecord) {
 	if c == nil || c.closed.Load() {
 		return
 	}
 	now := time.Now().UTC()
-	if rec.Meta.DayUTC == "" {
-		rec.Meta.DayUTC = now.Format("2006-01-02")
-	}
+	rec.Meta.DayUTC = sanitizeDayUTC(rec.Meta.DayUTC, now)
+	rec.Meta.SNI = sanitizeSNI(rec.Meta.SNI)
 	if rec.Meta.HostRole == "" {
 		rec.Meta.HostRole = c.cfg.HostRole
 	}
@@ -444,9 +457,8 @@ func (c *Collector) RecordEvent(ev DPIEvent) {
 	if ev.UnixMs == 0 {
 		ev.UnixMs = now.UnixMilli()
 	}
-	if ev.DayUTC == "" {
-		ev.DayUTC = now.Format("2006-01-02")
-	}
+	ev.DayUTC = sanitizeDayUTC(ev.DayUTC, now)
+	ev.SNI = sanitizeSNI(ev.SNI)
 	if ev.HostRole == "" {
 		ev.HostRole = c.cfg.HostRole
 	}
@@ -457,22 +469,8 @@ func (c *Collector) RecordEvent(ev DPIEvent) {
 		ev.Version = Version
 	}
 	ev.Error = diag.RedactSecrets(ev.Error)
-	if len(ev.Detail) > 0 {
-		clean := make(map[string]any, len(ev.Detail))
-		for k, v := range ev.Detail {
-			kl := strings.ToLower(k)
-			if strings.Contains(kl, "psk") || strings.Contains(kl, "secret") || strings.Contains(kl, "token") || strings.Contains(kl, "password") || kl == "uri" {
-				clean[k] = "<redacted>"
-				continue
-			}
-			if sv, ok := v.(string); ok {
-				clean[k] = diag.RedactSecrets(sv)
-			} else {
-				clean[k] = v
-			}
-		}
-		ev.Detail = clean
-	}
+	// CO-08: Use deep recursive redaction shared with diag.Recorder.
+	ev.Detail = diag.RedactDetailMap(ev.Detail)
 
 	c.eventsWritten.Add(1)
 	if c.cfg.Dir == "" {
@@ -578,6 +576,11 @@ func (c *Collector) closeAllFiles() {
 }
 
 func (c *Collector) openStreamFile(stream, dayUTC string) (*streamFile, error) {
+	// CO-13: Strictly validate stream name and dayUTC against YYYY-MM-DD, and reject symlinks!
+	if stream != "traces" && stream != "dpi_events" {
+		return nil, fmt.Errorf("telemetry: invalid stream %q", stream)
+	}
+	dayUTC = sanitizeDayUTC(dayUTC, time.Now().UTC())
 	sf := c.files[stream]
 	if sf != nil && sf.day == dayUTC && sf.file != nil {
 		return sf, nil
@@ -586,13 +589,21 @@ func (c *Collector) openStreamFile(stream, dayUTC string) (*streamFile, error) {
 		_ = sf.file.Close()
 		delete(c.files, stream)
 	}
-	if err := os.MkdirAll(c.cfg.Dir, 0750); err != nil {
+	if err := os.MkdirAll(c.cfg.Dir, 0o750); err != nil {
 		return nil, err
 	}
 	path := filepath.Join(c.cfg.Dir, fmt.Sprintf("%s_%s.jsonl", stream, dayUTC))
+	if fi, lerr := os.Lstat(path); lerr == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			return nil, fmt.Errorf("telemetry: refusing non-regular/symlink path %s", path)
+		}
+	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, c.fileMode)
 	if err != nil {
 		return nil, err
+	}
+	if runtime.GOOS != "windows" {
+		_ = f.Chmod(c.fileMode)
 	}
 	var sz int64
 	if fi, serr := f.Stat(); serr == nil {
@@ -668,7 +679,7 @@ func (c *Collector) pruneDirectory() {
 	var list []dirEntryInfo
 	var total int64
 	for _, de := range entries {
-		if de.IsDir() {
+		if de.IsDir() || de.Type()&os.ModeSymlink != 0 {
 			continue
 		}
 		name := de.Name()
@@ -729,7 +740,7 @@ func (c *Collector) refreshDiskUsage() {
 	var total int64
 	var cnt int
 	for _, de := range entries {
-		if de.IsDir() {
+		if de.IsDir() || de.Type()&os.ModeSymlink != 0 {
 			continue
 		}
 		name := de.Name()
