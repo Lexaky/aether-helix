@@ -5,6 +5,7 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -46,11 +47,104 @@ func newStaticCoverHandler() http.Handler {
 
 const (
 	maxXHTTPOriginConns       = 1024
-	maxHTTPSConns             = 2048 // CO-04: bounded concurrent connections on main :443 httpSrv
-	adminAuthMaxFailures      = 5    // R2-NC-30: max failed admin/probe auth attempts per window before lockout
+	maxHTTPSConns             = 2048              // CO-04: bounded concurrent connections on main :443 httpSrv
+	defaultHTTP1IdleTimeout   = 120 * time.Second // CO-04: bounded HTTP/1.1 keep-alive idle deadline (preserves httpSrv.IdleTimeout=0 for MEM-P1-1)
+	adminAuthMaxFailures      = 5                 // R2-NC-30: max failed admin/probe auth attempts per window before lockout
 	adminAuthWindow           = 60 * time.Second
 	adminAuthMaxTrackedKeys   = 4096
 )
+
+// http1IdleTracker enforces a bounded idle deadline on HTTP/1.1 keep-alive connections via
+// http.Server.ConnState WITHOUT setting http.Server.IdleTimeout (which x/net/http2 inherits
+// and which pins closed H2 serverConns in the timer heap — MEM-P1-1).
+// Because net/http resets the read deadline to zero immediately after firing StateIdle when
+// http.Server.IdleTimeout==0, each idle HTTP/1.1 connection gets a lightweight timer that
+// sets a past read deadline on expiry and is stopped on StateActive/StateClosed/Close().
+type http1IdleTracker struct {
+	timeout time.Duration
+	mu      sync.Mutex
+	closed  bool
+	timers  map[net.Conn]*time.Timer
+}
+
+func newHTTP1IdleTracker(timeout time.Duration) *http1IdleTracker {
+	if timeout <= 0 {
+		timeout = defaultHTTP1IdleTimeout
+	}
+	return &http1IdleTracker{
+		timeout: timeout,
+		timers:  make(map[net.Conn]*time.Timer),
+	}
+}
+
+func isHTTP2Conn(c net.Conn) bool {
+	if c == nil {
+		return false
+	}
+	if tc, ok := c.(interface{ ConnectionState() tls.ConnectionState }); ok {
+		return tc.ConnectionState().NegotiatedProtocol == "h2"
+	}
+	return false
+}
+
+func (t *http1IdleTracker) StartIdle(c net.Conn) {
+	if t == nil || c == nil || isHTTP2Conn(c) {
+		return
+	}
+	_ = c.SetReadDeadline(time.Now().Add(t.timeout))
+	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		return
+	}
+	if prev := t.timers[c]; prev != nil {
+		prev.Stop()
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(t.timeout, func() {
+		t.mu.Lock()
+		stillIdle := !t.closed && t.timers[c] == timer
+		if stillIdle {
+			delete(t.timers, c)
+		}
+		t.mu.Unlock()
+		if stillIdle {
+			_ = c.SetReadDeadline(time.Unix(1, 0))
+		}
+	})
+	t.timers[c] = timer
+	t.mu.Unlock()
+}
+
+func (t *http1IdleTracker) Cancel(c net.Conn) {
+	if t == nil || c == nil {
+		return
+	}
+	t.mu.Lock()
+	timer, ok := t.timers[c]
+	if ok {
+		delete(t.timers, c)
+	}
+	t.mu.Unlock()
+	if ok && timer != nil {
+		timer.Stop()
+	}
+}
+
+func (t *http1IdleTracker) Close() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.closed = true
+	for c, timer := range t.timers {
+		if timer != nil {
+			timer.Stop()
+		}
+		delete(t.timers, c)
+	}
+	t.mu.Unlock()
+}
 
 // connStateBoundedListener caps concurrent connections accepted by an http.Server WITHOUT wrapping
 // the returned *tls.Conn so net/http preserves r.TLS, HTTP/2 ALPN, and Reality LookupConnUser (CO-04).
@@ -331,6 +425,7 @@ func sessionTenantKey(sess *conflux.Session) string {
 // created during server startup (IMPROVEMENT_PLAN §8.1).
 type serverListenerSet struct {
 	httpSrv              *http.Server
+	http1Idle            *http1IdleTracker
 	realityLn            *reality.Listener
 	optSrv               *optServerCarriers
 	helixReg             *conflux.ServerRegistry
@@ -341,6 +436,7 @@ type serverListenerSet struct {
 	mailSrvs             []*mail_carrier.Server
 	mailRetryCfgs        []mail_carrier.Config
 	mailCfgCount         int
+	revokeUnsub          func()
 	certPinHex           string
 	certPin              [32]byte
 	activeDonor          string
@@ -704,8 +800,10 @@ func startServerListeners(boot *serverBootstrap, srvRef *atomic.Pointer[Server])
 
 	var ln *reality.Listener
 	var boundedHTTPSLn *connStateBoundedListener
-	// CO-04 & MEM-P1-1: Enforce MaxHeaderBytes (64 KiB), ReadHeaderTimeout (10s), and a bounded
-	// concurrent connection cap (2048), while keeping httpSrv.IdleTimeout=0 so x/net/http2 does NOT
+	http1Idle := newHTTP1IdleTracker(cfg.HTTP1IdleTimeout)
+	// CO-04 & MEM-P1-1: Enforce MaxHeaderBytes (64 KiB), ReadHeaderTimeout (10s), bounded
+	// concurrent connection cap (2048), and bounded HTTP/1.1 keep-alive idle deadlines via
+	// ConnState (http1Idle), while keeping httpSrv.IdleTimeout=0 so x/net/http2 does NOT
 	// inherit a non-zero IdleTimeout that pins closed H2 serverConns in the timer heap (MEM-P1-1).
 	httpSrv := &http.Server{
 		Handler:           mux,
@@ -720,7 +818,16 @@ func startServerListeners(boot *serverBootstrap, srvRef *atomic.Pointer[Server])
 			return ctx
 		},
 		ConnState: func(c net.Conn, cs http.ConnState) {
-			if cs == http.StateClosed || cs == http.StateHijacked {
+			switch cs {
+			case http.StateIdle:
+				http1Idle.StartIdle(c)
+			case http.StateActive:
+				http1Idle.Cancel(c)
+				if !isHTTP2Conn(c) {
+					_ = c.SetReadDeadline(time.Time{})
+				}
+			case http.StateClosed, http.StateHijacked:
+				http1Idle.Cancel(c)
 				if ln != nil {
 					ln.ForgetConnUser(c)
 				}
@@ -881,10 +988,12 @@ func startServerListeners(boot *serverBootstrap, srvRef *atomic.Pointer[Server])
 		WrapWireConn:             wrapWireFn,
 		OnDonorEvent:             onDonorEvFn,
 	})
+	var revokeUnsub func()
 	if userStore != nil {
-		// CO-02 / XV-CP-02 / R2-NC-11: Wire full cross-transport revocation cascade — kick outer Reality TLS
-		// connections FIRST so any H2 zero-window blocked writers unblock before Conflux/XHTTP teardown!
-		userStore.OnRevoke(func(uid [8]byte) {
+		// CO-02 / XV-CP-02 / R2-NC-11 / R2-CR-10: Wire full cross-transport revocation cascade — kick
+		// outer Reality TLS connections FIRST so any H2 zero-window blocked writers unblock before
+		// Conflux/XHTTP teardown, and retain the unsubscribe handle for Server.Close()!
+		revokeUnsub = userStore.OnRevoke(func(uid [8]byte) {
 			kReality := ln.KickUserConns(uid)
 			kConflux := helixReg.KickUser(uid)
 			kXHTTP := xhttpSrv.KickUser(uid)
@@ -943,6 +1052,7 @@ func startServerListeners(boot *serverBootstrap, srvRef *atomic.Pointer[Server])
 
 	return &serverListenerSet{
 		httpSrv:              httpSrv,
+		http1Idle:            http1Idle,
 		realityLn:            ln,
 		optSrv:               optSrv,
 		helixReg:             helixReg,
@@ -953,6 +1063,7 @@ func startServerListeners(boot *serverBootstrap, srvRef *atomic.Pointer[Server])
 		mailSrvs:             mailSrvs,
 		mailRetryCfgs:        mailRetryCfgs,
 		mailCfgCount:         len(mailCfgs),
+		revokeUnsub:          revokeUnsub,
 		certPinHex:           pinHex,
 		certPin:              certPin,
 		activeDonor:          ln.ActiveDonor(),

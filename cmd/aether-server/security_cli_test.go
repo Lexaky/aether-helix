@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -259,5 +260,62 @@ func TestR2NC03BridgeModeFailClosedWithoutDistinctUpstreamPSK(t *testing.T) {
 	err = runServerMain([]string{"-mode", "bridge", "-psk", strongPSK, "-upstream-psk", strongPSK, "-upstream", "127.0.0.1:443"}, &out, sig, hup)
 	if err == nil || !strings.Contains(err.Error(), "distinct") {
 		t.Fatalf("R2-NC-03 FAILURE: expected bridge mode with -upstream-psk == -psk to fail closed, got err=%v", err)
+	}
+}
+
+// TestR2CR05BridgeRecordTrafficHookAccountingAndEviction verifies R2-CR-05 bridge-mode wiring:
+// makeBridgeRecordTraffic records TX+RX bytes into users.Store, returns false once TrafficLimit
+// is reached, and triggers ReapExpired -> OnRevoke immediately.
+func TestR2CR05BridgeRecordTrafficHookAccountingAndEviction(t *testing.T) {
+	st, err := users.NewMemoryStore(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	rec, err := st.AddUser("bridge-quota-user", 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.TrafficLimit = 1024
+	if err := st.ReplaceRecords([]users.Record{rec}); err != nil {
+		t.Fatal(err)
+	}
+	uid, err := users.ParseUserID(rec.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	revokedCh := make(chan [8]byte, 1)
+	unsub := st.OnRevoke(func(id [8]byte) {
+		select {
+		case revokedCh <- id:
+		default:
+		}
+	})
+	defer unsub()
+
+	var stopped atomic.Bool
+	hook := makeBridgeRecordTraffic(st, &stopped)
+	if !hook(uid, 400, 0) {
+		t.Fatal("expected hook to allow traffic under TrafficLimit")
+	}
+	if !hook(uid, 0, 400) {
+		t.Fatal("expected hook to allow cumulative 800B < 1024B")
+	}
+	if hook(uid, 300, 0) {
+		t.Fatal("R2-CR-05 FAILURE: expected hook to return false once TX+RX >= TrafficLimit (1100 >= 1024)")
+	}
+	select {
+	case got := <-revokedCh:
+		if got != uid {
+			t.Fatalf("unexpected revoked uid %x, want %x", got, uid)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("R2-CR-05 FAILURE: bridge RecordTraffic quota breach did not trigger OnRevoke via ReapExpired")
+	}
+	stats := st.ListStats()
+	if len(stats) != 1 || stats[0].TxBytes != 700 || stats[0].RxBytes != 400 {
+		t.Fatalf("unexpected bridge user traffic stats: %+v", stats)
 	}
 }

@@ -684,6 +684,13 @@ func (s *Server) verifyAuth(r *http.Request) bool {
 }
 
 func (s *Server) HandleHTTP(w http.ResponseWriter, r *http.Request, fallback http.Handler) {
+	s.HandleHTTPWithHandler(w, r, fallback, s.onStream)
+}
+
+// HandleHTTPWithHandler is like HandleHTTP but invokes onStream for this request instead of
+// s.onStream, allowing callers (such as ZTB) to propagate request-scoped authenticated user
+// identity from r.Context() directly into stream handling (R2-NC-03).
+func (s *Server) HandleHTTPWithHandler(w http.ResponseWriter, r *http.Request, fallback http.Handler, onStream func(io.ReadWriteCloser)) {
 	if !s.verifyAuth(r) {
 		if fallback != nil {
 			fallback.ServeHTTP(w, r)
@@ -756,8 +763,8 @@ func (s *Server) HandleHTTP(w http.ResponseWriter, r *http.Request, fallback htt
 		}
 	}
 
-	if s.onStream != nil {
-		s.onStream(ps)
+	if onStream != nil {
+		onStream(ps)
 	}
 }
 

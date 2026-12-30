@@ -102,6 +102,7 @@ type ServerConfig struct {
 	StealthProfile            string                // "balanced" (default) | "daita-max"
 	AnyTLSPaddingScheme       string                // Optional Stage 2 AnyTLS v2 server-pushed PaddingScheme
 	AllowPrivateForTest       bool                  // ONLY for local loopback unit tests; MUST stay false in production (AUD-02)
+	HTTP1IdleTimeout          time.Duration         // CO-04: Optional idle keep-alive deadline for HTTP/1.1 connections (default 120s; keeps httpSrv.IdleTimeout=0 for MEM-P1-1)
 	VideoFPSPkt               int                   // Optional Obscura-FEC packets per 33ms frame (default 5)
 	DiagLogPath               string                // Rotating JSONL diagnostic log file path (optional)
 	TelemetryDir              string                // Optional R0 multi-day wire-trace & DPI telemetry directory (empty disables)
@@ -139,6 +140,7 @@ type Server struct {
 	startedAt          time.Time
 	bgWG               sync.WaitGroup // R2-NC-32: tracks background lifecycle goroutines prior to seed wipe
 	httpSrv            *http.Server
+	http1Idle          *http1IdleTracker // CO-04: enforces bounded HTTP/1.1 keep-alive idle deadline without setting httpSrv.IdleTimeout
 	realityLn          *reality.Listener
 	opt                *optServerCarriers
 	helixReg           *conflux.ServerRegistry
@@ -149,6 +151,7 @@ type Server struct {
 	mailSrvs           []*mail_carrier.Server
 	userStore          *users.Store
 	ownsUserStore      bool
+	revokeUnsub        func() // R2-CR-10: unsubscribes Server's OnRevoke callback on Server.Close()
 	Diag               *diag.Recorder
 	Telemetry          *telemetry.Collector
 	seedMu             sync.RWMutex // R2-NC-32: guards serverStaticSeed reads vs Server.Close() wipe

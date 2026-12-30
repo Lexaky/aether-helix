@@ -40,6 +40,7 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 		cancel:             boot.cancel,
 		startedAt:          time.Now(),
 		httpSrv:            ls.httpSrv,
+		http1Idle:          ls.http1Idle,
 		realityLn:          ls.realityLn,
 		opt:                ls.optSrv,
 		helixReg:           ls.helixReg,
@@ -49,6 +50,7 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 		mailSrvs:           ls.mailSrvs,
 		userStore:          boot.userStore,
 		ownsUserStore:      boot.ownsUserStore,
+		revokeUnsub:        ls.revokeUnsub,
 		Diag:               boot.rec,
 		Telemetry:          boot.telCol,
 		serverStaticSeed:   append([]byte(nil), boot.seed...),
@@ -235,6 +237,11 @@ func (s *Server) Close() error {
 	if s.cancel != nil {
 		s.cancel()
 	}
+	// R2-CR-10: Always unsubscribe Server's OnRevoke callback (even for non-owned external
+	// ServerConfig.UserStore) so closures and auto-started reaper goroutines never leak.
+	if s.revokeUnsub != nil {
+		s.revokeUnsub()
+	}
 	if s.opt != nil {
 		s.opt.Close()
 	}
@@ -243,6 +250,9 @@ func (s *Server) Close() error {
 		if err := s.httpSrv.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
+	}
+	if s.http1Idle != nil {
+		s.http1Idle.Close()
 	}
 	if s.realityLn != nil {
 		_ = s.realityLn.Close()

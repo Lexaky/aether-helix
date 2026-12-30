@@ -85,27 +85,18 @@ func validateServerPins(cfg Config) (spub []byte, certPin string, err error) {
 		return nil, "", perr
 	}
 	if len(pins) > 0 {
-		certPin = pins[0]
+		certPin = strings.Join(pins, ",")
 	}
 	return spub, certPin, nil
 }
 
 func (e *ClientEngine) buildRealityDialOptions(cfg Config) (reality.DialOptions, error) {
-	spub, _, err := validateServerPins(cfg)
+	// CO-07 / XV-CO-02: Pass full comma-separated dual SPKI pin list directly into
+	// reality.DialOptions.ServerCertPin so direct, h2connect, anytls, huma, and optSelfTest
+	// verify ECDSA+RSA donor pins in a single TLS handshake!
+	spub, certPin, err := validateServerPins(cfg)
 	if err != nil {
 		return reality.DialOptions{}, err
-	}
-	pins, err := parseServerCertPins(cfg.ServerCertPin)
-	if err != nil {
-		return reality.DialOptions{}, err
-	}
-	certPin := ""
-	if len(pins) > 0 {
-		idx := int(e.certPinIdx.Load())
-		if idx < 0 || idx >= len(pins) {
-			idx = 0
-		}
-		certPin = pins[idx]
 	}
 	shortID, err := ParseShortID(cfg.ShortID)
 	if err != nil {
@@ -732,23 +723,6 @@ func (e *ClientEngine) dialRealityConn(ctx context.Context, cfg Config, addr, sn
 
 	t0 := time.Now()
 	conn, err := reality.DialRealityWithOptions(ctx, addr, sni, cfg.PSK, direct, rOpts)
-	// CO-07 / XV-CO-02: Support dual ECDSA+RSA SPKI pins across donor key-type rotation.
-	if err != nil && errors.Is(err, reality.ErrPeerVerificationFailed) && strings.Contains(err.Error(), "cert pin mismatch") {
-		if pins, perr := parseServerCertPins(cfg.ServerCertPin); perr == nil && len(pins) == 2 {
-			altIdx := 1
-			if rOpts.ServerCertPin == pins[1] {
-				altIdx = 0
-			}
-			rOptsAlt := rOpts
-			rOptsAlt.ServerCertPin = pins[altIdx]
-			if conn2, err2 := reality.DialRealityWithOptions(ctx, addr, sni, cfg.PSK, direct, rOptsAlt); err2 == nil {
-				e.certPinIdx.Store(int32(altIdx))
-				conn, err = conn2, nil
-			} else {
-				err = err2
-			}
-		}
-	}
 	ttfbMs := time.Since(t0).Milliseconds()
 	e.recordDialDecision(attID, dctx, allowed, chosen, choiceProb, selectorMode, shadowArm, shadowProb, ttfbMs, err)
 
@@ -831,27 +805,6 @@ func (e *ClientEngine) dialSingleHelixCarrier(ctx context.Context, cfg Config, c
 			EnableDataPadding: true,
 			HandshakeTimeout:  5 * time.Second,
 		})
-		if derr != nil && errors.Is(derr, reality.ErrPeerVerificationFailed) && strings.Contains(derr.Error(), "cert pin mismatch") {
-			if pins, perr := parseServerCertPins(cfg.ServerCertPin); perr == nil && len(pins) == 2 {
-				altIdx := 1
-				if rOpts.ServerCertPin == pins[1] {
-					altIdx = 0
-				}
-				rOptsAlt := rOpts
-				rOptsAlt.ServerCertPin = pins[altIdx]
-				if conn2, err2 := h2connect.DialRealityWithOptions(ctx, addr, sni, cfg.PSK, h2connect.DialOptions{
-					RealityOpts:       rOptsAlt,
-					DisguiseHeaders:   true,
-					EnableDataPadding: true,
-					HandshakeTimeout:  5 * time.Second,
-				}); err2 == nil {
-					e.certPinIdx.Store(int32(altIdx))
-					conn, derr = conn2, nil
-				} else {
-					derr = err2
-				}
-			}
-		}
 		e.recordDialDecision(attID, dctx, allowed, chosen, 1.0, string(e.DialBanditMode()), nil, 0, time.Since(t0).Milliseconds(), derr)
 		if derr != nil {
 			phase, hasPhase := reality.ErrorDialPhase(derr)

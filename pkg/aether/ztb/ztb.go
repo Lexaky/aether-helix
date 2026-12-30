@@ -3,6 +3,7 @@ package ztb
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -49,7 +50,8 @@ type Config struct {
 	BridgeDonor           string                       // e.g. "vk.com:443" or "github.com:443"
 	BridgePSK             string                       // Hop-1 transport auth token (distinct from E2E Helix PQ PSK!)
 	BridgeStaticSeed      []byte                       // Optional 32B static X25519 seed for Hop-1 ECDH-bound Reality (ZTB v2)
-	BridgeUserLookup      func([8]byte) (string, bool) // Optional O(1) per-user auth on Hop-1 RU bridge
+	BridgeUserLookup      func([8]byte) (string, bool)             // Optional O(1) per-user auth on Hop-1 RU bridge
+	RecordTraffic         func(userID [8]byte, txDelta, rxDelta int64) bool // Optional per-user traffic accounting & quota hook (R2-CR-05; returns false when quota exceeded to abort stream)
 	UpstreamAddr          string                       // e.g. "203.0.113.10:443"
 	UpstreamSNI           string                       // e.g. "github.com" (Hop-2 outer SNI to foreign Exit server)
 	UpstreamPSK           string                       // Hop-2 outer Reality transport auth token (required when UpstreamAddr != "")
@@ -72,6 +74,7 @@ type bridgeUserCtxKey struct{}
 
 type bridgeConnUser struct {
 	uid     [8]byte
+	sec     string
 	hasUser bool
 }
 
@@ -203,20 +206,28 @@ func Start(cfg Config) (*Bridge, error) {
 			_, _ = w.Write([]byte("OK"))
 			return
 		}
+		cu, _ := r.Context().Value(bridgeUserCtxKey{}).(bridgeConnUser)
 		if cfg.BridgeUserLookup != nil {
-			cu, ok := r.Context().Value(bridgeUserCtxKey{}).(bridgeConnUser)
-			if !ok || !cu.hasUser {
+			if !cu.hasUser || cu.sec == "" {
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte("OK"))
 				return
 			}
-			if _, active := cfg.BridgeUserLookup(cu.uid); !active {
+			// R2-CR-04: Verify both live active status AND constant-time secret equality so
+			// rotated-secret connections in the accept/handoff window cannot relay!
+			liveSec, active := cfg.BridgeUserLookup(cu.uid)
+			if !active || subtle.ConstantTimeCompare([]byte(liveSec), []byte(cu.sec)) != 1 {
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte("OK"))
 				return
 			}
 		}
-		anySrv.HandleHTTP(w, r, nil)
+		// R2-NC-03: Propagate authenticated bridgeConnUser from r.Context() directly into
+		// handleBridgeStreamWithUser so MaxStreamsPerUser, trackConn/KickUser, and RecordTraffic
+		// apply reliably on Hop-1 AnyTLS HTTP/2 streams!
+		anySrv.HandleHTTPWithHandler(w, r, nil, func(st io.ReadWriteCloser) {
+			b.handleBridgeStreamWithUser(st, cu)
+		})
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -242,8 +253,8 @@ func Start(cfg Config) (*Bridge, error) {
 		IdleTimeout:       defaultHTTPIdleTimeout,
 		MaxHeaderBytes:    64 << 10,
 		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
-			if uid, _, ok := rln.LookupConnUser(c); ok {
-				return context.WithValue(ctx, bridgeUserCtxKey{}, bridgeConnUser{uid: uid, hasUser: true})
+			if uid, sec, ok := rln.LookupConnUser(c); ok {
+				return context.WithValue(ctx, bridgeUserCtxKey{}, bridgeConnUser{uid: uid, sec: sec, hasUser: true})
 			}
 			return ctx
 		},
@@ -329,10 +340,17 @@ func (b *Bridge) untrackConn(c io.Closer) {
 	b.connMu.Unlock()
 }
 
-// KickUser immediately terminates all tracked direct and HTTP/2 bridge connections authenticated as userID.
+// KickUser immediately terminates all in-flight Reality handshake, direct, and HTTP/2 bridge
+// connections authenticated as userID (R2-CR-04).
 func (b *Bridge) KickUser(userID [8]byte) int {
 	if b == nil || userID == ([8]byte{}) {
 		return 0
+	}
+	kicked := 0
+	// R2-CR-04: Kick outer Reality listener conns FIRST so stalled handshakes and conns in
+	// the onDirect/acceptCh handoff window before b.trackConn are killed immediately.
+	if b.ln != nil {
+		kicked += b.ln.KickUserConns(userID)
 	}
 	b.connMu.Lock()
 	var victims []io.Closer
@@ -346,7 +364,7 @@ func (b *Bridge) KickUser(userID [8]byte) int {
 	for _, c := range victims {
 		_ = c.Close()
 	}
-	return len(victims)
+	return kicked + len(victims)
 }
 
 func (b *Bridge) Close() error {
@@ -434,11 +452,13 @@ func (b *Bridge) releaseStreamSlotFor(uid [8]byte, hasUser bool) {
 func (b *Bridge) handleDirectStream(hop1 net.Conn) {
 	defer hop1.Close()
 
-	uid, _, hasUser := reality.ExtractAuthenticatedUser(hop1)
-	// Cross-team note #3: Re-verify live user active status after Reality handshake before dialing Hop-2.
+	uid, sec, hasUser := reality.ExtractAuthenticatedUser(hop1)
+	// R2-CR-04: Re-verify live user active status AND constant-time secret equality after
+	// Reality handshake before dialing Hop-2 (blocks rotated-secret handoff bypass).
 	if b.cfg.BridgeUserLookup != nil {
 		if hasUser {
-			if _, active := b.cfg.BridgeUserLookup(uid); !active {
+			liveSec, active := b.cfg.BridgeUserLookup(uid)
+			if !active || sec == "" || subtle.ConstantTimeCompare([]byte(liveSec), []byte(sec)) != 1 {
 				b.RejectedStreams.Add(1)
 				return
 			}
@@ -489,12 +509,33 @@ func (b *Bridge) handleDirectStream(hop1 net.Conn) {
 	}
 	defer b.untrackConn(hop2)
 
-	b.relayBidirectional(hop1, hop2)
+	b.relayBidirectional(hop1, hop2, uid, hasUser)
 }
 
 func (b *Bridge) handleBridgeStream(hop1 io.ReadWriteCloser) {
+	uid, sec, hasUser := reality.ExtractAuthenticatedUser(hop1)
+	b.handleBridgeStreamWithUser(hop1, bridgeConnUser{uid: uid, sec: sec, hasUser: hasUser})
+}
+
+func (b *Bridge) handleBridgeStreamWithUser(hop1 io.ReadWriteCloser, cu bridgeConnUser) {
 	defer hop1.Close()
-	uid, _, hasUser := reality.ExtractAuthenticatedUser(hop1)
+	uid, sec, hasUser := cu.uid, cu.sec, cu.hasUser
+	if !hasUser {
+		uid, sec, hasUser = reality.ExtractAuthenticatedUser(hop1)
+	}
+	// R2-CR-04: Re-verify live user active status AND constant-time secret equality before dialing Hop-2.
+	if b.cfg.BridgeUserLookup != nil {
+		if hasUser {
+			liveSec, active := b.cfg.BridgeUserLookup(uid)
+			if !active || sec == "" || subtle.ConstantTimeCompare([]byte(liveSec), []byte(sec)) != 1 {
+				b.RejectedStreams.Add(1)
+				return
+			}
+		} else if b.cfg.BridgePSK == "" {
+			b.RejectedStreams.Add(1)
+			return
+		}
+	}
 	if !b.acquireStreamSlotFor(uid, hasUser) {
 		return
 	}
@@ -522,10 +563,10 @@ func (b *Bridge) handleBridgeStream(hop1 io.ReadWriteCloser) {
 	}
 	defer b.untrackConn(hop2)
 
-	b.relayBidirectional(hop1, hop2)
+	b.relayBidirectional(hop1, hop2, uid, hasUser)
 }
 
-func (b *Bridge) relayBidirectional(hop1, hop2 io.ReadWriteCloser) {
+func (b *Bridge) relayBidirectional(hop1, hop2 io.ReadWriteCloser, uid [8]byte, hasUser bool) {
 	var lastActNs atomic.Int64
 	lastActNs.Store(time.Now().UnixNano())
 
@@ -571,12 +612,16 @@ func (b *Bridge) relayBidirectional(hop1, hop2 io.ReadWriteCloser) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		b.decorrelateCopy(hop2, hop1, &lastActNs)
+		if b.decorrelateCopy(hop2, hop1, &lastActNs, uid, hasUser, true) {
+			_ = hop1.Close()
+		}
 		_ = hop2.Close()
 	}()
 	go func() {
 		defer wg.Done()
-		b.decorrelateCopy(hop1, hop2, &lastActNs)
+		if b.decorrelateCopy(hop1, hop2, &lastActNs, uid, hasUser, false) {
+			_ = hop2.Close()
+		}
 		_ = hop1.Close()
 	}()
 	wg.Wait()
@@ -584,7 +629,8 @@ func (b *Bridge) relayBidirectional(hop1, hop2 io.ReadWriteCloser) {
 
 // decorrelateCopy re-slices opaque E2E-encrypted bytes into randomized chunk sizes with bounded
 // MUFFLER micro-jitter to destroy SORM DeepCorr / DeepCoFFEA cross-hop size & IAT correlation!
-func (b *Bridge) decorrelateCopy(dst io.Writer, src io.Reader, lastActNs *atomic.Int64) {
+// Returns quotaExceeded=true when cfg.RecordTraffic denies further traffic for uid (R2-CR-05).
+func (b *Bridge) decorrelateCopy(dst io.Writer, src io.Reader, lastActNs *atomic.Int64, uid [8]byte, hasUser bool, isUpload bool) (quotaExceeded bool) {
 	buf := make([]byte, 32768)
 	var rb [4]byte
 	idleTimeout := b.cfg.IdleTimeout
@@ -611,6 +657,18 @@ func (b *Bridge) decorrelateCopy(dst io.Writer, src io.Reader, lastActNs *atomic
 				b.cfg.OnInspectWire(data)
 			}
 			b.BytesBridged.Add(int64(n))
+			// R2-CR-05: Enforce per-user traffic accounting & quota limit in both directions.
+			if b.cfg.RecordTraffic != nil && hasUser {
+				var txDelta, rxDelta int64
+				if isUpload {
+					txDelta = int64(n)
+				} else {
+					rxDelta = int64(n)
+				}
+				if !b.cfg.RecordTraffic(uid, txDelta, rxDelta) {
+					return true
+				}
+			}
 
 			// Re-slice across independent randomized boundaries (breaks 1:1 packet-size matching across hops!)
 			off := 0
@@ -644,7 +702,7 @@ func (b *Bridge) decorrelateCopy(dst io.Writer, src io.Reader, lastActNs *atomic
 						}
 						select {
 						case <-b.closed:
-							return
+							return false
 						case <-jitterTimer.C:
 						}
 					}
@@ -653,7 +711,7 @@ func (b *Bridge) decorrelateCopy(dst io.Writer, src io.Reader, lastActNs *atomic
 					_ = dstDL.SetWriteDeadline(time.Now().Add(idleTimeout))
 				}
 				if _, werr := dst.Write(data[off:end]); werr != nil {
-					return
+					return false
 				}
 				if lastActNs != nil {
 					lastActNs.Store(time.Now().UnixNano())
@@ -663,7 +721,7 @@ func (b *Bridge) decorrelateCopy(dst io.Writer, src io.Reader, lastActNs *atomic
 			}
 		}
 		if rerr != nil {
-			return
+			return false
 		}
 	}
 }

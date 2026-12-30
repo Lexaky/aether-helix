@@ -251,7 +251,14 @@ func (s *Store) OnRevoke(fn func([8]byte)) func() {
 			s.mu.Lock()
 			for i := range s.onRevoke {
 				if s.onRevoke[i].id == id {
-					s.onRevoke = append(s.onRevoke[:i], s.onRevoke[i+1:]...)
+					copy(s.onRevoke[i:], s.onRevoke[i+1:])
+					// R2-CR-10: Zero the vacated backing-array slot so the unsubscribed callback
+					// closure (and any captured Server/listener graph) is immediately GC-eligible.
+					s.onRevoke[len(s.onRevoke)-1] = revokeCallback{}
+					s.onRevoke = s.onRevoke[:len(s.onRevoke)-1]
+					if len(s.onRevoke) == 0 {
+						s.onRevoke = nil
+					}
 					break
 				}
 			}

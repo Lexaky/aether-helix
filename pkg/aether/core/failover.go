@@ -8,7 +8,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -636,7 +635,8 @@ func (fm *FailoverManager) ApplySignedManifest(
 		if ep.Carrier == "" && tier == TierCDN {
 			ep.Carrier = CarrierXHTTP
 		}
-		meSpub, meCertPin := manifestEndpointHopPins(me)
+		meSpub := strings.TrimSpace(me.ServerStaticPub)
+		meCertPin := strings.TrimSpace(me.ServerCertPin)
 		if tier == TierBridge {
 			exitPub := strings.TrimSpace(me.ExitStaticPub)
 			if exitPub == "" {
@@ -781,17 +781,4 @@ func (fm *FailoverManager) ClearManifestAnonPQKey() {
 	fm.manifestAnonPQEK = nil
 	fm.manifestAnonPQWire = false
 	fm.mu.Unlock()
-}
-
-// manifestEndpointHopPins extracts optional Hop-1 ServerStaticPub and ServerCertPin fields
-// from ManifestEndpoint (CO-03) without breaking compilation across independent branches.
-func manifestEndpointHopPins(me helix_crypto.ManifestEndpoint) (spub, certPin string) {
-	rv := reflect.ValueOf(me)
-	if f := rv.FieldByName("ServerStaticPub"); f.IsValid() && f.Kind() == reflect.String {
-		spub = strings.TrimSpace(f.String())
-	}
-	if f := rv.FieldByName("ServerCertPin"); f.IsValid() && f.Kind() == reflect.String {
-		certPin = strings.TrimSpace(f.String())
-	}
-	return spub, certPin
 }

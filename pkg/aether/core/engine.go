@@ -159,7 +159,6 @@ type ClientEngine struct {
 	carrierWinsMu     sync.Mutex
 	carrierWins       map[string]int64
 	udpAttachActive   atomic.Bool
-	certPinIdx        atomic.Int32 // CO-07: active index into dual ECDSA/RSA SPKI ServerCertPin list
 	lastConnectErr    string
 	lastConnectReason string
 
@@ -704,7 +703,6 @@ func (e *ClientEngine) Start(cfg Config) error {
 
 	// CODE-P1-07 / M-01 / CO-03: Fail closed immediately if ServerStaticPub (spub), ServerCertPin (certpin),
 	// ShortID, or production PSK entropy is invalid across top-level config AND ALL Endpoints[0..N].
-	e.certPinIdx.Store(0)
 	if _, err := e.buildRealityDialOptions(cfg); err != nil {
 		return err
 	}

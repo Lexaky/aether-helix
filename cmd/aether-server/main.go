@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -410,6 +411,28 @@ func main() {
 	}
 }
 
+// makeBridgeRecordTraffic wires users.Store per-user TX/RX traffic accounting and immediate
+// over-quota eviction into ztb.Config.RecordTraffic (R2-CR-05).
+func makeBridgeRecordTraffic(store *users.Store, stopped *atomic.Bool) func([8]byte, int64, int64) bool {
+	if store == nil {
+		return nil
+	}
+	var reapInFlight atomic.Bool
+	return func(uid [8]byte, txDelta, rxDelta int64) bool {
+		store.RecordTraffic(uid, txDelta, rxDelta)
+		if !store.IsUserActive(uid) {
+			if (stopped == nil || !stopped.Load()) && reapInFlight.CompareAndSwap(false, true) {
+				go func() {
+					defer reapInFlight.Store(false)
+					store.ReapExpired()
+				}()
+			}
+			return false
+		}
+		return true
+	}
+}
+
 func runServerMain(args []string, stdout io.Writer, sigCh, hupCh <-chan os.Signal) error {
 	fs := flag.NewFlagSet("aether-server", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -514,6 +537,8 @@ func runServerMain(args []string, stdout io.Writer, sigCh, hupCh <-chan os.Signa
 			}
 		}
 		var bridgeUserLookup func([8]byte) (string, bool)
+		var bridgeRecordTraffic func([8]byte, int64, int64) bool
+		var bridgeStopped atomic.Bool
 		var bridgeUsers *users.Store
 		if *usersFile != "" {
 			var uerr error
@@ -523,6 +548,7 @@ func runServerMain(args []string, stdout io.Writer, sigCh, hupCh <-chan os.Signa
 			}
 			defer bridgeUsers.Close()
 			bridgeUserLookup = bridgeUsers.LookupSecret
+			bridgeRecordTraffic = makeBridgeRecordTraffic(bridgeUsers, &bridgeStopped)
 		}
 		effBridgePSK := strings.TrimSpace(*psk)
 		effUpstreamPSK := strings.TrimSpace(*upstreamPSK)
@@ -542,6 +568,7 @@ func runServerMain(args []string, stdout io.Writer, sigCh, hupCh <-chan os.Signa
 			BridgePSK:           effBridgePSK,
 			BridgeStaticSeed:    bSeed,
 			BridgeUserLookup:    bridgeUserLookup,
+			RecordTraffic:       bridgeRecordTraffic,
 			UpstreamAddr:        *upstream,
 			UpstreamSNI:         *upstreamSNI,
 			UpstreamPSK:         effUpstreamPSK,
@@ -553,12 +580,16 @@ func runServerMain(args []string, stdout io.Writer, sigCh, hupCh <-chan os.Signa
 		if err != nil {
 			return fmt.Errorf("start helix-ztb v2 bridge: %w", err)
 		}
-		defer br.Close()
+		defer func() {
+			bridgeStopped.Store(true)
+			_ = br.Close()
+		}()
 		if bridgeUsers != nil {
-			bridgeUsers.OnRevoke(func(uid [8]byte) {
+			unsubBridgeRevoke := bridgeUsers.OnRevoke(func(uid [8]byte) {
 				kicked := br.KickUser(uid)
 				log.Printf("[Helix-ZTB v2] Revoked user %x -> kicked %d active bridge connection(s)", uid[:], kicked)
 			})
+			defer unsubBridgeRevoke()
 			if werr := bridgeUsers.StartWatch(func(err error) {
 				log.Printf("[Helix-ZTB v2 Users] hot-reload warning: %v", err)
 			}); werr != nil {
