@@ -85,14 +85,17 @@ func VerifySessionIDMode(sid []byte, psk string, rc *fep.ReplayCache) int {
 	nowB := time.Now().Unix() / 30
 
 	mode := AuthNone
+	matchedDelta := 0
 	for _, delta := range []int64{0, -1, 1} {
 		wHTTP := computeSIDTagDomain(key, "aether-reality-sid-v1", salt, nowB+delta)
 		httpMatch := subtle.ConstantTimeCompare(gotTag, wHTTP[:])
 		mode = subtle.ConstantTimeSelect(httpMatch, AuthHTTP, mode)
+		matchedDelta = subtle.ConstantTimeSelect(httpMatch, int(delta), matchedDelta)
 
 		wDir := computeSIDTagDomain(key, "aether-reality-direct-v4", salt, nowB+delta)
 		dirMatch := subtle.ConstantTimeCompare(gotTag, wDir[:])
 		mode = subtle.ConstantTimeSelect(dirMatch, AuthDirect, mode)
+		matchedDelta = subtle.ConstantTimeSelect(dirMatch, int(delta), matchedDelta)
 	}
 	if mode == AuthNone {
 		return AuthNone
@@ -100,7 +103,8 @@ func VerifySessionIDMode(sid []byte, psk string, rc *fep.ReplayCache) int {
 	if rc != nil {
 		var rkey [16]byte
 		copy(rkey[:], salt)
-		if !rc.CheckAndAdd(rkey) {
+		msgUnix := (nowB + int64(matchedDelta)) * 30
+		if !rc.CheckAndAddScoped("reality:psk", rkey, msgUnix) {
 			return AuthNone // replay attack -> seamlessly falls through to real donor!
 		}
 	}
@@ -204,6 +208,7 @@ func verifyECDHBoundSessionIDWithFlags(sid []byte, psk string, ss, chRandom, aad
 		matchedMode  int
 		matchedSID   [8]byte
 		matchedFlags byte
+		matchedTS    int64
 		plainBuf     [16]byte
 	)
 	for _, cand := range allowedShortIDs {
@@ -237,6 +242,7 @@ func verifyECDHBoundSessionIDWithFlags(sid []byte, psk string, ss, chRandom, aad
 			matchedMode = m
 			matchedSID = cand
 			matchedFlags = plain[2]
+			matchedTS = ts
 		}
 	}
 	clear(plainBuf[:])
@@ -250,7 +256,8 @@ func verifyECDHBoundSessionIDWithFlags(sid []byte, psk string, ss, chRandom, aad
 		_, _ = h.Write(chRandom)
 		_, _ = h.Write(sid)
 		copy(rkey[:], h.Sum(nil)[:16])
-		if !rc.CheckAndAdd(rkey) {
+		scopeKey := "reality:sid:" + hex.EncodeToString(matchedSID[:])
+		if !rc.CheckAndAddScoped(scopeKey, rkey, matchedTS) {
 			return AuthNone, [8]byte{}, 0, false
 		}
 	}
@@ -423,7 +430,8 @@ func verifyO1UserSessionIDWithFlags(
 		_, _ = h.Write(chRandom)
 		_, _ = h.Write(sid)
 		copy(rkey[:], h.Sum(nil)[:16])
-		if !rc.CheckAndAdd(rkey) {
+		scopeKey := "reality:u:" + hex.EncodeToString(uid[:])
+		if !rc.CheckAndAddScoped(scopeKey, rkey, ts) {
 			return AuthNone, [8]byte{}, "", 0, false
 		}
 	}

@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -485,7 +486,22 @@ func (fm *FailoverManager) ApplySignedManifest(
 	minW := fm.manifestMinWitnesses
 	fm.mu.Unlock()
 
-	m, payHash, err := helix_crypto.VerifySignedManifestChain(stmt, helix_crypto.ManifestVerifyOptions{
+	// R2-NC-28 / CR-05: Server attaches a rolling window of signed ManifestChainLinks (e.g. last 32 epochs).
+	// Slice to the exact suffix starting after lastEp so VerifySignedManifestChain bridges any offline gap cleanly!
+	stmtForVerify := stmt
+	if lastEp > 0 && len(stmt.ChainLinks) > 0 {
+		trimmed := make([]helix_crypto.ManifestChainLink, 0, len(stmt.ChainLinks))
+		for _, lk := range stmt.ChainLinks {
+			if lk.Epoch > lastEp {
+				trimmed = append(trimmed, lk)
+			}
+		}
+		cp := *stmt
+		cp.ChainLinks = trimmed
+		stmtForVerify = &cp
+	}
+
+	m, payHash, err := helix_crypto.VerifySignedManifestChain(stmtForVerify, helix_crypto.ManifestVerifyOptions{
 		ExpectedSignerPub:       pinned,
 		ExpectedServerStaticPub: expectedServerStaticPub,
 		LastEpoch:               lastEp,
@@ -507,7 +523,9 @@ func (fm *FailoverManager) ApplySignedManifest(
 
 	fm.mu.Lock()
 	defer fm.mu.Unlock()
-	// CO-03: Re-verify signer pin, monotonic epoch, and R5 hash chain strictly under fm.mu.
+	// CO-03 / R2-NC-28: Re-verify signer pin and that state did not mutate between snapshot and commit
+	// (already serialized by manifestApplyMu) WITHOUT overriding VerifySignedManifestChain's bridged
+	// ChainLinks / witness-quorum verification for multi-epoch jumps (m.Epoch > lastEp + 1)!
 	if len(fm.manifestSignerPub) > 0 && !bytes.Equal(fm.manifestSignerPub, stmt.SignerPub) {
 		return false, helix_crypto.ServerManifest{}, errors.New("failover: manifest signer public key mismatch")
 	}
@@ -520,10 +538,8 @@ func (fm *FailoverManager) ApplySignedManifest(
 	if m.Epoch < fm.manifestEpoch {
 		return false, helix_crypto.ServerManifest{}, helix_crypto.ErrManifestRollback
 	}
-	if fm.manifestChainStrict && fm.manifestHasHash {
-		if len(m.PrevManifestHash) != 32 || !bytes.Equal(m.PrevManifestHash, fm.manifestLastHash[:]) {
-			return false, helix_crypto.ServerManifest{}, helix_crypto.ErrManifestChainBroken
-		}
+	if fm.manifestEpoch != lastEp || fm.manifestHasHash != hasHash || (hasHash && fm.manifestLastHash != lastHash) {
+		return false, helix_crypto.ServerManifest{}, helix_crypto.ErrManifestChainBroken
 	}
 	if len(fm.manifestSignerPub) == 0 {
 		fm.manifestSignerPub = append(ed25519.PublicKey(nil), stmt.SignerPub...)
@@ -620,6 +636,7 @@ func (fm *FailoverManager) ApplySignedManifest(
 		if ep.Carrier == "" && tier == TierCDN {
 			ep.Carrier = CarrierXHTTP
 		}
+		meSpub, meCertPin := manifestEndpointHopPins(me)
 		if tier == TierBridge {
 			exitPub := strings.TrimSpace(me.ExitStaticPub)
 			if exitPub == "" {
@@ -629,11 +646,19 @@ func (fm *FailoverManager) ApplySignedManifest(
 			if exitPub == "" || baseExitPSK == "" {
 				continue
 			}
+			ep.ServerStaticPub = meSpub
+			ep.ServerCertPin = meCertPin
 			ep.ExitStaticPub = exitPub
 			ep.ExitPSK = baseExitPSK
 		} else {
-			ep.ServerStaticPub = manifestSPub
-			if tier == TierDirect {
+			if meSpub != "" {
+				ep.ServerStaticPub = meSpub
+			} else {
+				ep.ServerStaticPub = manifestSPub
+			}
+			if meCertPin != "" {
+				ep.ServerCertPin = meCertPin
+			} else if tier == TierDirect {
 				ep.ServerCertPin = strings.TrimSpace(fm.baseCfg.ServerCertPin)
 			}
 			ep.ExitStaticPub = strings.TrimSpace(me.ExitStaticPub)
@@ -756,4 +781,17 @@ func (fm *FailoverManager) ClearManifestAnonPQKey() {
 	fm.manifestAnonPQEK = nil
 	fm.manifestAnonPQWire = false
 	fm.mu.Unlock()
+}
+
+// manifestEndpointHopPins extracts optional Hop-1 ServerStaticPub and ServerCertPin fields
+// from ManifestEndpoint (CO-03) without breaking compilation across independent branches.
+func manifestEndpointHopPins(me helix_crypto.ManifestEndpoint) (spub, certPin string) {
+	rv := reflect.ValueOf(me)
+	if f := rv.FieldByName("ServerStaticPub"); f.IsValid() && f.Kind() == reflect.String {
+		spub = strings.TrimSpace(f.String())
+	}
+	if f := rv.FieldByName("ServerCertPin"); f.IsValid() && f.Kind() == reflect.String {
+		certPin = strings.TrimSpace(f.String())
+	}
+	return spub, certPin
 }

@@ -314,11 +314,17 @@ func (e *ClientEngine) ensureHelixContext(ctx context.Context) (*conflux.Session
 			}
 		}
 		sess, err := e.dialSessionForEndpoint(cfg, fm, activeIdx, activeEp)
-		// XV-CP-01: If initial session setup failed with a cached (possibly evicted) AnonPQ epoch,
-		// clear the stale cached key and retry once to re-sync cleanly!
+		// XV-CP-01 / R2-NC-19: Retry once after clearing stale AnonPQ epoch ONLY when the inner
+		// handshake or XHTTP auth layer actually rejected the epoch (cleared via OnAnonPQError or
+		// isXHTTPAuthOrEpochRejection), NEVER on transient CDN 502 / TCP RST / timeout errors!
 		if err != nil && hadCachedAnonPQ && runCtx.Err() == nil && fm != nil {
-			fm.ClearManifestAnonPQKey()
-			sess, err = e.dialSessionForEndpoint(cfg, fm, activeIdx, activeEp)
+			_, _, stillSet := fm.ManifestAnonPQWire()
+			if !stillSet || isXHTTPAuthOrEpochRejection(err) {
+				if stillSet {
+					fm.ClearManifestAnonPQKey()
+				}
+				sess, err = e.dialSessionForEndpoint(cfg, fm, activeIdx, activeEp)
+			}
 		}
 
 		// Phase B Event-Driven Tiered Failover: only when primary fails AND multiple endpoints exist,
@@ -391,7 +397,9 @@ func (e *ClientEngine) ensureHelixContext(ctx context.Context) (*conflux.Session
 					if uerr != nil {
 						return
 					}
-					if applied, m, aerr := fm.ApplySignedManifest(stmt, exitSpubB); aerr == nil && applied {
+					if applied, m, aerr := fm.ApplySignedManifest(stmt, exitSpubB); aerr != nil {
+						e.Logf("Aether-Manifest v8.1 rejected signed statement: %v", aerr)
+					} else if applied {
 						// XV-CP-01: Push rotated ML-KEM-768 anonymity key directly into active session!
 						if pqEp, pqEK, ok := fm.ManifestAnonPQWire(); ok {
 							targetSess.UpdateAnonPQKey(pqEp, pqEK)
@@ -514,7 +522,7 @@ func (e *ClientEngine) ensureHelixContext(ctx context.Context) (*conflux.Session
 			e.lastConnectReason = ExplainConnectError(err)
 			e.mu.Unlock()
 			if e.Diag != nil {
-				e.Diag.Record(diag.Event{Level: "error", Carrier: "helix", Kind: "session_err", DurationMs: durMs, Error: err.Error()})
+				e.Diag.Record(diag.Event{Level: "error", Carrier: "helix", Kind: "session_err", DurationMs: durMs, Error: diag.SanitizeError(err)})
 			}
 			return
 		}
@@ -596,7 +604,7 @@ func (e *ClientEngine) DialDirectContext(ctx context.Context, target string) (io
 	durMs := float64(time.Since(t0).Milliseconds())
 	if err != nil {
 		if e.Diag != nil {
-			e.Diag.Record(diag.Event{Level: "warn", Carrier: "direct", Kind: "stream_err", Target: target, DurationMs: durMs, Error: err.Error()})
+			e.Diag.Record(diag.Event{Level: "warn", Carrier: "direct", Kind: "stream_err", Target: target, DurationMs: durMs, Error: diag.SanitizeError(err)})
 		}
 		return nil, err
 	}
@@ -780,7 +788,7 @@ func (e *ClientEngine) dialProxyOnlyContext(ctx context.Context, target string) 
 	st, isCarrierErr, err := openAndConnect(carrier)
 	for err != nil && isCarrierErr && cfg.Carrier == CarrierAuto {
 		if e.Diag != nil {
-			e.Diag.Record(diag.Event{Level: "error", Carrier: string(carrier), Kind: "stream_err", Target: target, DurationMs: float64(time.Since(t0).Milliseconds()), Error: err.Error()})
+			e.Diag.Record(diag.Event{Level: "error", Carrier: string(carrier), Kind: "stream_err", Target: target, DurationMs: float64(time.Since(t0).Milliseconds()), Error: diag.SanitizeError(err)})
 		}
 		next, ok := nextFailoverCarrier(carrier)
 		if !ok {
@@ -789,7 +797,7 @@ func (e *ClientEngine) dialProxyOnlyContext(ctx context.Context, target string) 
 		e.failovers.Add(1)
 		e.Logf("Carrier [%s] failed (%v) -> safe failover to [%s]", carrier, err, next)
 		if e.Diag != nil {
-			e.Diag.Record(diag.Event{Level: "warn", Carrier: string(carrier), Kind: "failover", Target: target, Error: err.Error(), Detail: map[string]any{"to": next}})
+			e.Diag.Record(diag.Event{Level: "warn", Carrier: string(carrier), Kind: "failover", Target: target, Error: diag.SanitizeError(err), Detail: map[string]any{"to": next}})
 		}
 		e.mu.Lock()
 		e.activeCarrier = next
@@ -799,7 +807,7 @@ func (e *ClientEngine) dialProxyOnlyContext(ctx context.Context, target string) 
 	}
 	if err != nil {
 		if e.Diag != nil {
-			e.Diag.Record(diag.Event{Level: "error", Carrier: string(carrier), Kind: "stream_err", Target: target, DurationMs: float64(time.Since(t0).Milliseconds()), Error: err.Error()})
+			e.Diag.Record(diag.Event{Level: "error", Carrier: string(carrier), Kind: "stream_err", Target: target, DurationMs: float64(time.Since(t0).Milliseconds()), Error: diag.SanitizeError(err)})
 		}
 		return nil, err
 	}

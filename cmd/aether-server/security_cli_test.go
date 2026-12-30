@@ -236,3 +236,28 @@ func TestCO11XVCO04CLIEnvVarsDefaultPathsAndBridgeValidation(t *testing.T) {
 		t.Fatalf("CO-11 FAILURE: AETHER_PREV_SERVER_SEED env var was not read (err=%v)", err)
 	}
 }
+
+// TestR2NC03BridgeModeFailClosedWithoutDistinctUpstreamPSK verifies R2-NC-03:
+// In -mode bridge, omitting -upstream-psk / AETHER_UPSTREAM_PSK MUST fail closed
+// (never silently copy -psk), and reusing -psk == -upstream-psk MUST fail closed.
+func TestR2NC03BridgeModeFailClosedWithoutDistinctUpstreamPSK(t *testing.T) {
+	t.Setenv("AETHER_PSK", "")
+	t.Setenv("AETHER_UPSTREAM_PSK", "")
+
+	var out bytes.Buffer
+	sig := make(chan os.Signal, 1)
+	hup := make(chan os.Signal, 1)
+	strongPSK := "K9mP3xQ7vR2nL8wZ5jT4cF6hB1yD0gN2"
+
+	// 1. Omitting -upstream-psk MUST fail closed (no silent fallback to -psk).
+	err := runServerMain([]string{"-mode", "bridge", "-psk", strongPSK, "-upstream", "127.0.0.1:443"}, &out, sig, hup)
+	if err == nil || !strings.Contains(err.Error(), "upstream-psk") {
+		t.Fatalf("R2-NC-03 FAILURE: expected bridge mode without -upstream-psk to fail closed, got err=%v", err)
+	}
+
+	// 2. Passing identical -psk and -upstream-psk MUST fail closed.
+	err = runServerMain([]string{"-mode", "bridge", "-psk", strongPSK, "-upstream-psk", strongPSK, "-upstream", "127.0.0.1:443"}, &out, sig, hup)
+	if err == nil || !strings.Contains(err.Error(), "distinct") {
+		t.Fatalf("R2-NC-03 FAILURE: expected bridge mode with -upstream-psk == -psk to fail closed, got err=%v", err)
+	}
+}

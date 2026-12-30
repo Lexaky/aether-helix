@@ -3,8 +3,11 @@ package reality
 import (
 	"bytes"
 	"context"
+	"crypto"
 	"crypto/ecdh"
+	"crypto/ecdsa"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
@@ -300,6 +303,18 @@ type listenerState struct {
 	baseTLSCfg        *tls.Config
 }
 
+// donorParityBundle caches per-donor TLS 1.3 ServerHello/Cert/Ticket/RTT parity material for
+// alternate DonorPool/DonorList SNIs so authenticated handshakes targeting non-active pool SNIs
+// match that exact donor's parity profile instead of ActiveDonor() (R2-CR-02).
+type donorParityBundle struct {
+	donorAddr  string
+	sni        string
+	prof       *DonorProfile
+	parityMat  *parityMaterial
+	baseTLSCfg *tls.Config
+	cachedAt   time.Time
+}
+
 type connUserMeta struct {
 	userID     [8]byte
 	userSecret string
@@ -331,6 +346,10 @@ type Listener struct {
 	donors            *DonorPool
 	rotateMu          sync.Mutex
 	rotateCh          chan struct{}
+	altParityMu       sync.RWMutex
+	altParities       map[string]*donorParityBundle // lowercase donorAddr -> per-donor parity bundle (R2-CR-02)
+	altProbeMu        sync.Mutex
+	altProbing        map[string]chan struct{} // in-flight singleflight probes per alternate donorAddr
 	donorPool         chan warmDonorConn
 	refillCh          chan struct{}
 	sniffSem          chan struct{}
@@ -341,6 +360,10 @@ type Listener struct {
 	maxFallbacksPerIP int
 	fallbackIPMu      sync.Mutex
 	fallbackIPCounts  map[string]int
+	fallbackDiagMu         sync.Mutex
+	fallbackDiagTokens     float64
+	fallbackDiagLast       time.Time
+	fallbackDiagSuppressed atomic.Int64
 	acceptCh          chan net.Conn
 	onDirectMu        sync.RWMutex
 	onDirect          func(net.Conn)
@@ -455,6 +478,8 @@ func NewListenerWithOptions(rawLn net.Listener, cert tls.Certificate, psk, donor
 		activeConns:          make(map[net.Conn]struct{}),
 		donors:               pool,
 		rotateCh:             make(chan struct{}, 1),
+		altParities:          make(map[string]*donorParityBundle),
+		altProbing:           make(map[string]chan struct{}),
 		donorPool:            make(chan warmDonorConn, defaultWarmPoolSize),
 		refillCh:             make(chan struct{}, 1),
 		sniffSem:             make(chan struct{}, opts.MaxConcurrentSniffs),
@@ -463,12 +488,15 @@ func NewListenerWithOptions(rawLn net.Listener, cert tls.Certificate, psk, donor
 		fallbackSem:          make(chan struct{}, opts.MaxConcurrentFallbacks),
 		maxFallbacksPerIP:    opts.MaxFallbacksPerIP,
 		fallbackIPCounts:     make(map[string]int),
+		fallbackDiagTokens:   defaultFallbackDiagBurst,
+		fallbackDiagLast:     time.Now(),
 		acceptCh:             make(chan net.Conn, 128),
 		closed:               make(chan struct{}),
 	}
 
 	st := l.buildListenerState(donorAddr, !opts.SkipInitialProbe)
 	l.state.Store(st)
+	l.seedAltParitiesFromPool(st)
 
 	if !opts.SkipInitialProbe && !opts.DisableTrafficProbe && st != nil && st.donorAddr != "" {
 		l.triggerDonorTrafficProbe(st.donorAddr, st.sni)
@@ -946,7 +974,7 @@ func (l *Listener) applyDonorUpdateLocked(cur *listenerState, nextAddr, nextSNI 
 	newCfg.CurvePreferences = CurvePreferencesForProfile(newProf)
 	configureTicketParity(newCfg, newProf)
 	sniMap, sniWilds := l.buildSNIDonorRoutes(nextAddr, nextSNI, newProf)
-	l.state.Store(&listenerState{
+	nextState := &listenerState{
 		donorAddr:         nextAddr,
 		sni:               nextSNI,
 		allowedSNIs:       l.collectAllowedSNIs(nextSNI, newProf),
@@ -955,11 +983,16 @@ func (l *Listener) applyDonorUpdateLocked(cur *listenerState, nextAddr, nextSNI 
 		prof:              newProf,
 		parityMat:         mat,
 		baseTLSCfg:        newCfg,
-	})
+	}
+	l.state.Store(nextState)
+	l.seedAltParitiesFromPool(nextState)
 	if nextAddr != cur.donorAddr {
 		l.DonorRotationCount.Add(1)
 		// Reset live fallback EWMA so emulated handshake latency tracks the newly active donor immediately.
 		l.fallbackRTTBits.Store(0)
+		// R2-CR-13: Immediately evict stale old-donor sockets from donorPool before signaling refillCh
+		// so refill() actually dials fresh sockets for nextAddr and emulated RTT does not bias warm!
+		l.purgeStaleDonorPool(nextAddr)
 		select {
 		case l.refillCh <- struct{}{}:
 		default:
@@ -1003,6 +1036,11 @@ func (l *Listener) refreshOrRotate(reason string) {
 	cur := l.state.Load()
 	if cur == nil {
 		return
+	}
+	if reason == "refresh" {
+		l.altParityMu.Lock()
+		clear(l.altParities)
+		l.altParityMu.Unlock()
 	}
 	if l.donors != nil && l.donors.Len() > 1 {
 		// M-02 (Code-F-01): Before rotating on failover, run a single lightweight health probe
@@ -1126,6 +1164,9 @@ func (l *Listener) donorPoolLoop() {
 	refill := func() {
 		donorAddr := l.ActiveDonor()
 		syncDonorChange(donorAddr)
+		// R2-CR-13: Evict expired and old-donor sockets BEFORE computing need so donor rotation
+		// triggers immediate fresh refills instead of sitting with stale sockets for up to 5s.
+		l.purgeStaleDonorPool(donorAddr)
 		// M-02 (Code-F-01): Keep a lean warm pool (defaultWarmPoolSize=2) with staggered 15-25s TTL
 		// (<=8 idle connects/min vs 80-120/min lockstep storm).
 		need := defaultWarmPoolSize - len(l.donorPool)
@@ -1234,6 +1275,219 @@ func (l *Listener) drainDonorPool() {
 			return
 		}
 	}
+}
+
+// purgeStaleDonorPool evicts expired sockets and any socket belonging to a previous donor
+// immediately (R2-CR-13).
+func (l *Listener) purgeStaleDonorPool(activeAddr string) {
+	now := time.Now()
+	n := len(l.donorPool)
+	for i := 0; i < n; i++ {
+		select {
+		case wc := <-l.donorPool:
+			if now.After(wc.expiresAt) || wc.donorAddr != activeAddr {
+				_ = wc.conn.Close()
+			} else {
+				select {
+				case l.donorPool <- wc:
+				default:
+					_ = wc.conn.Close()
+				}
+			}
+		default:
+			return
+		}
+	}
+}
+
+func (l *Listener) hasPersistentKeyOfType(wantRSA bool) bool {
+	if wantRSA {
+		if isNonNilSigner(l.opts.SigningKeyRSA) {
+			if _, ok := l.opts.SigningKeyRSA.Public().(*rsa.PublicKey); ok {
+				return true
+			}
+		}
+		if s, ok := l.fallbackCert.PrivateKey.(crypto.Signer); ok && isNonNilSigner(s) {
+			if _, ok := s.Public().(*rsa.PublicKey); ok {
+				return true
+			}
+		}
+		return false
+	}
+	if s, ok := l.fallbackCert.PrivateKey.(crypto.Signer); ok && isNonNilSigner(s) {
+		if _, ok := s.Public().(*ecdsa.PublicKey); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// buildAltParityBundle constructs a per-donor TLS 1.3 parity bundle matching prof's
+// CurvePreferences, Certificate record length, Ticket parity, and SNI while strictly
+// preserving the listener's pinned SPKI keypair(s) (R2-CR-02).
+func (l *Listener) buildAltParityBundle(st *listenerState, donorAddr, sni string, prof *DonorProfile) *donorParityBundle {
+	if st == nil || prof == nil {
+		return nil
+	}
+	if sni == "" {
+		sni = prof.SNI
+	}
+	if sni == "" {
+		sni = l.resolveDonorSNI(donorAddr)
+	}
+	var mat *parityMaterial
+	if st.parityMat != nil {
+		if prof.IsRSA != st.parityMat.isRSA && l.hasPersistentKeyOfType(prof.IsRSA) {
+			// Safe dual-pin key type match using listener's persistent ECDSA/RSA keypair!
+			if m, err := newParityMaterialWithKeys(sni, prof, l.fallbackCert, l.opts.SigningKeyRSA, nil); err == nil {
+				mat = m
+			}
+		}
+		if mat == nil {
+			// Preserve exact SPKI pin when no persistent alternate-algorithm key is configured.
+			mat = st.parityMat.recalibrate(sni, prof)
+		}
+	} else {
+		if m, err := newParityMaterialWithKeys(sni, prof, l.fallbackCert, l.opts.SigningKeyRSA, nil); err == nil {
+			mat = m
+		}
+	}
+	initialCert := l.fallbackCert
+	if mat != nil {
+		var zero32 [32]byte
+		if c0, err := mat.mintBoundCert(zero32[:], zero32[:], nil, l.psk, l.serverStaticPriv); err == nil {
+			initialCert = c0
+		}
+	}
+	cfg := &tls.Config{
+		Certificates:                []tls.Certificate{initialCert},
+		MinVersion:                  tls.VersionTLS13,
+		CurvePreferences:            CurvePreferencesForProfile(prof),
+		SessionTicketsDisabled:      true,
+		DynamicRecordSizingDisabled: true,
+		NextProtos:                  []string{"h2", "http/1.1"},
+	}
+	configureTicketParity(cfg, prof)
+	return &donorParityBundle{
+		donorAddr:  donorAddr,
+		sni:        sni,
+		prof:       prof,
+		parityMat:  mat,
+		baseTLSCfg: cfg,
+		cachedAt:   time.Now(),
+	}
+}
+
+func (l *Listener) seedAltParitiesFromPool(st *listenerState) {
+	if st == nil || l.donors == nil {
+		return
+	}
+	for _, e := range l.donors.Snapshot() {
+		if e.Profile == nil || strings.EqualFold(e.Addr, st.donorAddr) {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(e.Addr))
+		if b := l.buildAltParityBundle(st, e.Addr, e.SNI, e.Profile); b != nil {
+			l.altParityMu.Lock()
+			l.altParities[key] = b
+			l.altParityMu.Unlock()
+		}
+	}
+}
+
+func (l *Listener) altParityTTL() time.Duration {
+	if l.opts.ParityRefreshInterval > 0 {
+		return l.opts.ParityRefreshInterval
+	}
+	return defaultParityRefreshMin
+}
+
+// resolveParityBundle returns the donor-matched (DonorProfile, parityMaterial, baseTLSCfg, isActiveDonor)
+// for fbDonor so authenticated handshakes targeting alternate pool SNIs match that exact donor's
+// TLS 1.3 JA4S/CertLen/Ticket/RTT profile rather than leaking ActiveDonor() parity (R2-CR-02).
+func (l *Listener) resolveParityBundle(st *listenerState, fbDonor, cliSNI string) (*DonorProfile, *parityMaterial, *tls.Config, bool) {
+	if st == nil {
+		return nil, nil, nil, true
+	}
+	if fbDonor == "" || strings.EqualFold(fbDonor, st.donorAddr) {
+		return st.prof, st.parityMat, st.baseTLSCfg, true
+	}
+	key := strings.ToLower(strings.TrimSpace(fbDonor))
+	ttl := l.altParityTTL()
+
+	l.altParityMu.RLock()
+	cached := l.altParities[key]
+	l.altParityMu.RUnlock()
+	if cached != nil && time.Since(cached.cachedAt) < ttl {
+		return cached.prof, cached.parityMat, cached.baseTLSCfg, false
+	}
+
+	// Fast path: reuse already-probed DonorPool entry without network I/O.
+	if l.donors != nil {
+		if p, pSNI, ok := l.donors.ProfileForAddr(fbDonor); ok && p != nil {
+			if b := l.buildAltParityBundle(st, fbDonor, pSNI, p); b != nil {
+				l.altParityMu.Lock()
+				l.altParities[key] = b
+				l.altParityMu.Unlock()
+				return b.prof, b.parityMat, b.baseTLSCfg, false
+			}
+		}
+	}
+
+	// On-demand singleflight probe of the alternate configured donor (skipped only when SkipInitialProbe=true).
+	if !l.opts.SkipInitialProbe && !l.isClosing() {
+		l.altProbeMu.Lock()
+		waitCh, inFlight := l.altProbing[key]
+		if !inFlight {
+			waitCh = make(chan struct{})
+			l.altProbing[key] = waitCh
+		}
+		l.altProbeMu.Unlock()
+
+		if inFlight {
+			select {
+			case <-waitCh:
+			case <-l.closed:
+			}
+		} else {
+			var (
+				p    *DonorProfile
+				pSNI string
+				err  error
+			)
+			if l.donors != nil {
+				p, pSNI, err = l.donors.ProbeAddr(fbDonor)
+			}
+			if err != nil || p == nil {
+				bSNI := cliSNI
+				if bSNI == "" {
+					bSNI = l.resolveDonorSNI(fbDonor)
+				}
+				p, err = probeDonorProfile(fbDonor, bSNI, l.opts.AllowPrivateDonorForTest)
+				pSNI = bSNI
+			}
+			if err == nil && p != nil {
+				if b := l.buildAltParityBundle(st, fbDonor, pSNI, p); b != nil {
+					l.altParityMu.Lock()
+					l.altParities[key] = b
+					l.altParityMu.Unlock()
+				}
+			}
+			l.altProbeMu.Lock()
+			delete(l.altProbing, key)
+			close(waitCh)
+			l.altProbeMu.Unlock()
+		}
+
+		l.altParityMu.RLock()
+		cached = l.altParities[key]
+		l.altParityMu.RUnlock()
+		if cached != nil {
+			return cached.prof, cached.parityMat, cached.baseTLSCfg, false
+		}
+	}
+
+	return st.prof, st.parityMat, st.baseTLSCfg, false
 }
 
 func (l *Listener) popWarmDonor(donorAddr string) (conn net.Conn, fromWarmPool bool, err error) {

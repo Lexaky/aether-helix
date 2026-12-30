@@ -160,31 +160,10 @@ func isLoopbackHostPort(addr string) bool {
 	return err == nil && ip.Unmap().IsLoopback()
 }
 
-// isSafeDirectDomainEntry rejects catch-all domains (".", "*") and overly broad CIDRs
-// (< /16 for IPv4, < /32 for IPv6) that could silently bypass the entire VPN tunnel (XV-CO-01).
+// isSafeDirectDomainEntry aligns PC-side direct_domains validation 1:1 with core.ValidateDirectDomainRule
+// (rejecting catch-alls, bare TLDs, unspecified IPs, IPv4 < /16, IPv6 < /32, and ::ffff:0.0.0.0/96) (XV-CO-01 / R2-CO-12).
 func isSafeDirectDomainEntry(raw string) bool {
-	s := strings.TrimSpace(strings.ToLower(raw))
-	s = strings.TrimPrefix(s, "full:")
-	s = strings.TrimPrefix(s, "domain:")
-	s = strings.TrimPrefix(s, ".")
-	if s == "" || s == "*" || strings.HasPrefix(s, "*.") {
-		return false
-	}
-	if pfx, err := netip.ParsePrefix(s); err == nil {
-		pfx = pfx.Masked()
-		if pfx.Addr().Is4() {
-			return pfx.Bits() >= 16
-		}
-		if pfx.Addr().Is6() {
-			return pfx.Bits() >= 32
-		}
-		return false
-	}
-	if ip, err := netip.ParseAddr(s); err == nil {
-		return ip.IsValid() && !ip.IsUnspecified()
-	}
-	// Reject single-label bare TLDs (e.g. "com", "org", "ru") without a dot to prevent wildcard bypass.
-	return strings.Contains(s, ".") && !strings.HasSuffix(s, ".")
+	return core.ValidateDirectDomainRule(raw) == nil
 }
 
 func sanitizeDirectDomains(in []string) []string {
@@ -934,6 +913,16 @@ func (a *AppState) Shutdown() {
 			a.engine.Diag.Close()
 		}
 	}
+	// R2-CO-08: Re-harden aether-net-profiles.json if created/rewritten during the session.
+	a.mu.Lock()
+	cfgPath := a.cfgPath
+	a.mu.Unlock()
+	if cfgPath != "" {
+		netProfilesPath := filepath.Join(filepath.Dir(cfgPath), "aether-net-profiles.json")
+		if _, serr := os.Stat(netProfilesPath); serr == nil {
+			_ = setOwnerOnlyACL(netProfilesPath)
+		}
+	}
 }
 
 // readURIFromFileOrStdin reads an aether:// URI from a file path or stdin ("-") without
@@ -1001,7 +990,9 @@ func main() {
 
 	diagPath := strings.TrimSpace(*diagLogFlag)
 	eng := core.NewClientEngineWithDiag(diagPath)
-	// C2: Persist local salted per-network profiles across restarts (0600 + NTFS PROTECTED_DACL, never exported).
+	// C2 / R2-CO-08: Persist local salted per-network profiles across restarts (0600 + NTFS PROTECTED_DACL, never exported).
+	// ensurePrivateDir already hardened filepath.Dir(cfgPath) with PROTECTED_DACL+inherit, and we explicitly
+	// harden netProfilesPath if it already exists and again on Shutdown().
 	netProfilesPath := filepath.Join(filepath.Dir(cfgPath), "aether-net-profiles.json")
 	_ = eng.AttachNetworkProfileStore(netProfilesPath)
 	if _, serr := os.Stat(netProfilesPath); serr == nil {

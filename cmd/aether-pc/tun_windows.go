@@ -277,6 +277,89 @@ type tunManager struct {
 	strictRouteDisabled atomic.Bool
 	ipv6Disabled        atomic.Bool
 	outerDNSRR          atomic.Uint32
+
+	// resolveTunLUIDFn is overridable in tests to verify fail-closed StrictMode LUID/WFP handling (R2-CO-02).
+	resolveTunLUIDFn func(rawTun tun.Tun, ifName string) uint64
+}
+
+// buildWinTunOptions constructs sing-tun options for Windows WinTun.
+// CL-02: When cfg.StrictMode is true, disable sing-tun's 0xFFFF StrictRoute sublayer (which sets
+// FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT on aether-pc.exe and would shadow our 0xFFFE self-DNS53 block)
+// because Aether's dedicated WFP kill switch owns strict enforcement.
+func buildWinTunOptions(
+	cfg core.Config,
+	excl *tunRouteExclusions,
+	ifFinder control.InterfaceFinder,
+	ifMon tun.DefaultInterfaceMonitor,
+) tun.Options {
+	return tun.Options{
+		Name:                     winTunName,
+		MTU:                      winTunMTU,
+		Inet4Address:             []netip.Prefix{tunIPv4Prefix},
+		Inet6Address:             []netip.Prefix{tunIPv6Prefix},
+		AutoRoute:                true,
+		StrictRoute:              !cfg.StrictMode,
+		DNSMode:                  tun.DNSModeHijack,
+		Inet4RouteExcludeAddress: excl.Inet4,
+		Inet6RouteExcludeAddress: excl.Inet6,
+		InterfaceFinder:          ifFinder,
+		InterfaceMonitor:         ifMon,
+		Logger:                   logger.NOP(),
+	}
+}
+
+func resolveWinTunLUID(rawTun tun.Tun, ifName string) uint64 {
+	if rawTun != nil {
+		if lp, ok := rawTun.(interface{ LUID() uint64 }); ok {
+			if luid := lp.LUID(); luid != 0 {
+				return luid
+			}
+		}
+	}
+	for attempt := 0; attempt < 5; attempt++ {
+		if netIf, err := net.InterfaceByName(ifName); err == nil && netIf.Index > 0 {
+			if luid, lerr := interfaceIndexToLUID(netIf.Index); lerr == nil && luid != 0 {
+				return luid
+			}
+		}
+		if attempt < 4 {
+			time.Sleep(40 * time.Millisecond)
+		}
+	}
+	return 0
+}
+
+func collectPhysicalDHCPSubnets4(ifMon tun.DefaultInterfaceMonitor, ifFinder control.InterfaceFinder) []netip.Prefix {
+	var out []netip.Prefix
+	seen := make(map[netip.Prefix]struct{})
+	addIf := func(di *control.Interface) {
+		if di == nil || di.Index <= 0 || strings.EqualFold(di.Name, winTunName) {
+			return
+		}
+		for _, a := range di.Addresses {
+			pfx := a.Masked()
+			if !isLocalDHCPv4Subnet(pfx) {
+				continue
+			}
+			if _, dup := seen[pfx]; dup {
+				continue
+			}
+			seen[pfx] = struct{}{}
+			out = append(out, pfx)
+		}
+	}
+	if ifMon != nil {
+		addIf(ifMon.DefaultInterface())
+	}
+	if len(out) == 0 && ifFinder != nil {
+		for _, iif := range ifFinder.Interfaces() {
+			if isUsablePhysicalInterface(iif) {
+				iifCopy := iif
+				addIf(&iifCopy)
+			}
+		}
+	}
+	return out
 }
 
 func newTunManager(engine *core.ClientEngine) *tunManager {
@@ -338,6 +421,10 @@ func (m *tunManager) Start(cfg core.Config) error {
 	m.lifecycleMu.Lock()
 	defer m.lifecycleMu.Unlock()
 
+	// R2-CO-02: Remember whether StrictMode WFP kill switch was already armed (e.g. during Reconnect)
+	// so any subsequent LUID lookup or ArmOrUpdate error fails CLOSED rather than disarming WFP!
+	wasArmed := m.killSwitch != nil && m.killSwitch.Armed()
+
 	// 1. Safe privilege check BEFORE touching any routes or WinTun adapter.
 	if err := checkWinTunPrereqs(isElevatedFn()); err != nil {
 		return err
@@ -392,20 +479,7 @@ func (m *tunManager) Start(cfg core.Config) error {
 		_ = netMon.Close()
 	}
 
-	tunOpts := tun.Options{
-		Name:                     winTunName,
-		MTU:                      winTunMTU,
-		Inet4Address:             []netip.Prefix{tunIPv4Prefix},
-		Inet6Address:             []netip.Prefix{tunIPv6Prefix},
-		AutoRoute:                true,
-		StrictRoute:              true,
-		DNSMode:                  tun.DNSModeHijack,
-		Inet4RouteExcludeAddress: excl.Inet4,
-		Inet6RouteExcludeAddress: excl.Inet6,
-		InterfaceFinder:          ifFinder,
-		InterfaceMonitor:         ifMon,
-		Logger:                   logger.NOP(),
-	}
+	tunOpts := buildWinTunOptions(cfg, excl, ifFinder, ifMon)
 
 	// Pre-install exclusions, physical interface pointers, and physical-NIC outer dialer
 	// BEFORE applying WinTun routes so multi-IP / DNS round-robin Helix legs NEVER loop into TUN (M-12).
@@ -490,28 +564,13 @@ func (m *tunManager) Start(cfg core.Config) error {
 	m.ifMon = ifMon
 	m.ifMonCb = cbElem
 	m.strictMode.Store(cfg.StrictMode)
-	m.strictRouteDisabled.Store(!effOpts.StrictRoute)
+	m.strictRouteDisabled.Store(!cfg.StrictMode && !effOpts.StrictRoute)
 	m.ipv6Disabled.Store(len(effOpts.Inet6Address) == 0)
 
-	// CL-02: When StrictMode is enabled, arm Aether's dedicated default-deny WFP kill-switch
+	// CL-02 / R2-CO-02: When StrictMode is enabled, arm Aether's dedicated default-deny WFP kill-switch
 	// sublayer (covering ALL non-TUN IPv4/IPv6 ports including DoH/443 & DoT/853).
-	if cfg.StrictMode {
-		var tunLUID uint64
-		if netIf, nerr := net.InterfaceByName(winTunName); nerr == nil && netIf.Index > 0 {
-			if luid, lerr := interfaceIndexToLUID(netIf.Index); lerr == nil {
-				tunLUID = luid
-			}
-		}
-		if tunLUID == 0 {
-			m.stopLocked(false)
-			return fmt.Errorf("%w (не удалось получить LUID интерфейса %s)", ErrStrictModeWFPFailed, winTunName)
-		}
-		if kerr := m.killSwitch.ArmOrUpdate(tunLUID, len(effOpts.Inet6Address) > 0, excl.ServerAddrs); kerr != nil {
-			m.stopLocked(false)
-			return fmt.Errorf("%w (%v)", ErrStrictModeWFPFailed, kerr)
-		}
-	} else if m.killSwitch != nil && m.killSwitch.Armed() {
-		_ = m.killSwitch.Disarm()
+	if err := m.finalizeStrictModeKillSwitchLocked(cfg, rawTun, len(effOpts.Inet6Address) > 0, excl.ServerAddrs, collectPhysicalDHCPSubnets4(ifMon, ifFinder), wasArmed); err != nil {
+		return err
 	}
 
 	m.active.Store(true)
@@ -529,11 +588,51 @@ func (m *tunManager) Start(cfg core.Config) error {
 		if dllPath != "" {
 			dllNote = dllPath
 		}
-		m.engine.Logf("Windows L3 TUN ACTIVE (%s, MTU=%d, system stack, wintun=%s, bypass=%s, strict=%v, ipv6=%v, excluded_srv=[%s], split=%v, udp_relay=%v)",
-			winTunName, winTunMTU, dllNote, physName, effOpts.StrictRoute, len(effOpts.Inet6Address) > 0, strings.Join(srvStrs, ","), cfg.SplitTunnel, m.udpRelayActive())
+		strictEnforced := effOpts.StrictRoute || (cfg.StrictMode && m.KillSwitchArmed())
+		m.engine.Logf("Windows L3 TUN ACTIVE (%s, MTU=%d, system stack, wintun=%s, bypass=%s, strict=%v, wfp_ks=%v, ipv6=%v, excluded_srv=[%s], split=%v, udp_relay=%v)",
+			winTunName, winTunMTU, dllNote, physName, strictEnforced, m.KillSwitchArmed(), len(effOpts.Inet6Address) > 0, strings.Join(srvStrs, ","), cfg.SplitTunnel, m.udpRelayActive())
 		if warn := m.Warning(); warn != "" {
 			m.engine.Logf("WARN: %s", warn)
 		}
+	}
+	return nil
+}
+
+// finalizeStrictModeKillSwitchLocked arms or updates Aether's WFP kill switch after WinTun starts.
+// R2-CO-02: If StrictMode reconnect already had the kill switch armed (wasArmed==true), any LUID
+// lookup or ArmOrUpdate error tears down WinTun with stopLocked(true) and holds TunLUID=0 fail-closed!
+func (m *tunManager) finalizeStrictModeKillSwitchLocked(
+	cfg core.Config,
+	rawTun tun.Tun,
+	allowIPv6 bool,
+	serverAddrs []netip.Addr,
+	localSubnets4 []netip.Prefix,
+	wasArmed bool,
+) error {
+	if cfg.StrictMode {
+		lookup := m.resolveTunLUIDFn
+		if lookup == nil {
+			lookup = resolveWinTunLUID
+		}
+		tunLUID := lookup(rawTun, winTunName)
+		if tunLUID == 0 {
+			if wasArmed && m.killSwitch != nil {
+				_ = m.killSwitch.HoldAcrossReconnect(serverAddrs)
+			}
+			m.stopLocked(wasArmed)
+			return fmt.Errorf("%w (не удалось получить LUID интерфейса %s)", ErrStrictModeWFPFailed, winTunName)
+		}
+		if kerr := m.killSwitch.ArmOrUpdate(tunLUID, allowIPv6, serverAddrs, localSubnets4...); kerr != nil {
+			if wasArmed && m.killSwitch != nil {
+				_ = m.killSwitch.HoldAcrossReconnect(serverAddrs)
+			}
+			m.stopLocked(wasArmed)
+			return fmt.Errorf("%w (%v)", ErrStrictModeWFPFailed, kerr)
+		}
+		return nil
+	}
+	if m.killSwitch != nil && m.killSwitch.Armed() {
+		_ = m.killSwitch.Disarm()
 	}
 	return nil
 }

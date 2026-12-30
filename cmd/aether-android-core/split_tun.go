@@ -460,41 +460,102 @@ func buildEmptyDNSNoErrorResponse(query []byte) []byte {
 	return resp
 }
 
-// stripSVCBIPv6Hint removes SvcParamKey 6 (ipv6hint, RFC 9460) from SVCB (64) / HTTPS (65) RDATA.
-func stripSVCBIPv6Hint(rdata []byte) ([]byte, bool) {
-	if len(rdata) < 3 {
-		return nil, false
+// expandDNSName decompresses an RFC 1035 wire-format domain name starting at off into an
+// uncompressed label sequence ending with 0x00, returning nextOff right after the field in msg (R2-CO-09).
+func expandDNSName(msg []byte, off int) ([]byte, int, bool) {
+	if off < 0 || off >= len(msg) {
+		return nil, 0, false
 	}
-	off, ok := skipDNSName(rdata, 2)
-	if !ok || off > len(rdata) {
-		return nil, false
-	}
-	if off == len(rdata) {
-		return rdata, true
-	}
-	out := make([]byte, 0, len(rdata))
-	out = append(out, rdata[:off]...)
-	for off < len(rdata) {
-		if off+4 > len(rdata) {
-			return nil, false
+	var out []byte
+	cur := off
+	nextOff := -1
+	steps := 0
+	for cur < len(msg) {
+		steps++
+		if steps > 128 {
+			return nil, 0, false
 		}
-		key := binary.BigEndian.Uint16(rdata[off : off+2])
-		valLen := int(binary.BigEndian.Uint16(rdata[off+2 : off+4]))
-		if off+4+valLen > len(rdata) {
-			return nil, false
+		l := int(msg[cur])
+		if l == 0 {
+			out = append(out, 0)
+			if nextOff < 0 {
+				nextOff = cur + 1
+			}
+			return out, nextOff, true
 		}
-		if key != 6 { // omit ipv6hint (SvcParamKey 6)
-			out = append(out, rdata[off:off+4+valLen]...)
+		if l&0xC0 == 0xC0 {
+			if cur+2 > len(msg) {
+				return nil, 0, false
+			}
+			ptr := int(binary.BigEndian.Uint16(msg[cur:cur+2]) & 0x3FFF)
+			if ptr < 12 || ptr >= len(msg) || ptr == cur {
+				return nil, 0, false
+			}
+			if nextOff < 0 {
+				nextOff = cur + 2
+			}
+			cur = ptr
+			continue
 		}
-		off += 4 + valLen
+		if l&0xC0 != 0 || l > 63 || cur+1+l > len(msg) || len(out)+1+l+1 > 255 {
+			return nil, 0, false
+		}
+		out = append(out, msg[cur:cur+1+l]...)
+		cur += 1 + l
 	}
-	return out, true
+	return nil, 0, false
+}
+
+// stripSVCBIPv6Hint parses RFC 9460 SVCB (64) / HTTPS (65) RDATA, decompresses TargetName so
+// compression pointers never break, and removes SvcParamKey 6 (ipv6hint) while preserving
+// alpn, ipv4hint, ech, etc. (CL-10 / R2-CO-09).
+func stripSVCBIPv6Hint(msg []byte, rdataOff, rdLen int) (newRData []byte, stripped bool, ok bool) {
+	end := rdataOff + rdLen
+	if rdataOff < 0 || rdLen < 3 || end > len(msg) {
+		return nil, false, false
+	}
+	priority := binary.BigEndian.Uint16(msg[rdataOff : rdataOff+2])
+	targetName, nextOff, tok := expandDNSName(msg, rdataOff+2)
+	if !tok || nextOff > end {
+		return nil, false, false
+	}
+	out := make([]byte, 0, rdLen)
+	out = append(out, msg[rdataOff:rdataOff+2]...)
+	out = append(out, targetName...)
+	if priority == 0 {
+		// AliasMode carries no SvcParams.
+		return out, false, true
+	}
+	off := nextOff
+	for off < end {
+		if off+4 > end {
+			return nil, false, false
+		}
+		key := binary.BigEndian.Uint16(msg[off : off+2])
+		valLen := int(binary.BigEndian.Uint16(msg[off+2 : off+4]))
+		off += 4
+		if off+valLen > end {
+			return nil, false, false
+		}
+		if key == 6 { // omit ipv6hint (RFC 9460 SvcParamKey 6)
+			stripped = true
+			off += valLen
+			continue
+		}
+		out = binary.BigEndian.AppendUint16(out, key)
+		out = binary.BigEndian.AppendUint16(out, uint16(valLen))
+		out = append(out, msg[off:off+valLen]...)
+		off += valLen
+	}
+	return out, stripped, true
 }
 
 // stripDNSIPv6Records strips AAAA (28) RRs and SVCB/HTTPS (64/65) ipv6hint parameters
-// from a wire-format DNS response when IPv6 TUN capture is disabled (CL-10).
+// from a wire-format DNS response when IPv6 TUN capture is disabled, fully decompressing
+// owner names and RDATA domain names across Answer/Authority/Additional so RFC 1035
+// compression pointers are NEVER corrupted (CL-10 / R2-CO-09).
 func stripDNSIPv6Records(resp []byte) []byte {
-	if len(resp) < 12 {
+	if len(resp) < 12 || resp[2]&0x80 == 0 {
 		return resp
 	}
 	qdCount := int(binary.BigEndian.Uint16(resp[4:6]))
@@ -512,43 +573,133 @@ func stripDNSIPv6Records(resp []byte) []byte {
 		off += 4
 	}
 	qEnd := off
+
+	// Fast first pass: if no IN/AAAA or SVCB/HTTPS ipv6hint (or malformed SVCB/HTTPS) exists,
+	// return resp untouched with zero allocations.
+	hasIPv6Leak := false
+	scanOff := qEnd
+	totalRRs := anCount + nsCount + arCount
+	for i := 0; i < totalRRs; i++ {
+		var ok bool
+		scanOff, ok = skipDNSName(resp, scanOff)
+		if !ok || scanOff+10 > len(resp) {
+			break
+		}
+		rrType := binary.BigEndian.Uint16(resp[scanOff : scanOff+2])
+		rrClass := binary.BigEndian.Uint16(resp[scanOff+2 : scanOff+4])
+		rdLen := int(binary.BigEndian.Uint16(resp[scanOff+8 : scanOff+10]))
+		scanOff += 10
+		if scanOff+rdLen > len(resp) {
+			break
+		}
+		if rrClass == 1 {
+			if rrType == 28 {
+				hasIPv6Leak = true
+				break
+			}
+			if rrType == 64 || rrType == 65 {
+				_, stripped, valid := stripSVCBIPv6Hint(resp, scanOff, rdLen)
+				if stripped || !valid {
+					hasIPv6Leak = true
+					break
+				}
+			}
+		}
+		scanOff += rdLen
+	}
+	if !hasIPv6Leak {
+		return resp
+	}
+
 	out := make([]byte, 0, len(resp))
 	out = append(out, resp[:qEnd]...)
 
-	filterSection := func(count int) (int, bool) {
-		kept := 0
+	filterSection := func(count int) (uint16, bool) {
+		var kept uint16
 		for i := 0; i < count; i++ {
-			rrStart := off
-			var ok bool
-			off, ok = skipDNSName(resp, off)
-			if !ok || off+10 > len(resp) {
+			owner, nextOff, ok := expandDNSName(resp, off)
+			if !ok || nextOff+10 > len(resp) {
 				return kept, false
 			}
-			rrType := binary.BigEndian.Uint16(resp[off : off+2])
-			rdLen := int(binary.BigEndian.Uint16(resp[off+8 : off+10]))
-			rdataStart := off + 10
-			if rdataStart+rdLen > len(resp) {
+			rrType := binary.BigEndian.Uint16(resp[nextOff : nextOff+2])
+			rrClass := binary.BigEndian.Uint16(resp[nextOff+2 : nextOff+4])
+			ttl := binary.BigEndian.Uint32(resp[nextOff+4 : nextOff+8])
+			rdLen := int(binary.BigEndian.Uint16(resp[nextOff+8 : nextOff+10]))
+			rdataOff := nextOff + 10
+			if rdataOff+rdLen > len(resp) {
 				return kept, false
 			}
-			rrEnd := rdataStart + rdLen
-			off = rrEnd
-			if rrType == 28 {
+			off = rdataOff + rdLen
+
+			if rrType == 28 && rrClass == 1 {
 				continue
 			}
-			if rrType == 64 || rrType == 65 {
-				cleaned, valid := stripSVCBIPv6Hint(resp[rdataStart:rrEnd])
-				if !valid {
+
+			var rdata []byte
+			switch rrType {
+			case 64, 65: // SVCB, HTTPS — decompress target & strip SvcParamKey 6 (ipv6hint)
+				if rrClass == 1 {
+					cleaned, _, valid := stripSVCBIPv6Hint(resp, rdataOff, rdLen)
+					if !valid {
+						continue
+					}
+					rdata = cleaned
+				} else {
+					rdata = resp[rdataOff : rdataOff+rdLen]
+				}
+			case 2, 5, 12: // NS, CNAME, PTR
+				exp, _, ok := expandDNSName(resp, rdataOff)
+				if !ok {
 					continue
 				}
-				out = append(out, resp[rrStart:rdataStart-2]...)
-				var lenBuf [2]byte
-				binary.BigEndian.PutUint16(lenBuf[:], uint16(len(cleaned)))
-				out = append(out, lenBuf[:]...)
-				out = append(out, cleaned...)
-				kept++
+				rdata = exp
+			case 15: // MX
+				if rdLen < 3 {
+					continue
+				}
+				exp, _, ok := expandDNSName(resp, rdataOff+2)
+				if !ok {
+					continue
+				}
+				rdata = make([]byte, 0, 2+len(exp))
+				rdata = append(rdata, resp[rdataOff:rdataOff+2]...)
+				rdata = append(rdata, exp...)
+			case 33: // SRV
+				if rdLen < 7 {
+					continue
+				}
+				exp, _, ok := expandDNSName(resp, rdataOff+6)
+				if !ok {
+					continue
+				}
+				rdata = make([]byte, 0, 6+len(exp))
+				rdata = append(rdata, resp[rdataOff:rdataOff+6]...)
+				rdata = append(rdata, exp...)
+			case 6: // SOA
+				mname, mNext, ok := expandDNSName(resp, rdataOff)
+				if !ok {
+					continue
+				}
+				rname, rNext, ok := expandDNSName(resp, mNext)
+				if !ok || rNext+20 > rdataOff+rdLen {
+					continue
+				}
+				rdata = make([]byte, 0, len(mname)+len(rname)+20)
+				rdata = append(rdata, mname...)
+				rdata = append(rdata, rname...)
+				rdata = append(rdata, resp[rNext:rNext+20]...)
+			default:
+				rdata = resp[rdataOff : rdataOff+rdLen]
+			}
+			if len(rdata) > 65535 {
 				continue
 			}
-			out = append(out, resp[rrStart:rrEnd]...)
+			out = append(out, owner...)
+			out = binary.BigEndian.AppendUint16(out, rrType)
+			out = binary.BigEndian.AppendUint16(out, rrClass)
+			out = binary.BigEndian.AppendUint32(out, ttl)
+			out = binary.BigEndian.AppendUint16(out, uint16(len(rdata)))
+			out = append(out, rdata...)
 			kept++
 		}
 		return kept, true
@@ -560,9 +711,9 @@ func stripDNSIPv6Records(resp []byte) []byte {
 	if !ok1 || !ok2 || !ok3 {
 		return resp
 	}
-	binary.BigEndian.PutUint16(out[6:8], uint16(newAN))
-	binary.BigEndian.PutUint16(out[8:10], uint16(newNS))
-	binary.BigEndian.PutUint16(out[10:12], uint16(newAR))
+	binary.BigEndian.PutUint16(out[6:8], newAN)
+	binary.BigEndian.PutUint16(out[8:10], newNS)
+	binary.BigEndian.PutUint16(out[10:12], newAR)
 	return out
 }
 

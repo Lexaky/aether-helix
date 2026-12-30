@@ -15,6 +15,8 @@ import (
 
 	"proto-lab/pkg/aether/core"
 	"proto-lab/pkg/aether/netutil"
+
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 func TestControlAPIAndroidCL06CL10AndTR11(t *testing.T) {
@@ -184,5 +186,243 @@ func TestAndroidSplitTunCL04AndCL10DNSIPv6Filtering(t *testing.T) {
 	cache.putWithMeta(qA, buildTestDNSResponse(qA, 0, false, []uint32{60}), true)
 	if _, auth, hit := cache.getWithMeta(qA); !hit || !auth {
 		t.Fatalf("expected cached authenticated entry with authDirect=true, got hit=%v auth=%v", hit, auth)
+	}
+}
+
+func TestCycle2AndroidStrictModeOuterDialerAndControlAPI(t *testing.T) {
+	// R2-CO-03: applyAndroidConfigDefaults forces SplitTunnel=false when StrictMode=true.
+	cfg := core.Config{StrictMode: true, SplitTunnel: true}
+	applyAndroidConfigDefaults(&cfg)
+	if cfg.SplitTunnel {
+		t.Fatal("R2-CO-03 regression: StrictMode=true must force SplitTunnel=false")
+	}
+
+	// R2-CO-03: /api/start propagates strict_mode to androidOuterDialer.
+	engine := core.NewClientEngine()
+	defer engine.Stop()
+	fakeTun := &fakeMailTunController{}
+	outer := newAndroidOuterDialer()
+	mux := newControlMuxWithDialer(engine, fakeTun, nil, outer)
+
+	startBody, _ := json.Marshal(map[string]any{
+		"host":         "127.0.0.1",
+		"tcp_port":     1,
+		"psk":          "0123456789abcdef0123456789abcdef",
+		"strict_mode":  true,
+		"split_tunnel": true,
+	})
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/start", bytes.NewReader(startBody)))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("POST /api/start strict_mode failed: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if !outer.isStrictMode() {
+		t.Fatal("R2-CO-03 regression: /api/start did not enable strictMode on androidOuterDialer")
+	}
+
+	// R2-CO-03: Under strictMode=true, when encrypted DoH/DoT fails, NEVER fall back to plaintext
+	// ISP UDP/53 (sysDNS), domestic UDP/53, or net.DefaultResolver!
+	outer.SetSystemDNS([]string{"198.51.100.53"})
+	outer.secureLookupFn = func(_ context.Context, _ string, _ []netutil.SecureDNSUpstream) ([]netip.Addr, error) {
+		return nil, errors.New("encrypted dns timeout")
+	}
+	outer.udpLookupFn = func(_ context.Context, host string, servers []string) []netip.Addr {
+		t.Fatalf("R2-CO-03 regression: plaintext UDP/53 fallback invoked under strict_mode for %q -> %v", host, servers)
+		return nil
+	}
+	for _, host := range []string{"vpn.foreign.invalid", "imap.yandex.ru"} {
+		if _, err := outer.resolveHost(context.Background(), host); !errors.Is(err, errOuterDNSStrictModeFailed) {
+			t.Fatalf("R2-CO-03 regression: expected errOuterDNSStrictModeFailed for %q, got %v", host, err)
+		}
+		if _, err := outer.DialContext(context.Background(), "tcp", host+":443"); !errors.Is(err, errOuterDNSStrictModeFailed) {
+			t.Fatalf("R2-CO-03 regression: DialContext did not fail closed under strict_mode for %q: %v", host, err)
+		}
+	}
+}
+
+func TestCycle2StripDNSIPv6RecordsPreservesCompressedPointers(t *testing.T) {
+	// R2-CO-09: Build a multi-RR compressed DNS response where:
+	//   - Answer 1: CNAME www.example.com (0xC00C) -> edge.cdn.example.com (compressed tail -> example.com)
+	//   - Answer 2: AAAA with a NEW uncompressed owner name "v6only.edge.cdn.example.com" (REMOVED!)
+	//   - Answer 3: HTTPS with owner pointer into Answer 1's RDATA + ipv6hint (SHRUNK!)
+	//   - Answer 4: A with owner pointer pointing DIRECTLY at Answer 2's removed owner name!
+	//   - Additional 1: AAAA with new uncompressed owner "glue.cdn.example.com" (REMOVED!)
+	//   - Additional 2: A with owner pointer pointing DIRECTLY into Additional 1's removed owner name!
+	var msg []byte
+	hdr := make([]byte, 12)
+	binary.BigEndian.PutUint16(hdr[0:2], 0xCAFE)
+	hdr[2] = 0x81 // QR=1, RD=1
+	hdr[3] = 0x80 // RA=1, NOERROR
+	binary.BigEndian.PutUint16(hdr[4:6], 1) // QDCOUNT=1
+	binary.BigEndian.PutUint16(hdr[6:8], 4) // ANCOUNT=4 (CNAME, AAAA, HTTPS, A)
+	binary.BigEndian.PutUint16(hdr[8:10], 0)
+	binary.BigEndian.PutUint16(hdr[10:12], 2) // ARCOUNT=2 (AAAA glue, A glue)
+	msg = append(msg, hdr...)
+
+	// Question at offset 12: "www.example.com"
+	// "www" is at offset 12 (4 bytes); "example.com" starts at offset 16!
+	msg = append(msg, 3, 'w', 'w', 'w')
+	exampleOff := len(msg) // 16
+	msg = append(msg, 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0)
+	msg = binary.BigEndian.AppendUint16(msg, 1) // QTYPE=A
+	msg = binary.BigEndian.AppendUint16(msg, 1) // QCLASS=IN
+
+	putPtr := func(off int) []byte {
+		return []byte{byte(0xC0 | ((off >> 8) & 0x3F)), byte(off & 0xFF)}
+	}
+	appendRRHeader := func(rrType, rrClass uint16, ttl uint32, rdLen uint16) {
+		msg = binary.BigEndian.AppendUint16(msg, rrType)
+		msg = binary.BigEndian.AppendUint16(msg, rrClass)
+		msg = binary.BigEndian.AppendUint32(msg, ttl)
+		msg = binary.BigEndian.AppendUint16(msg, rdLen)
+	}
+
+	// Answer 1: CNAME www.example.com (ptr 12) -> edge.cdn.<ptr exampleOff>
+	msg = append(msg, putPtr(12)...)
+	cnameRData := append([]byte{4, 'e', 'd', 'g', 'e', 3, 'c', 'd', 'n'}, putPtr(exampleOff)...)
+	appendRRHeader(5, 1, 120, uint16(len(cnameRData)))
+	edgeOff := len(msg) // offset of "edge.cdn.example.com"
+	msg = append(msg, cnameRData...)
+
+	// Answer 2 (TO BE REMOVED): AAAA for "v6only.<ptr edgeOff>" -> 2606:2800:220:1::1
+	v6OwnerOff := len(msg)
+	msg = append(msg, 6, 'v', '6', 'o', 'n', 'l', 'y')
+	msg = append(msg, putPtr(edgeOff)...)
+	v6a := netip.MustParseAddr("2606:2800:220:1::1").As16()
+	appendRRHeader(28, 1, 60, 16)
+	msg = append(msg, v6a[:]...)
+
+	// Answer 3 (TO BE SHRUNK): HTTPS for <ptr edgeOff> with target=<ptr edgeOff>, alpn="h2", ipv4hint, ipv6hint
+	msg = append(msg, putPtr(edgeOff)...)
+	var httpsRData []byte
+	httpsRData = binary.BigEndian.AppendUint16(httpsRData, 1) // priority=1
+	httpsRData = append(httpsRData, putPtr(edgeOff)...)       // compressed TargetName!
+	httpsRData = append(httpsRData, 0x00, 0x01, 0x00, 0x03, 0x02, 'h', '2')
+	httpsRData = append(httpsRData, 0x00, 0x04, 0x00, 0x04, 93, 184, 216, 34)
+	v6b := netip.MustParseAddr("2606:2800:220:1::2").As16()
+	httpsRData = append(httpsRData, 0x00, 0x06, 0x00, 0x10)
+	httpsRData = append(httpsRData, v6b[:]...)
+	appendRRHeader(65, 1, 120, uint16(len(httpsRData)))
+	msg = append(msg, httpsRData...)
+
+	// Answer 4: A whose owner name points DIRECTLY into Answer 2's removed owner name (v6OwnerOff)!
+	msg = append(msg, putPtr(v6OwnerOff)...)
+	appendRRHeader(1, 1, 90, 4)
+	msg = append(msg, 93, 184, 216, 34)
+
+	// Additional 1 (TO BE REMOVED): AAAA glue for "glue.cdn.<ptr exampleOff>"
+	glueOwnerOff := len(msg)
+	msg = append(msg, 4, 'g', 'l', 'u', 'e', 3, 'c', 'd', 'n')
+	msg = append(msg, putPtr(exampleOff)...)
+	v6c := netip.MustParseAddr("2606:2800:220:1::3").As16()
+	appendRRHeader(28, 1, 60, 16)
+	msg = append(msg, v6c[:]...)
+
+	// Additional 2: A glue whose owner name points DIRECTLY into Additional 1's removed owner name!
+	msg = append(msg, putPtr(glueOwnerOff)...)
+	appendRRHeader(1, 1, 60, 4)
+	msg = append(msg, 93, 184, 216, 35)
+
+	stripped := stripDNSIPv6Records(msg)
+
+	// Ensure NO IPv6 bytes remain anywhere in stripped wire packet!
+	for _, rawV6 := range [][16]byte{v6a, v6b, v6c} {
+		if bytes.Contains(stripped, rawV6[:]) {
+			t.Fatalf("R2-CO-09 regression: IPv6 bytes still present after stripDNSIPv6Records")
+		}
+	}
+
+	// Strictly parse the ENTIRE rewritten DNS packet with RFC 1035 dnsmessage.Parser!
+	var p dnsmessage.Parser
+	hdrParsed, err := p.Start(stripped)
+	if err != nil {
+		t.Fatalf("R2-CO-09 regression: stripped DNS packet failed dnsmessage.Parser.Start: %v", err)
+	}
+	if hdrParsed.ID != 0xCAFE || !hdrParsed.Response {
+		t.Fatalf("unexpected header: %+v", hdrParsed)
+	}
+	q, err := p.Question()
+	if err != nil || q.Name.String() != "www.example.com." {
+		t.Fatalf("Question parse failed: q=%+v err=%v", q, err)
+	}
+	if err := p.SkipAllQuestions(); err != nil {
+		t.Fatalf("SkipAllQuestions: %v", err)
+	}
+
+	var gotCNAME, gotA, gotHTTPS bool
+	for {
+		rh, err := p.AnswerHeader()
+		if errors.Is(err, dnsmessage.ErrSectionDone) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("R2-CO-09 regression: AnswerHeader failed (corrupted compression pointer!): %v", err)
+		}
+		switch rh.Type {
+		case dnsmessage.TypeAAAA:
+			t.Fatalf("R2-CO-09 regression: AAAA record survived in Answer section: %+v", rh)
+		case dnsmessage.TypeCNAME:
+			cn, err := p.CNAMEResource()
+			if err != nil {
+				t.Fatalf("CNAMEResource failed: %v", err)
+			}
+			if rh.Name.String() != "www.example.com." || cn.CNAME.String() != "edge.cdn.example.com." {
+				t.Fatalf("unexpected CNAME: %s -> %s", rh.Name, cn.CNAME)
+			}
+			gotCNAME = true
+		case dnsmessage.TypeA:
+			ar, err := p.AResource()
+			if err != nil {
+				t.Fatalf("AResource failed: %v", err)
+			}
+			if rh.Name.String() != "v6only.edge.cdn.example.com." || ar.A != [4]byte{93, 184, 216, 34} {
+				t.Fatalf("unexpected Answer A: %s -> %v", rh.Name, ar.A)
+			}
+			gotA = true
+		case dnsmessage.Type(65): // HTTPS
+			if rh.Name.String() != "edge.cdn.example.com." {
+				t.Fatalf("unexpected HTTPS owner: %s", rh.Name)
+			}
+			ur, err := p.UnknownResource()
+			if err != nil {
+				t.Fatalf("HTTPS UnknownResource failed: %v", err)
+			}
+			if !bytes.Contains(ur.Data, []byte{0x02, 'h', '2'}) || !bytes.Contains(ur.Data, []byte{93, 184, 216, 34}) {
+				t.Fatalf("HTTPS alpn/ipv4hint lost after ipv6hint strip: %x", ur.Data)
+			}
+			gotHTTPS = true
+		default:
+			t.Fatalf("unexpected Answer RR type: %v", rh.Type)
+		}
+	}
+	if !gotCNAME || !gotA || !gotHTTPS {
+		t.Fatalf("missing expected Answer records: cname=%v a=%v https=%v", gotCNAME, gotA, gotHTTPS)
+	}
+	if err := p.SkipAllAuthorities(); err != nil {
+		t.Fatalf("SkipAllAuthorities: %v", err)
+	}
+	var gotGlueA bool
+	for {
+		rh, err := p.AdditionalHeader()
+		if errors.Is(err, dnsmessage.ErrSectionDone) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("R2-CO-09 regression: AdditionalHeader failed (corrupted compression pointer!): %v", err)
+		}
+		if rh.Type == dnsmessage.TypeAAAA {
+			t.Fatalf("R2-CO-09 regression: AAAA glue survived in Additional section: %+v", rh)
+		}
+		ar, err := p.AResource()
+		if err != nil {
+			t.Fatalf("Additional AResource failed: %v", err)
+		}
+		if rh.Name.String() != "glue.cdn.example.com." || ar.A != [4]byte{93, 184, 216, 35} {
+			t.Fatalf("unexpected Additional A glue: %s -> %v", rh.Name, ar.A)
+		}
+		gotGlueA = true
+	}
+	if !gotGlueA {
+		t.Fatal("missing expected Additional A glue record")
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"net"
 	"proto-lab/pkg/aether/diag"
 	"proto-lab/pkg/aether/h2connect"
+	"proto-lab/pkg/aether/helix_crypto"
 	"proto-lab/pkg/aether/mail_carrier"
 	"proto-lab/pkg/aether/reality"
 	"proto-lab/pkg/aether/telemetry"
@@ -904,10 +905,12 @@ func (e *ClientEngine) dialSingleHelixCarrier(ctx context.Context, cfg Config, c
 			InsecureSkipVerify: cfg.XHTTPInsecureSkipVerify,
 			HandshakeTimeout:   8 * time.Second,
 		})
-		if xerr != nil {
+		if xerr != nil && isXHTTPAuthOrEpochRejection(xerr) {
 			if fm := e.getFailoverManager(); fm != nil {
 				if epNow, _, ok := fm.ManifestAnonPQWire(); ok && epNow > 0 {
-					// If a long-offline client tried an evicted PQ anonymity epoch, clear cached epoch so retry re-syncs cleanly.
+					// R2-NC-19: Clear cached AnonPQ epoch ONLY on explicit auth/evicted-epoch rejection
+					// (e.g. cover HTML / unexpected Content-Type / HTTP 401/403 / ErrAnonPQEpochUnknown),
+					// never on transient CDN 5xx or TCP RST/timeout errors.
 					fm.ClearManifestAnonPQKey()
 				}
 			}
@@ -935,6 +938,48 @@ func (e *ClientEngine) dialSingleHelixCarrier(ctx context.Context, cfg Config, c
 		return nil, err
 	}
 	return raw, nil
+}
+
+// isXHTTPAuthOrEpochRejection returns true ONLY when an XHTTP dial error indicates an
+// explicit auth / evicted-AnonPQ-epoch rejection (e.g. ErrAnonPQEpochUnknown, ErrAnonPQInvalidEK,
+// HTTP 401/403, or cover HTML / unexpected Content-Type served by the origin on auth rejection).
+// Transient network / CDN errors (TCP RST, EOF, timeouts, HTTP 500/502/503/504/429) MUST return
+// false so an active attacker cannot downgrade R4 PQ-anonymity with a single injected RST or 502 (R2-NC-19).
+func isXHTTPAuthOrEpochRejection(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, helix_crypto.ErrAnonPQEpochUnknown) || errors.Is(err, helix_crypto.ErrAnonPQInvalidEK) {
+		return true
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	for _, transient := range []string{
+		"http 500", "http 502", "http 503", "http 504", "http 429",
+		"connection reset", "connection refused", "broken pipe",
+		"i/o timeout", "handshake timeout", "no such host", "network is unreachable",
+	} {
+		if strings.Contains(low, transient) {
+			return false
+		}
+	}
+	for _, authSig := range []string{
+		"http 401", "http 403", "unauthorized", "forbidden",
+		"text/html", "cover html", "cover page", "unexpected content-type", "unexpected content type",
+		"unknown or expired pq anonymity epoch", "invalid ml-kem-768 anonymity encapsulation key",
+		"anonpq", "auth rejected",
+	} {
+		if strings.Contains(low, authSig) {
+			return true
+		}
+	}
+	return false
 }
 
 // happyEyeballsStagger bounds how long dialHelixLeg waits for the primary carrier before

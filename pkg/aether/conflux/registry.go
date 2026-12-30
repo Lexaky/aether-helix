@@ -3,6 +3,7 @@ package conflux
 import (
 	"crypto/subtle"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"proto-lab/pkg/aether/helix_crypto"
 	"proto-lab/pkg/aether/reality"
 	"proto-lab/pkg/fep"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -249,9 +251,36 @@ func (r *ServerRegistry) acquirePreHandshake(raw io.Closer, uid [8]byte, hasUser
 	return hsTimeout, nil
 }
 
-func (r *ServerRegistry) releasePreHandshake(raw io.Closer) {
+func (r *ServerRegistry) updatePreHandshakeUser(raw io.Closer, uid [8]byte) error {
 	r.mu.Lock()
-	if ent, ok := r.preHsConns[raw]; ok {
+	defer r.mu.Unlock()
+	select {
+	case <-r.closed:
+		return io.ErrClosedPipe
+	default:
+	}
+	ent, ok := r.preHsConns[raw]
+	if !ok {
+		return io.ErrClosedPipe
+	}
+	if ent.hasUser {
+		if ent.uid != uid {
+			return fmt.Errorf("conflux pre-handshake cross-user mismatch")
+		}
+		return nil
+	}
+	if r.maxPreHandshakePerUser > 0 && r.preHsByUser[uid] >= r.maxPreHandshakePerUser {
+		return fmt.Errorf("conflux pre-handshake per-user limit (%d) reached", r.maxPreHandshakePerUser)
+	}
+	r.preHsByUser[uid]++
+	r.preHsConns[raw] = preHsEntry{uid: uid, hasUser: true}
+	return nil
+}
+
+func (r *ServerRegistry) releasePreHandshake(raw io.Closer) bool {
+	r.mu.Lock()
+	ent, ok := r.preHsConns[raw]
+	if ok {
 		delete(r.preHsConns, raw)
 		r.preHsGlobal--
 		if r.preHsGlobal < 0 {
@@ -266,6 +295,7 @@ func (r *ServerRegistry) releasePreHandshake(raw io.Closer) {
 		}
 	}
 	r.mu.Unlock()
+	return ok
 }
 
 func (r *ServerRegistry) cleanupOrphanSession(sid [16]byte, sess *Session) {
@@ -589,8 +619,14 @@ func (r *ServerRegistry) verifyAndAttachSession(
 		if !valid {
 			return nil, true, fmt.Errorf("conflux secondary leg attachTag verification failed")
 		}
-		if r.rc != nil && !r.rc.CheckAndAdd(attachNonce) {
-			return nil, true, fmt.Errorf("conflux secondary leg attachNonce replay rejected")
+		if r.rc != nil {
+			scopeKey := "s:" + hex.EncodeToString(sid[:8])
+			if hasUser {
+				scopeKey = "u:" + hex.EncodeToString(uid[:])
+			}
+			if !r.rc.CheckAndAddScoped(scopeKey, attachNonce, time.Now().Unix()) {
+				return nil, true, fmt.Errorf("conflux secondary leg attachNonce replay rejected")
+			}
 		}
 		return sess, true, nil
 	}
@@ -727,13 +763,14 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 		effectivePSK = authSecret
 	}
 
-	// XV-NC-01: Enforce bounded global & per-user pre-handshake semaphore, track raw by authUID
-	// for instant KickUser cancellation, and enforce strict pre-handshake read deadline + watchdog!
+	// XV-NC-01 + R2-NC-02: Enforce bounded global & per-user pre-handshake semaphore, track raw by authUID
+	// for instant KickUser cancellation through BOTH handshake and fallback attach phases, and enforce strict deadlines!
 	hsTimeout, preErr := r.acquirePreHandshake(raw, authUID, hasAuthUser, carrierName)
 	if preErr != nil {
 		_ = raw.Close()
 		return preErr
 	}
+	defer r.releasePreHandshake(raw)
 
 	// DPI-P0-3 + M-19: Handle authenticated opAttachV2 folded directly inside HLX8/HLC8 ClientHello ->
 	// embed opAttachOKV2 directly inside ServerHello (ZERO 2nd-RTT attach fingerprint!).
@@ -755,6 +792,9 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 		r.mu.Unlock()
 		if validateFn != nil && !validateFn(uid) {
 			return fmt.Errorf("conflux r4-wire rejected: user inactive")
+		}
+		if uerr := r.updatePreHandshakeUser(raw, uid); uerr != nil {
+			return uerr
 		}
 		authUID = uid
 		authSecret = sec
@@ -793,8 +833,15 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 	}
 
 	dlConn, hasDL := raw.(interface{ SetReadDeadline(time.Time) error })
-	if hasDL && hsTimeout > 0 {
-		_ = dlConn.SetReadDeadline(time.Now().Add(hsTimeout))
+	wdlConn, hasWDL := raw.(interface{ SetWriteDeadline(time.Time) error })
+	if hsTimeout > 0 {
+		dl := time.Now().Add(hsTimeout)
+		if hasDL {
+			_ = dlConn.SetReadDeadline(dl)
+		}
+		if hasWDL {
+			_ = wdlConn.SetWriteDeadline(dl)
+		}
 	}
 	var hsFinished atomic.Bool
 	var hsWatchdog *time.Timer
@@ -812,10 +859,14 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 		timedOut = !hsFinished.CompareAndSwap(false, true)
 		hsWatchdog.Stop()
 	}
-	if hasDL && hsTimeout > 0 {
-		_ = dlConn.SetReadDeadline(time.Time{})
+	if hsTimeout > 0 {
+		if hasDL {
+			_ = dlConn.SetReadDeadline(time.Time{})
+		}
+		if hasWDL {
+			_ = wdlConn.SetWriteDeadline(time.Time{})
+		}
 	}
-	r.releasePreHandshake(raw)
 
 	if err == nil && timedOut {
 		err = fmt.Errorf("conflux pre-handshake timeout")
@@ -850,11 +901,23 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 			_ = hs.Close()
 			return fmt.Errorf("conflux 0-rtt session expired")
 		}
+		// XV-CP-05: Verified canonical HLR7 0-RTT proves session resSecret over srvStaticPub+ssES0
+		// even on anonymous outer carriers (ZTB/Mail) where outer AuthenticatedUser is absent.
+		// Derive authUID from the authenticated session and enforce live userValidator below!
+		isHLR7 := strings.HasPrefix(hs.Info().PQAlgo, "0RTT-HLR7-")
+		if isHLR7 && sess.hasUser && !hasAuthUser {
+			authUID = sess.userID
+			hasAuthUser = true
+			if uerr := r.updatePreHandshakeUser(raw, authUID); uerr != nil {
+				_ = hs.Close()
+				return uerr
+			}
+		}
 		if sess.hasUser != hasAuthUser || (hasAuthUser && sess.userID != authUID) {
 			_ = hs.Close()
 			return fmt.Errorf("conflux 0-rtt cross-user resume rejected")
 		}
-		// XV-CP-02: Re-verify live user active status before attaching a 0-RTT leg!
+		// XV-CP-02 + XV-CP-05: Re-verify live user active status before attaching a 0-RTT leg!
 		if hasAuthUser && validateFn != nil && !validateFn(authUID) {
 			_ = hs.Close()
 			return fmt.Errorf("conflux 0-rtt resume rejected: user inactive")
@@ -868,6 +931,10 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 		// AUD-15: NO immediate SendPrekeys burst on 0-RTT leg attach! Prekeys trickle lazily after >2.5-5s in txLegLoop.
 		sess.ZeroRTTResumes.Add(1)
 		r.startAcceptPumpOnce(sess)
+		if !r.releasePreHandshake(raw) {
+			_ = hs.Close()
+			return io.ErrClosedPipe
+		}
 		legDone := sess.registerLeg(hs, carrierName, true, 0, false, initRTTUs)
 		<-legDone
 		return nil
@@ -882,15 +949,7 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 		}
 		sess.legMu.Lock()
 		sess.setResSecretLocked(newRes)
-		if newMaster != ([32]byte{}) {
-			if sess.hasSessionMaster && sess.sessionMaster != newMaster {
-				sess.prevSessionMaster = sess.sessionMaster
-				sess.hasPrevSessionMaster = true
-			}
-			sess.sessionMaster = newMaster
-			sess.hasSessionMaster = true
-		}
-		master := sess.sessionMaster
+		master, myEpoch := sess.recordSessionMasterLocked(newMaster)
 		sess.legMu.Unlock()
 
 		if sess.maybenot != nil && sess.maybenotReseeded.CompareAndSwap(false, true) {
@@ -898,21 +957,35 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 		}
 		// M-22: Use atomic acceptStarted so concurrent folded-attach legs NEVER drop or double-start AcceptStream!
 		r.startAcceptPumpOnce(sess)
+		if !r.releasePreHandshake(raw) {
+			if !foldedExists {
+				r.cleanupOrphanSession(foldedSID, sess)
+			}
+			_ = hs.Close()
+			return io.ErrClosedPipe
+		}
 		// XV-NC-04: Register the leg BEFORE firing onSessionMaster so sess.ActiveCarrier() and
 		// sess.HasCarrier("mail") are already populated on Leg 1!
 		legDone := sess.registerLeg(hs, carrierName, false, foldedLastRx, false, initRTTUs)
-		r.fireSessionMaster(sess, master, carrierName)
+		if sess.SessionMasterEpoch() == myEpoch {
+			r.fireSessionMaster(sess, master, carrierName)
+		}
 		<-legDone
 		return nil
 	}
 
-	// Fallback wire path: read opAttachV2 (0xA3) or legacy opAttach (0xA1) under strict read deadline + watchdog (M-22 / XV-NC-01)!
+	// Fallback wire path: read opAttachV2 (0xA3) or legacy opAttach (0xA1) AND write attach reply
+	// under strict read+write deadlines + watchdog while keeping pre-handshake semaphore & KickUser tracking held (M-22 / XV-NC-01 / R2-NC-02)!
 	attachTimeout := legacyAttachReadTimeout
 	if isHighLatencyMailCarrier(carrierName) && attachTimeout < 30*time.Second {
 		attachTimeout = 30 * time.Second
 	}
+	attachDeadline := time.Now().Add(attachTimeout)
 	if hasDL {
-		_ = dlConn.SetReadDeadline(time.Now().Add(attachTimeout))
+		_ = dlConn.SetReadDeadline(attachDeadline)
+	}
+	if hasWDL {
+		_ = wdlConn.SetWriteDeadline(attachDeadline)
 	}
 	var attachFinished atomic.Bool
 	attachWatchdog := time.AfterFunc(attachTimeout, func() {
@@ -920,13 +993,21 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 			_ = raw.Close()
 		}
 	})
+	var attachCleared atomic.Bool
 	clearAttachDeadline := func() {
+		if !attachCleared.CompareAndSwap(false, true) {
+			return
+		}
 		attachFinished.Store(true)
 		attachWatchdog.Stop()
 		if hasDL {
 			_ = dlConn.SetReadDeadline(time.Time{})
 		}
+		if hasWDL {
+			_ = wdlConn.SetWriteDeadline(time.Time{})
+		}
 	}
+	defer clearAttachDeadline()
 
 	var opByte [1]byte
 	if _, err := io.ReadFull(hs, opByte[:]); err != nil {
@@ -997,7 +1078,6 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 		_ = hs.Close()
 		return fmt.Errorf("conflux bad attach op 0x%x", opByte[0])
 	}
-	clearAttachDeadline()
 
 	wireCB := hs.ChannelBinding()
 	if len(wireCB) == 0 {
@@ -1006,8 +1086,12 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 	sess, exists, aerr := r.verifyAndAttachSession(sid, carrierName, hasAuth, attachNonce, attachTag, wireCB, authUID, hasAuthUser, effectivePSK)
 	if aerr != nil {
 		if errors.Is(aerr, ErrSessionExpired) {
+			if hasWDL {
+				_ = wdlConn.SetWriteDeadline(time.Now().Add(attachTimeout))
+			}
 			_, _ = hs.Write([]byte{opAttachExpired})
 		}
+		clearAttachDeadline()
 		_ = hs.Close()
 		return aerr
 	}
@@ -1023,15 +1107,7 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 	}
 	sess.legMu.Lock()
 	sess.setResSecretLocked(newRes)
-	if newMaster != ([32]byte{}) {
-		if sess.hasSessionMaster && sess.sessionMaster != newMaster {
-			sess.prevSessionMaster = sess.sessionMaster
-			sess.hasPrevSessionMaster = true
-		}
-		sess.sessionMaster = newMaster
-		sess.hasSessionMaster = true
-	}
-	master := sess.sessionMaster
+	master, myEpoch := sess.recordSessionMasterLocked(newMaster)
 	sess.legMu.Unlock()
 
 	if sess.maybenot != nil && sess.maybenotReseeded.CompareAndSwap(false, true) {
@@ -1040,6 +1116,10 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 
 	r.startAcceptPumpOnce(sess)
 
+	// R2-NC-02: Enforce write deadline + active attachWatchdog across fallback attach reply write!
+	if hasWDL {
+		_ = wdlConn.SetWriteDeadline(time.Now().Add(attachTimeout))
+	}
 	if isAttachV2 {
 		repPad := sampleAttachPadLen(false, r.opts.DisableCellQuantize)
 		rep := encodeAttachOKV2(
@@ -1054,6 +1134,7 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 			if !exists {
 				r.cleanupOrphanSession(sid, sess)
 			}
+			clearAttachDeadline()
 			_ = hs.Close()
 			return err
 		}
@@ -1068,17 +1149,28 @@ func (r *ServerRegistry) HandleCarrierLeg(raw io.ReadWriteCloser, carrierName st
 			if !exists {
 				r.cleanupOrphanSession(sid, sess)
 			}
+			clearAttachDeadline()
 			_ = hs.Close()
 			return err
 		}
 	}
+	clearAttachDeadline()
 	// AUD-15: Removed immediate burst of 4 unmorphed SendPrekeys on connect!
 	// Server legs emit 1 prekey lazily inside regular morphed cmdDATA traffic strictly after >2.5-5s prefix.
 
+	if !r.releasePreHandshake(raw) {
+		if !exists {
+			r.cleanupOrphanSession(sid, sess)
+		}
+		_ = hs.Close()
+		return io.ErrClosedPipe
+	}
 	// XV-NC-04: Register the leg BEFORE firing onSessionMaster so sess.ActiveCarrier() and
 	// sess.HasCarrier("mail") are already populated on Leg 1!
 	legDone := sess.registerLeg(hs, carrierName, false, cliLastRx, false, initRTTUs)
-	r.fireSessionMaster(sess, master, carrierName)
+	if sess.SessionMasterEpoch() == myEpoch {
+		r.fireSessionMaster(sess, master, carrierName)
+	}
 	<-legDone
 	return nil
 }

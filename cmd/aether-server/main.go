@@ -454,7 +454,7 @@ func runServerMain(args []string, stdout io.Writer, sigCh, hupCh <-chan os.Signa
 	anytlsPadding := fs.String("anytls-padding", "", "Optional AnyTLS v2 server-pushed PaddingScheme override")
 	upstream := fs.String("upstream", "", "Bridge mode only: foreign Exit server host:port (e.g. 203.0.113.10:443)")
 	upstreamSNI := fs.String("upstream-sni", "github.com", "Bridge mode only: Hop-2 outer SNI to foreign Exit server")
-	upstreamPSK := fs.String("upstream-psk", os.Getenv("AETHER_UPSTREAM_PSK"), "Bridge mode only: Hop-2 outer transport PSK (or AETHER_UPSTREAM_PSK env; defaults to -psk when legacy PSK enabled)")
+	upstreamPSK := fs.String("upstream-psk", os.Getenv("AETHER_UPSTREAM_PSK"), "Bridge mode only: Hop-2 outer transport PSK (required; or AETHER_UPSTREAM_PSK env — must differ from -psk)")
 	upstreamSpub := fs.String("upstream-spub", "", "Bridge mode only (ZTB v2): foreign Exit server 32B static pubkey (base64url/hex)")
 	upstreamCertPin := fs.String("upstream-certpin", "", "Bridge mode only (ZTB v2): foreign Exit server SHA-256 certpin")
 	bridgeJitterMs := fs.Int("bridge-jitter-ms", 8, "Bridge mode only: max MUFFLER cross-hop decorrelation jitter in ms (-1 to disable)")
@@ -471,7 +471,8 @@ func runServerMain(args []string, stdout io.Writer, sigCh, hupCh <-chan os.Signa
 		return runAnalyzeCLI(*analyzeFile, stdout)
 	}
 	if *mode == "bridge" {
-		// CO-11 / XV-CO-04: Bridge mode honors -identity-key, -disable-legacy-psk, and live user revocation/reload!
+		// CO-11 / XV-CO-04 / R2-NC-03: Bridge mode honors -identity-key, -disable-legacy-psk, live user revocation/reload,
+		// and NEVER silently copies -psk (BridgePSK) into -upstream-psk (UpstreamPSK), enforcing CF-03 Hop-1/Hop-2 separation.
 		if *disableLegacyPSK {
 			if strings.TrimSpace(*usersFile) == "" {
 				return fmt.Errorf("Bridge mode with -disable-legacy-psk requires -users-file")
@@ -479,8 +480,13 @@ func runServerMain(args []string, stdout io.Writer, sigCh, hupCh <-chan os.Signa
 			if *upstream == "" || strings.TrimSpace(*upstreamPSK) == "" {
 				return fmt.Errorf("Bridge mode with -disable-legacy-psk requires -upstream <EXIT_HOST:PORT> and -upstream-psk (or AETHER_UPSTREAM_PSK)")
 			}
-		} else if *upstream == "" || *psk == "" {
-			return fmt.Errorf("Bridge mode requires -upstream <EXIT_HOST:PORT> and -psk <BRIDGE_TRANSPORT_PSK>")
+		} else {
+			if *upstream == "" || strings.TrimSpace(*psk) == "" {
+				return fmt.Errorf("Bridge mode requires -upstream <EXIT_HOST:PORT> and -psk <BRIDGE_TRANSPORT_PSK>")
+			}
+			if strings.TrimSpace(*upstreamPSK) == "" {
+				return fmt.Errorf("Bridge mode requires explicit -upstream-psk (or AETHER_UPSTREAM_PSK) separate from -psk (CF-03 / R2-NC-03)")
+			}
 		}
 		var bSeed []byte
 		if *serverSeed != "" {
@@ -522,8 +528,12 @@ func runServerMain(args []string, stdout io.Writer, sigCh, hupCh <-chan os.Signa
 		effUpstreamPSK := strings.TrimSpace(*upstreamPSK)
 		if *disableLegacyPSK {
 			effBridgePSK = ""
-		} else if effUpstreamPSK == "" {
-			effUpstreamPSK = effBridgePSK
+		}
+		if effUpstreamPSK == "" {
+			return fmt.Errorf("Bridge mode requires explicit -upstream-psk (or AETHER_UPSTREAM_PSK) (CF-03 / R2-NC-03)")
+		}
+		if effBridgePSK != "" && effUpstreamPSK == effBridgePSK {
+			return fmt.Errorf("Bridge mode refuses reusing -psk as -upstream-psk: Hop-1 bridge and Hop-2 exit credentials must be distinct (CF-03 / R2-NC-03)")
 		}
 		br, err := ztb.Start(ztb.Config{
 			ListenAddr:          fmt.Sprintf(":%d", *tcpPort),

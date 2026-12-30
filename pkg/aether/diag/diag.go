@@ -6,10 +6,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"sort"
@@ -276,6 +280,7 @@ func percentile(vals []float64, p float64) float64 {
 }
 
 var (
+	reSecretQuotedKV    = regexp.MustCompile(`(?i)\b(psk|exit_psk|upstream_psk|admin_psk|bridge_relay_psk|sec|secret|token|password|pass|mail_pass|seed|identity_seed|server_seed|prev_server_seed|key)\s*[:=]\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')`)
 	reSecretKV          = regexp.MustCompile(`(?i)\b(psk|exit_psk|upstream_psk|admin_psk|bridge_relay_psk|sec|secret|token|password|pass|mail_pass|seed|identity_seed|server_seed|prev_server_seed|key)\s*[:=]\s*([^\s&;,"'\\]+)`)
 	reSecretJSON        = regexp.MustCompile(`(?i)"(psk|exit_psk|upstream_psk|admin_psk|bridge_relay_psk|secret|token|password|pass|mail_pass|seed|identity_seed|server_seed|prev_server_seed|authorization)"\s*:\s*"((?:[^"\\]|\\.)*)"`)
 	reSecretEscapedJSON = regexp.MustCompile(`(?i)\\"(psk|exit_psk|upstream_psk|admin_psk|bridge_relay_psk|secret|token|password|pass|mail_pass|seed|identity_seed|server_seed|prev_server_seed|authorization)\\"\s*:\s*\\"([^"\\]*)\\"`)
@@ -283,17 +288,30 @@ var (
 	reAetherURI         = regexp.MustCompile(`(?i)aether(?:-pool)?://[^\s"'\\]+`)
 	reProxyUserinfo     = regexp.MustCompile(`(?i)((?:https?|socks5h?|socks4a?|imaps?|smtps?)://)([^\s/@"'\\]+)@`)
 	reIMAPLogin         = regexp.MustCompile(`(?i)\bLOGIN\s+"?([^\s"']+)"?\s+"?([^\s"'\r\n]+)"?`)
-	reHex48             = regexp.MustCompile(`\b[0-9a-fA-F]{48,}\b`)
-	reB64Token          = regexp.MustCompile(`[A-Za-z0-9_-]{43}={0,2}`)
+	reHex32             = regexp.MustCompile(`\b[0-9a-fA-F]{32,}\b`)
+	reB64Token          = regexp.MustCompile(`[A-Za-z0-9+/_-]{43,}={0,2}`)
+
+	reNetOpTuple   = regexp.MustCompile(`(?i)\b(read|write|dial|accept|connect|listen)\s+(tcp[46]?|udp[46]?|ip[46]?)\s+\S+->\S+:`)
+	reNetOpSingle  = regexp.MustCompile(`(?i)\b(read|write|dial|accept|connect|listen)\s+(tcp[46]?|udp[46]?|ip[46]?)\s+(?:\[[^\]]+\]|[^\s:]+):\d+:`)
+	reDNSLookupErr = regexp.MustCompile(`(?i)\blookup\s+\S+(?:\s+on\s+\S+)?:`)
+	reSSRFDetail   = regexp.MustCompile(`(?i)ssrf:\s*upstream dial to private/internal IP blocked(?::[^\n;]*)?`)
+	reNoIPForHost  = regexp.MustCompile(`(?i)(no (?:compatible )?IP address(?:es)? for )"[^"]*"`)
+	reIPv4Cand     = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b`)
+	reIPv6Bracket  = regexp.MustCompile(`\[[0-9a-fA-F:.]+(?:%[^\]]+)?\](?::\d{1,5})?`)
+	reIPv6Bare     = regexp.MustCompile(`(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}(?:%[A-Za-z0-9_.-]+)?`)
 )
 
 func isB64Char(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '+' || b == '/'
 }
 
 func looksLike32BBase64Key(tok string) bool {
 	core := strings.TrimRight(tok, "=")
-	if len(core) != 43 {
+	if len(core) < 43 {
+		return false
+	}
+	slashCnt := strings.Count(core, "/")
+	if slashCnt > 8 {
 		return false
 	}
 	var hasUpper, hasLower, hasDigit, hasSym bool
@@ -306,9 +324,20 @@ func looksLike32BBase64Key(tok string) bool {
 			hasLower = true
 		case c >= '0' && c <= '9':
 			hasDigit = true
-		case c == '_' || c == '-':
+		case c == '_' || c == '-' || c == '+' || c == '/':
 			hasSym = true
 		}
+	}
+	if slashCnt > 0 {
+		// Require upper+lower+digit mix when '/' is present to avoid matching filesystem/URL paths.
+		if !strings.Contains(tok, "+") && !strings.HasSuffix(tok, "=") {
+			for _, pfx := range []string{"/var/", "/etc/", "/usr/", "/home/", "/tmp/", "/opt/", "/Users/", "/api/"} {
+				if strings.HasPrefix(core, pfx) {
+					return false
+				}
+			}
+		}
+		return hasUpper && hasLower && hasDigit
 	}
 	classes := 0
 	if hasUpper {
@@ -336,10 +365,10 @@ func redactBase64Key43(s string) string {
 	last := 0
 	for _, span := range idxs {
 		start, end := span[0], span[1]
-		if start > 0 && (isB64Char(s[start-1]) || s[start-1] == '/' || s[start-1] == '.') {
+		if start > 0 && (isB64Char(s[start-1]) || s[start-1] == '.') {
 			continue
 		}
-		if end < len(s) && (isB64Char(s[end]) || s[end] == '=' || s[end] == '/' || s[end] == '.') {
+		if end < len(s) && (isB64Char(s[end]) || s[end] == '=' || s[end] == '.') {
 			continue
 		}
 		tok := s[start:end]
@@ -358,8 +387,8 @@ func redactBase64Key43(s string) string {
 }
 
 // RedactSecrets masks PSKs, per-user secrets, mailbox passwords, proxy userinfo, IMAP LOGIN credentials,
-// Bearer tokens, identity seeds, aether:// / aether-pool:// URIs (case-insensitive), 48+ hex keys/PSKs,
-// and 43-char base64url 32-byte keys before persisting events or exporting bundles (CO-08).
+// Bearer tokens, identity seeds, aether:// / aether-pool:// URIs (case-insensitive), %q-quoted KV secrets,
+// 32+ hex keys/PSKs, and base64/base64url keys before persisting events or exporting bundles (CO-08 / R2-NC-29).
 func RedactSecrets(s string) string {
 	if s == "" {
 		return s
@@ -370,10 +399,96 @@ func RedactSecrets(s string) string {
 	s = reBearerToken.ReplaceAllString(s, "Bearer <redacted>")
 	s = reSecretEscapedJSON.ReplaceAllString(s, `\"${1}\":\"<redacted>\"`)
 	s = reSecretJSON.ReplaceAllString(s, `"${1}":"<redacted>"`)
+	s = reSecretQuotedKV.ReplaceAllString(s, `${1}="<redacted>"`)
 	s = reSecretKV.ReplaceAllString(s, "${1}=<redacted>")
-	s = reHex48.ReplaceAllString(s, "<redacted-hex>")
+	s = reHex32.ReplaceAllString(s, "<redacted-hex>")
 	s = redactBase64Key43(s)
 	return s
+}
+
+func redactIPv4Literals(s string) string {
+	return reIPv4Cand.ReplaceAllStringFunc(s, func(tok string) string {
+		host := tok
+		if idx := strings.LastIndexByte(tok, ':'); idx > 0 {
+			host = tok[:idx]
+		}
+		if ip, err := netip.ParseAddr(host); err == nil && ip.Is4() {
+			return "<redacted-ip>"
+		}
+		return tok
+	})
+}
+
+func redactIPv6Literals(s string) string {
+	s = reIPv6Bracket.ReplaceAllStringFunc(s, func(tok string) string {
+		inner := tok
+		if end := strings.IndexByte(tok, ']'); end > 1 {
+			inner = tok[1:end]
+		}
+		if ip, err := netip.ParseAddr(inner); err == nil && ip.Is6() {
+			return "<redacted-ip>"
+		}
+		return tok
+	})
+	return reIPv6Bare.ReplaceAllStringFunc(s, func(tok string) string {
+		if ip, err := netip.ParseAddr(tok); err == nil && ip.Is6() {
+			return "<redacted-ip>"
+		}
+		return tok
+	})
+}
+
+// SanitizeErrorString redacts secrets AND strips raw client/destination IPs, socket tuples,
+// and DNS lookup targets from error strings before storing in diagnostics or telemetry (R2-NC-29).
+func SanitizeErrorString(s string) string {
+	if s == "" {
+		return s
+	}
+	s = RedactSecrets(s)
+	s = reSSRFDetail.ReplaceAllString(s, "ssrf: upstream dial to private/internal IP blocked")
+	s = reNetOpTuple.ReplaceAllString(s, "$1 $2 <redacted-addr>:")
+	s = reNetOpSingle.ReplaceAllString(s, "$1 $2 <redacted-addr>:")
+	s = reDNSLookupErr.ReplaceAllString(s, "lookup <redacted-host>:")
+	s = reNoIPForHost.ReplaceAllString(s, `${1}"<redacted-host>"`)
+	s = redactIPv4Literals(s)
+	s = redactIPv6Literals(s)
+	return s
+}
+
+// SanitizeError unwraps *net.OpError, *net.DNSError, and *url.Error to strip raw IPs and hostnames
+// while preserving diagnostic error classes and syscall causes (R2-NC-29).
+func SanitizeError(err error) string {
+	if err == nil {
+		return ""
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) && dnsErr != nil {
+		inner := strings.TrimSpace(dnsErr.Err)
+		if inner == "" {
+			inner = "dns lookup failed"
+		}
+		return SanitizeErrorString("lookup <redacted-host>: " + inner)
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr != nil {
+		prefix := strings.TrimSpace(opErr.Op + " " + opErr.Net)
+		if opErr.Err != nil {
+			inner := SanitizeError(opErr.Err)
+			if prefix != "" {
+				return SanitizeErrorString(prefix + ": " + inner)
+			}
+			return inner
+		}
+		return SanitizeErrorString(prefix)
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr != nil {
+		if urlErr.Err != nil {
+			return SanitizeErrorString(urlErr.Op + ": " + SanitizeError(urlErr.Err))
+		}
+		return SanitizeErrorString(urlErr.Op + ": url error")
+	}
+	return SanitizeErrorString(err.Error())
 }
 
 func isSensitiveKey(k string) bool {
@@ -391,11 +506,38 @@ func isSensitiveKey(k string) bool {
 }
 
 func redactAnyValue(v any) any {
+	if v == nil {
+		return nil
+	}
 	switch tv := v.(type) {
+	case bool,
+		int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64, uintptr,
+		float32, float64:
+		return v
 	case string:
 		return RedactSecrets(tv)
+	case []byte:
+		return RedactSecrets(string(tv))
+	case error:
+		return SanitizeError(tv)
+	case fmt.Stringer:
+		return RedactSecrets(tv.String())
 	case map[string]any:
 		return RedactDetailMap(tv)
+	case map[string]string:
+		if len(tv) == 0 {
+			return tv
+		}
+		out := make(map[string]string, len(tv))
+		for k, val := range tv {
+			if isSensitiveKey(k) {
+				out[k] = "<redacted>"
+			} else {
+				out[k] = RedactSecrets(val)
+			}
+		}
+		return out
 	case []string:
 		out := make([]string, len(tv))
 		for i, item := range tv {
@@ -409,7 +551,17 @@ func redactAnyValue(v any) any {
 		}
 		return out
 	default:
-		return v
+		rv := reflect.ValueOf(v)
+		if rv.Kind() == reflect.String {
+			return RedactSecrets(rv.String())
+		}
+		if jb, err := json.Marshal(v); err == nil {
+			var generic any
+			if uerr := json.Unmarshal(jb, &generic); uerr == nil {
+				return redactAnyValue(generic)
+			}
+		}
+		return RedactSecrets(fmt.Sprintf("%+v", v))
 	}
 }
 
@@ -472,7 +624,10 @@ func (r *Recorder) Record(ev Event) {
 	ev.Target = r.redactTarget(ev.Target)
 	ev.Peer = r.redactPeer(ev.Peer)
 	ev.SessionID = RedactSecrets(ev.SessionID)
-	ev.Error = RedactSecrets(ev.Error)
+	if ev.ErrClass == "" && ev.Error != "" {
+		ev.ErrClass = ClassifyError(fmt.Errorf("%s", ev.Error))
+	}
+	ev.Error = SanitizeErrorString(ev.Error)
 	ev.Detail = RedactDetailMap(ev.Detail)
 	now := time.Now()
 	if ev.TS == "" {
@@ -490,9 +645,6 @@ func (r *Recorder) Record(ev Event) {
 		} else {
 			ev.Level = "info"
 		}
-	}
-	if ev.ErrClass == "" && ev.Error != "" {
-		ev.ErrClass = ClassifyError(fmt.Errorf("%s", ev.Error))
 	}
 
 	r.mu.Lock()

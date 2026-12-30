@@ -44,7 +44,178 @@ func newStaticCoverHandler() http.Handler {
 	})
 }
 
-const maxXHTTPOriginConns = 1024
+const (
+	maxXHTTPOriginConns       = 1024
+	maxHTTPSConns             = 2048 // CO-04: bounded concurrent connections on main :443 httpSrv
+	adminAuthMaxFailures      = 5    // R2-NC-30: max failed admin/probe auth attempts per window before lockout
+	adminAuthWindow           = 60 * time.Second
+	adminAuthMaxTrackedKeys   = 4096
+)
+
+// connStateBoundedListener caps concurrent connections accepted by an http.Server WITHOUT wrapping
+// the returned *tls.Conn so net/http preserves r.TLS, HTTP/2 ALPN, and Reality LookupConnUser (CO-04).
+type connStateBoundedListener struct {
+	net.Listener
+	sem     chan struct{}
+	done    chan struct{}
+	once    sync.Once
+	tracked sync.Map // map[net.Conn]struct{}
+}
+
+func newConnStateBoundedListener(ln net.Listener, maxConns int) *connStateBoundedListener {
+	if maxConns <= 0 {
+		maxConns = maxHTTPSConns
+	}
+	return &connStateBoundedListener{
+		Listener: ln,
+		sem:      make(chan struct{}, maxConns),
+		done:     make(chan struct{}),
+	}
+}
+
+func (l *connStateBoundedListener) Accept() (net.Conn, error) {
+	select {
+	case l.sem <- struct{}{}:
+	case <-l.done:
+		return nil, net.ErrClosed
+	}
+	c, err := l.Listener.Accept()
+	if err != nil {
+		<-l.sem
+		return nil, err
+	}
+	l.tracked.Store(c, struct{}{})
+	return c, nil
+}
+
+func (l *connStateBoundedListener) Release(c net.Conn) {
+	if l == nil || c == nil {
+		return
+	}
+	if _, loaded := l.tracked.LoadAndDelete(c); loaded {
+		<-l.sem
+	}
+}
+
+func (l *connStateBoundedListener) Close() error {
+	l.once.Do(func() { close(l.done) })
+	return l.Listener.Close()
+}
+
+// adminAuthFailLimiter enforces a per-IP / per-user auth-failure lockout window on
+// /api/v1/diag, /api/v1/telemetry/stats, and /api/v1/probe to block multiplexed H2 brute-force (R2-NC-30).
+type adminAuthFailEntry struct {
+	fails       int
+	windowStart time.Time
+	blockedTill time.Time
+}
+
+type adminAuthFailLimiter struct {
+	mu      sync.Mutex
+	entries map[string]*adminAuthFailEntry
+	maxFail int
+	window  time.Duration
+	now     func() time.Time
+}
+
+func newAdminAuthFailLimiter(maxFail int, window time.Duration) *adminAuthFailLimiter {
+	if maxFail <= 0 {
+		maxFail = adminAuthMaxFailures
+	}
+	if window <= 0 {
+		window = adminAuthWindow
+	}
+	return &adminAuthFailLimiter{
+		entries: make(map[string]*adminAuthFailEntry, 64),
+		maxFail: maxFail,
+		window:  window,
+		now:     time.Now,
+	}
+}
+
+func adminAuthLimitKeys(r *http.Request) []string {
+	if r == nil {
+		return []string{"anon"}
+	}
+	keys := make([]string, 0, 2)
+	if v, ok := r.Context().Value(httpConnUserKey{}).(httpConnUserVal); ok && v.userID != ([8]byte{}) {
+		keys = append(keys, "user:"+hex.EncodeToString(v.userID[:]))
+	}
+	if ra := strings.TrimSpace(r.RemoteAddr); ra != "" {
+		if host, _, err := net.SplitHostPort(ra); err == nil && host != "" {
+			keys = append(keys, "ip:"+host)
+		} else {
+			keys = append(keys, "ip:"+ra)
+		}
+	}
+	if len(keys) == 0 {
+		keys = append(keys, "anon")
+	}
+	return keys
+}
+
+func (l *adminAuthFailLimiter) IsBlocked(r *http.Request) bool {
+	if l == nil {
+		return false
+	}
+	keys := adminAuthLimitKeys(r)
+	now := l.now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, k := range keys {
+		if e := l.entries[k]; e != nil && now.Before(e.blockedTill) {
+			return true
+		}
+	}
+	return false
+}
+
+func (l *adminAuthFailLimiter) RecordFailure(r *http.Request) (justLocked bool) {
+	if l == nil {
+		return false
+	}
+	keys := adminAuthLimitKeys(r)
+	now := l.now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.entries) >= adminAuthMaxTrackedKeys {
+		for k, e := range l.entries {
+			if now.Sub(e.windowStart) > l.window && !now.Before(e.blockedTill) {
+				delete(l.entries, k)
+			}
+		}
+		if len(l.entries) >= adminAuthMaxTrackedKeys {
+			clear(l.entries)
+		}
+	}
+	for _, k := range keys {
+		e := l.entries[k]
+		if e == nil || (now.Sub(e.windowStart) > l.window && !now.Before(e.blockedTill)) {
+			e = &adminAuthFailEntry{windowStart: now}
+			l.entries[k] = e
+		}
+		e.fails++
+		if e.fails >= l.maxFail {
+			if !now.Before(e.blockedTill) {
+				justLocked = true
+			}
+			e.blockedTill = now.Add(l.window)
+		}
+	}
+	return justLocked
+}
+
+func (l *adminAuthFailLimiter) RecordSuccess(r *http.Request) {
+	if l == nil {
+		return
+	}
+	keys := adminAuthLimitKeys(r)
+	l.mu.Lock()
+	for _, k := range keys {
+		delete(l.entries, k)
+	}
+	l.mu.Unlock()
+}
 
 type boundedListener struct {
 	net.Listener
@@ -227,6 +398,9 @@ func startServerListeners(boot *serverBootstrap, srvRef *atomic.Pointer[Server])
 		us, uerr := udpsidecar.StartServer(fmt.Sprintf("%s:%d", bindHost, uPort), boot.srvPub, legacyPSK, func(sess *conflux.Session, bst *udpsidecar.BulkStream) {
 			opts := proxyOpts
 			opts.SessionKey = sessionTenantKey(sess)
+			if uid, ok := sess.UserID(); ok && uid != ([8]byte{}) {
+				opts.UserID = uid
+			}
 			HandleServerStreamFullWithOptions(bst, "udp-brutal", rec, nil, opts)
 		})
 		if uerr != nil {
@@ -300,8 +474,26 @@ func startServerListeners(boot *serverBootstrap, srvRef *atomic.Pointer[Server])
 	diagRC := fep.NewReplayCache()
 	probeRC := fep.NewReplayCache()
 	h2RC := fep.NewReplayCache()
+	adminLimiter := newAdminAuthFailLimiter(adminAuthMaxFailures, adminAuthWindow)
+	adminAlertLimiter := newProbeLogLimiter(5, 0.5)
 	verifyDiag := func(r *http.Request) bool {
-		return VerifyDiagEKMRequest(r, adminPSK, diagRC)
+		if adminLimiter.IsBlocked(r) {
+			return false
+		}
+		if VerifyDiagEKMRequest(r, adminPSK, diagRC) {
+			adminLimiter.RecordSuccess(r)
+			return true
+		}
+		if adminLimiter.RecordFailure(r) && adminAlertLimiter.Allow() {
+			rec.Record(diag.Event{
+				Level:   "warn",
+				Carrier: "system",
+				Kind:    "admin_auth_rate_limited",
+				Peer:    r.RemoteAddr,
+				Detail:  map[string]any{"path": r.URL.Path},
+			})
+		}
+		return false
 	}
 
 	staticCover := newStaticCoverHandler()
@@ -336,27 +528,34 @@ func startServerListeners(boot *serverBootstrap, srvRef *atomic.Pointer[Server])
 		_ = json.NewEncoder(w).Encode(telCol.Stats())
 	})
 	mux.HandleFunc("/api/v1/probe", func(w http.ResponseWriter, r *http.Request) {
-		if probeAEAD == nil || r.Method != http.MethodPost {
+		if probeAEAD == nil || r.Method != http.MethodPost || adminLimiter.IsBlocked(r) {
 			staticCover.ServeHTTP(w, r)
 			return
 		}
 		ct, err := io.ReadAll(io.LimitReader(r.Body, 4096))
 		if err != nil || len(ct) < 12+chacha20poly1305.Overhead {
+			if adminLimiter.RecordFailure(r) && adminAlertLimiter.Allow() {
+				rec.Record(diag.Event{Level: "warn", Carrier: "probe", Kind: "admin_auth_rate_limited", Peer: r.RemoteAddr})
+			}
 			staticCover.ServeHTTP(w, r)
 			return
 		}
 		plain, err := probeAEAD.Open(nil, ct[:12], ct[12:], nil)
 		if err != nil || string(plain) != "AETHER-PROBE-V1" {
+			if adminLimiter.RecordFailure(r) && adminAlertLimiter.Allow() {
+				rec.Record(diag.Event{Level: "warn", Carrier: "probe", Kind: "admin_auth_rate_limited", Peer: r.RemoteAddr})
+			}
 			staticCover.ServeHTTP(w, r)
 			return
 		}
 		var probeKey16 [16]byte
 		probeTag := sha256.Sum256(append([]byte("probe:"), ct[:12]...))
 		copy(probeKey16[:], probeTag[:16])
-		if !probeRC.CheckAndAdd(probeKey16) {
+		if !probeRC.CheckAndAddScoped(httpRequestScopeKey(r), probeKey16, time.Now().Unix()) {
 			staticCover.ServeHTTP(w, r)
 			return
 		}
+		adminLimiter.RecordSuccess(r)
 		rec.Record(diag.Event{Carrier: "probe", Kind: "self_probe_ok", Peer: r.RemoteAddr})
 		nonce := make([]byte, 12)
 		_, _ = rand.Read(nonce)
@@ -372,12 +571,13 @@ func startServerListeners(boot *serverBootstrap, srvRef *atomic.Pointer[Server])
 	}, func(st io.ReadWriteCloser) {
 		rec.Record(diag.Event{Carrier: "helix", Kind: "session_ok", Detail: map[string]any{"via": "h2connect"}})
 		if err := helixReg.HandleCarrierLeg(st, "h2connect"); err != nil {
-			rec.Record(diag.Event{Level: "warn", Carrier: "helix", Kind: "session_err", Error: err.Error(), Detail: map[string]any{"via": "h2connect"}})
+			rec.Record(diag.Event{Level: "warn", Carrier: "helix", Kind: "session_err", Error: diag.SanitizeError(err), Detail: map[string]any{"via": "h2connect"}})
 		}
 	}))
 
 	// Phase D: CDN-compatible Helix-XHTTP Split-HTTP carrier.
-	// TR-02: ALWAYS mount staticCover on XHTTP (NEVER humaSrv); CR-11: wire PrevServerStaticPub/Priv.
+	// TR-02: ALWAYS mount staticCover on XHTTP (NEVER humaSrv); CR-11: wire PrevServerStaticPub/Priv;
+	// R2-NC-19: enforce RequireActionBinding unconditionally and wire optional RequireXHTTPR4.
 	var xhttpUserLookup func([8]byte) (string, bool)
 	if userStore != nil {
 		xhttpUserLookup = userStore.LookupSecret
@@ -390,13 +590,15 @@ func startServerListeners(boot *serverBootstrap, srvRef *atomic.Pointer[Server])
 		PrevServerStaticPub:  boot.prevSrvPub,
 		PrevServerStaticPriv: boot.prevSrvStaticPriv,
 		AnonPQRing:           boot.anonPQRing,
+		RequireR4:            cfg.RequireXHTTPR4,
+		RequireActionBinding: true,
 		UserLookup:           xhttpUserLookup,
 		CoverHandler:         staticCover,
 		ReplayCache:          xhttpRC,
 	}, func(st io.ReadWriteCloser) {
 		rec.Record(diag.Event{Carrier: "helix", Kind: "session_ok", Detail: map[string]any{"via": "xhttp"}})
 		if err := helixReg.HandleCarrierLeg(st, "xhttp"); err != nil {
-			rec.Record(diag.Event{Level: "warn", Carrier: "helix", Kind: "session_err", Error: err.Error(), Detail: map[string]any{"via": "xhttp"}})
+			rec.Record(diag.Event{Level: "warn", Carrier: "helix", Kind: "session_err", Error: diag.SanitizeError(err), Detail: map[string]any{"via": "xhttp"}})
 		}
 	})
 	mux.Handle(xhttpSrv.BasePath()+"/", xhttpSrv)
@@ -482,7 +684,7 @@ func startServerListeners(boot *serverBootstrap, srvRef *atomic.Pointer[Server])
 		onMailStream := func(st io.ReadWriteCloser) {
 			rec.Record(diag.Event{Carrier: "mail", Kind: "session_ok", Detail: map[string]any{"via": "mail", "provider": provTag}})
 			if err := helixReg.HandleCarrierLeg(st, "mail"); err != nil {
-				rec.Record(diag.Event{Level: "warn", Carrier: "mail", Kind: "session_err", Error: err.Error(), Detail: map[string]any{"via": "mail", "provider": provTag}})
+				rec.Record(diag.Event{Level: "warn", Carrier: "mail", Kind: "session_err", Error: diag.SanitizeError(err), Detail: map[string]any{"via": "mail", "provider": provTag}})
 			}
 		}
 		ms, merr := mail_carrier.StartServer(srvCtx, mcfg, onMailStream)
@@ -501,10 +703,14 @@ func startServerListeners(boot *serverBootstrap, srvRef *atomic.Pointer[Server])
 	mux.Handle("/", rootCoverHandler)
 
 	var ln *reality.Listener
+	var boundedHTTPSLn *connStateBoundedListener
+	// CO-04 & MEM-P1-1: Enforce MaxHeaderBytes (64 KiB), ReadHeaderTimeout (10s), and a bounded
+	// concurrent connection cap (2048), while keeping httpSrv.IdleTimeout=0 so x/net/http2 does NOT
+	// inherit a non-zero IdleTimeout that pins closed H2 serverConns in the timer heap (MEM-P1-1).
 	httpSrv := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       0,
+		MaxHeaderBytes:    64 << 10,
 		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
 			if ln != nil {
 				if uid, sec, ok := ln.LookupConnUser(c); ok {
@@ -514,8 +720,13 @@ func startServerListeners(boot *serverBootstrap, srvRef *atomic.Pointer[Server])
 			return ctx
 		},
 		ConnState: func(c net.Conn, cs http.ConnState) {
-			if (cs == http.StateClosed || cs == http.StateHijacked) && ln != nil {
-				ln.ForgetConnUser(c)
+			if cs == http.StateClosed || cs == http.StateHijacked {
+				if ln != nil {
+					ln.ForgetConnUser(c)
+				}
+				if boundedHTTPSLn != nil {
+					boundedHTTPSLn.Release(c)
+				}
 			}
 		},
 	}
@@ -581,19 +792,24 @@ func startServerListeners(boot *serverBootstrap, srvRef *atomic.Pointer[Server])
 						m.Workload = "probe"
 					}
 				})
-				// CO-10: Rate-limit unauthenticated probe event logging to prevent telemetry flooding.
-				if strings.HasPrefix(v.AuthMode, "fallback") && probeLimiter.Allow() {
-					telCol.RecordEvent(telemetry.DPIEvent{
-						Kind:    "vps_probe_fallback",
-						Carrier: "fallback",
-						SNI:     cleanSNI,
-						FlowID:  tap.FlowID(),
-						Detail: map[string]any{
-							"auth_mode": v.AuthMode,
-							"donor":     v.Donor,
-							"peer_hash": peerHash,
-						},
-					})
+				// CO-10: Rate-limit BOTH fallback FlowRecords and DPIEvents so unauthenticated probers
+				// cannot evict authentic VPN traces from the 128 MiB telemetry quota.
+				if strings.HasPrefix(v.AuthMode, "fallback") {
+					if probeLimiter.Allow() {
+						telCol.RecordEvent(telemetry.DPIEvent{
+							Kind:    "vps_probe_fallback",
+							Carrier: "fallback",
+							SNI:     cleanSNI,
+							FlowID:  tap.FlowID(),
+							Detail: map[string]any{
+								"auth_mode": v.AuthMode,
+								"donor":     v.Donor,
+								"peer_hash": peerHash,
+							},
+						})
+					} else {
+						tap.Suppress()
+					}
 				}
 			}
 		}
@@ -632,8 +848,13 @@ func startServerListeners(boot *serverBootstrap, srvRef *atomic.Pointer[Server])
 				if reality.IsSNIAllowedForUserKeyed(seedCopy, uid, ep, true, pool, reality.DefaultUserSNISubsetSize, sni) {
 					return true
 				}
-				// Allow offline CLI-generated keyed epoch-0 URIs for first connect before manifest sync.
-				if ep > 1 && reality.IsSNIAllowedForUserKeyed(seedCopy, uid, 0, false, pool, reality.DefaultUserSNISubsetSize, sni) {
+				// R2-NC-28: Bound Epoch-0 SNI fallback strictly to unsynced users within the grace window
+				// (or explicit ServerConfig.AllowEpoch0SNIFallback), rather than accepting Epoch-0 permanently.
+				allowEpoch0 := ep <= 1
+				if liveSrv := srvRef.Load(); liveSrv != nil {
+					allowEpoch0 = liveSrv.allowEpoch0SNIGrace(uid, ep)
+				}
+				if allowEpoch0 && ep > 1 && reality.IsSNIAllowedForUserKeyed(seedCopy, uid, 0, false, pool, reality.DefaultUserSNISubsetSize, sni) {
 					return true
 				}
 				return false
@@ -661,10 +882,11 @@ func startServerListeners(boot *serverBootstrap, srvRef *atomic.Pointer[Server])
 		OnDonorEvent:             onDonorEvFn,
 	})
 	if userStore != nil {
-		// CO-02 / XV-CP-02: Wire full cross-transport revocation cascade across Conflux, Reality, XHTTP, and UDP-Sidecar!
+		// CO-02 / XV-CP-02 / R2-NC-11: Wire full cross-transport revocation cascade — kick outer Reality TLS
+		// connections FIRST so any H2 zero-window blocked writers unblock before Conflux/XHTTP teardown!
 		userStore.OnRevoke(func(uid [8]byte) {
-			kConflux := helixReg.KickUser(uid)
 			kReality := ln.KickUserConns(uid)
+			kConflux := helixReg.KickUser(uid)
 			kXHTTP := xhttpSrv.KickUser(uid)
 			kUDP := 0
 			if liveSrv := srvRef.Load(); liveSrv != nil {
@@ -683,7 +905,7 @@ func startServerListeners(boot *serverBootstrap, srvRef *atomic.Pointer[Server])
 					"udp":     kUDP,
 				},
 			})
-			log.Printf("[Aether-Users] Revoked user %x -> kicked conflux=%d reality=%d xhttp=%d udp=%d", uid[:], kConflux, kReality, kXHTTP, kUDP)
+			log.Printf("[Aether-Users] Revoked user %x -> kicked reality=%d conflux=%d xhttp=%d udp=%d", uid[:], kReality, kConflux, kXHTTP, kUDP)
 		})
 	}
 	ln.SetDirectHandler(func(c net.Conn) {
@@ -703,10 +925,11 @@ func startServerListeners(boot *serverBootstrap, srvRef *atomic.Pointer[Server])
 		}
 		rec.Record(diag.Event{Carrier: "helix", Kind: "session_ok", Peer: c.RemoteAddr().String(), Detail: map[string]any{"via": via}})
 		if err := helixReg.HandleCarrierLeg(leg, via); err != nil {
-			rec.Record(diag.Event{Level: "warn", Carrier: "helix", Kind: "session_err", Error: err.Error(), Detail: map[string]any{"via": via}})
+			rec.Record(diag.Event{Level: "warn", Carrier: "helix", Kind: "session_err", Error: diag.SanitizeError(err), Detail: map[string]any{"via": via}})
 		}
 	})
-	go func() { _ = httpSrv.Serve(ln) }()
+	boundedHTTPSLn = newConnStateBoundedListener(ln, maxHTTPSConns)
+	go func() { _ = httpSrv.Serve(boundedHTTPSLn) }()
 
 	certPin := boot.certPin
 	pinHex := ln.CertPinSHA256()

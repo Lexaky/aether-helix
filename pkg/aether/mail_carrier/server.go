@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -56,12 +57,26 @@ type Server struct {
 	wg        sync.WaitGroup
 }
 
+const (
+	maxProcessedUIDsCap = 8192 // R2-NC-23: bound processedUIDs map even under prolonged gaps
+	maxSafeUIDLag       = 4096 // R2-NC-23: cap fastMinUID - safeMinUID lag
+	maxDeferredEarlyUID = 256  // R2-NC-24: cap deferred out-of-order Seq>=2 drafts awaiting Seq==1
+)
+
+var (
+	// R2-NC-23: Evict serverConns stuck behind an unresolved sequence gap so one conn cannot freeze safeMinUID!
+	maxReorderGapTimeout = 45 * time.Second
+	// R2-NC-24: Short grace window to retry early out-of-order Seq>=2 drafts before Seq==1 commits on IMAP shard!
+	earlySeqDeferGrace = 10 * time.Second
+)
+
 type serverConn struct {
 	srv      *Server
 	connID   [8]byte
 	rxQueue  *byteQueue
 	reorder  *seqReorder
 	txBuf    *txByteBuffer
+	pumpMu   sync.Mutex
 	finSent  atomic.Bool
 	wantFIN  atomic.Bool
 	lastAct  atomic.Int64
@@ -81,10 +96,33 @@ func newServerConn(srv *Server, connID [8]byte) *serverConn {
 	return sc
 }
 
+// pumpReorderToRxQueue drains staged in-order chunks from sc.reorder into sc.rxQueue incrementally
+// up to sc.rxQueue.Available() headroom without tripping errQueueFull on healthy bulk streams (R2-NC-24).
+func (sc *serverConn) pumpReorderToRxQueue() {
+	sc.pumpMu.Lock()
+	defer sc.pumpMu.Unlock()
+	if sc.closed.Load() {
+		return
+	}
+	avail := sc.rxQueue.Available()
+	if avail <= 0 {
+		return
+	}
+	chunks := sc.reorder.PopReadyFit(avail)
+	for _, ch := range chunks {
+		if err := sc.rxQueue.TryPush(ch); err != nil {
+			sc.closeLocalWithErr(true, errQueueFull)
+			return
+		}
+	}
+}
+
 func (sc *serverConn) Read(p []byte) (int, error) {
+	sc.pumpReorderToRxQueue()
 	n, err := sc.rxQueue.Read(p)
 	if n > 0 {
 		sc.lastAct.Store(time.Now().Unix())
+		sc.pumpReorderToRxQueue()
 	}
 	return n, err
 }
@@ -119,9 +157,17 @@ func (sc *serverConn) Close() error {
 }
 
 func (sc *serverConn) closeLocal(notifyPeer bool) {
+	sc.closeLocalWithErr(notifyPeer, io.EOF)
+}
+
+func (sc *serverConn) closeLocalWithErr(notifyPeer bool, readErr error) {
 	sc.closeOne.Do(func() {
+		if readErr == io.EOF {
+			// Drain any already-contiguous chunks before signaling clean EOF.
+			sc.pumpReorderToRxQueue()
+		}
 		sc.closed.Store(true)
-		sc.rxQueue.Close(io.EOF)
+		sc.rxQueue.Close(readErr)
 		sc.txBuf.Close()
 		sc.srv.removeConn(sc.connID)
 		if notifyPeer && sc.finSent.CompareAndSwap(false, true) {
@@ -379,6 +425,33 @@ func (s *Server) getOrCreateConn(connID [8]byte, allowCreate bool) (*serverConn,
 	return sc, true
 }
 
+func (s *Server) isConnTombstoned(connID [8]byte) bool {
+	s.mu.Lock()
+	_, tomb := s.closedConns[connID]
+	s.mu.Unlock()
+	return tomb
+}
+
+// evictStalledGappedConns closes any serverConn stuck behind an unresolved sequence gap longer
+// than maxReorderGapTimeout so a single gapped conn can never freeze safeMinUID or force a polling storm (R2-NC-23).
+func (s *Server) evictStalledGappedConns(now time.Time) int {
+	if maxReorderGapTimeout <= 0 {
+		return 0
+	}
+	var stalled []*serverConn
+	s.mu.Lock()
+	for _, sc := range s.conns {
+		if sc != nil && sc.reorder.GapAge(now) >= maxReorderGapTimeout {
+			stalled = append(stalled, sc)
+		}
+	}
+	s.mu.Unlock()
+	for _, sc := range stalled {
+		sc.closeLocalWithErr(true, errReorderGapTimeout)
+	}
+	return len(stalled)
+}
+
 func (s *Server) reorderGapState() (uint64, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -405,6 +478,7 @@ func (s *Server) rxLoop(initUIDValidity uint32) {
 	var fastMinUID imap.UID = 1
 	var safeMinUID imap.UID = 1
 	processedUIDs := make(map[imap.UID]struct{}, 64)
+	deferredEarly := make(map[imap.UID]time.Time)
 	var gapSince time.Time
 	var stuckGapKey uint64
 	var stuckGapSince time.Time
@@ -420,12 +494,31 @@ func (s *Server) rxLoop(initUIDValidity uint32) {
 	}
 
 	pruneProcessed := func(floor imap.UID) {
-		if len(processedUIDs) <= 256 {
-			return
+		if len(processedUIDs) > 256 {
+			for u := range processedUIDs {
+				if u < floor {
+					delete(processedUIDs, u)
+				}
+			}
 		}
-		for u := range processedUIDs {
-			if u < floor {
-				delete(processedUIDs, u)
+		// R2-NC-23: Hard ceiling on processedUIDs even if safeMinUID lags!
+		if len(processedUIDs) > maxProcessedUIDsCap {
+			var minKeep imap.UID
+			if fastMinUID > maxSafeUIDLag {
+				minKeep = fastMinUID - maxSafeUIDLag
+			}
+			for u := range processedUIDs {
+				if u < minKeep || len(processedUIDs) > maxProcessedUIDsCap {
+					delete(processedUIDs, u)
+				}
+			}
+		}
+		now := time.Now()
+		for u, ts := range deferredEarly {
+			if u < floor || now.Sub(ts) >= earlySeqDeferGrace {
+				delete(deferredEarly, u)
+				processedUIDs[u] = struct{}{}
+				s.enqueueDelete(u)
 			}
 		}
 	}
@@ -471,6 +564,7 @@ func (s *Server) rxLoop(initUIDValidity uint32) {
 				fastMinUID = 1
 				safeMinUID = 1
 				clear(processedUIDs)
+				clear(deferredEarly)
 				gapSince = time.Time{}
 				stuckGapKey = 0
 				stuckGapSince = time.Time{}
@@ -495,10 +589,12 @@ func (s *Server) rxLoop(initUIDValidity uint32) {
 		if sess.drainWake() {
 			wokeByExists = true
 		}
+		s.evictStalledGappedConns(time.Now())
 		_, hasGap := s.reorderGapState()
+		hasDeferredEarly := len(deferredEarly) > 0
 		fetchMin := fastMinUID
-		useDirect := !s.singleFolder && wokeByExists && !hasGap && safeMinUID == fastMinUID
-		if hasGap || (!useDirect && safeMinUID < fastMinUID) {
+		useDirect := !s.singleFolder && wokeByExists && !hasGap && !hasDeferredEarly && safeMinUID == fastMinUID
+		if hasGap || hasDeferredEarly || (!useDirect && safeMinUID < fastMinUID) {
 			fetchMin = safeMinUID
 			useDirect = false
 		}
@@ -507,25 +603,28 @@ func (s *Server) rxLoop(initUIDValidity uint32) {
 		wokeFromWait = false
 
 		minFetchedUID, maxSeenUID, gotCount, err := sess.fetchDraftsStream(s.ctx, fetchMin, subjFilter, useDirect, processedUIDs, func(d fetchedDraft) bool {
-			processedUIDs[d.UID] = struct{}{}
 			envRaw, ok := decodeDraftMIME(d.Body)
 			if !ok {
+				processedUIDs[d.UID] = struct{}{}
 				return true
 			}
 			env, derr := decodeEnvelope(s.rxKey, envRaw)
 			if derr != nil {
+				processedUIDs[d.UID] = struct{}{}
 				return true // Ignore unrelated drafts or forged/corrupted drafts
 			}
-			s.enqueueDelete(d.UID)
 			now := time.Now()
 			// TR-07: Enforce envelope timestamp freshness (±5m skew) to block cross-restart/stale replays!
 			if !isEnvelopeTimestampFresh(env.Timestamp, now, maxEnvelopeClockSkew) {
+				processedUIDs[d.UID] = struct{}{}
+				s.enqueueDelete(d.UID)
 				return true
 			}
-			s.DraftsRecv.Add(1)
-			lastActivity = now
-
 			if env.Flags&FlagFIN != 0 {
+				processedUIDs[d.UID] = struct{}{}
+				s.enqueueDelete(d.UID)
+				s.DraftsRecv.Add(1)
+				lastActivity = now
 				sc, _ := s.getOrCreateConn(env.ConnID, false)
 				if sc != nil {
 					sc.closeLocal(false)
@@ -533,29 +632,59 @@ func (s *Server) rxLoop(initUIDValidity uint32) {
 				return true
 			}
 
-			// TR-07: Reject non-Seq-1 creation of new serverConn so replayed/forged Seq>1 drafts
-			// cannot occupy MaxServerConns slots waiting indefinitely for Seq=1!
+			// TR-07 + R2-NC-24: Reject non-Seq-1 creation of new serverConn, while deferring early
+			// out-of-order Seq>=2 drafts (for non-tombstoned conns) across a short grace window instead
+			// of permanently deleting/dropping them before Seq=1 commits on distributed IMAP shards!
 			allowCreate := env.Seq == 1
 			sc, _ := s.getOrCreateConn(env.ConnID, allowCreate)
 			if sc == nil {
-				return true
-			}
-			sc.lastAct.Store(now.Unix())
-			ready, rerr := sc.reorder.Insert(env.Seq, env.Payload)
-			if rerr != nil {
-				sc.closeLocal(true)
-				return true
-			}
-			// TR-05: Non-blocking TryPush prevents one stalled connID from deadlocking Server.rxLoop!
-			for _, pay := range ready {
-				if perr := sc.rxQueue.TryPush(pay); perr != nil {
-					sc.closeLocal(true)
-					break
+				if env.Seq > 1 && !s.isConnTombstoned(env.ConnID) && !s.closed.Load() {
+					if firstSeen, exists := deferredEarly[d.UID]; exists {
+						if now.Sub(firstSeen) < earlySeqDeferGrace {
+							return true // Keep awaiting Seq==1
+						}
+						delete(deferredEarly, d.UID)
+					} else if len(deferredEarly) < maxDeferredEarlyUID {
+						deferredEarly[d.UID] = now
+						if d.UID < safeMinUID {
+							safeMinUID = d.UID
+						}
+						return true
+					}
 				}
+				processedUIDs[d.UID] = struct{}{}
+				s.enqueueDelete(d.UID)
+				return true
 			}
+
+			delete(deferredEarly, d.UID)
+			processedUIDs[d.UID] = struct{}{}
+			s.enqueueDelete(d.UID)
+			s.DraftsRecv.Add(1)
+			lastActivity = now
+
+			// R2-NC-23 + R2-NC-24: Only refresh sc.lastAct on novel Seq accepted by reorder, and
+			// incrementally drain staged ready chunks into rxQueue up to available headroom!
+			accepted, rerr := sc.reorder.InsertBuffered(env.Seq, env.Payload, now)
+			if rerr != nil {
+				sc.closeLocalWithErr(true, errQueueFull)
+				return true
+			}
+			if accepted {
+				sc.lastAct.Store(now.Unix())
+			}
+			sc.pumpReorderToRxQueue()
 			return true
 		})
 		if err != nil {
+			// R2-NC-17: Advance fastMinUID past any poisoned UID observed before aborting the socket!
+			if maxSeenUID >= fastMinUID && maxSeenUID > 0 {
+				if maxSeenUID < math.MaxUint32 {
+					fastMinUID = maxSeenUID + 1
+				} else {
+					fastMinUID = math.MaxUint32
+				}
+			}
 			s.dropRxSession(sess)
 			if s.ctx.Err() != nil {
 				return
@@ -568,6 +697,7 @@ func (s *Server) rxLoop(initUIDValidity uint32) {
 		}
 		backoff = 300 * time.Millisecond
 
+		s.evictStalledGappedConns(time.Now())
 		gapKeyNow, hasGapNow := s.reorderGapState()
 		if hasGapNow {
 			if gapKeyNow != stuckGapKey {
@@ -580,8 +710,13 @@ func (s *Server) rxLoop(initUIDValidity uint32) {
 		}
 		if maxSeenUID >= fastMinUID && maxSeenUID > 0 {
 			prevFast := fastMinUID
-			fastMinUID = maxSeenUID + 1
-			if !hasGapNow {
+			// R2-NC-16: Guard uint32 MaxUint32 wraparound on fastMinUID!
+			if maxSeenUID < math.MaxUint32 {
+				fastMinUID = maxSeenUID + 1
+			} else {
+				fastMinUID = math.MaxUint32
+			}
+			if !hasGapNow && len(deferredEarly) == 0 {
 				if minFetchedUID <= prevFast && int(maxSeenUID-prevFast+1) <= gotCount {
 					safeMinUID = fastMinUID
 					gapSince = time.Time{}
@@ -592,7 +727,11 @@ func (s *Server) rxLoop(initUIDValidity uint32) {
 				gapSince = time.Now()
 			}
 		}
-		if !hasGapNow && safeMinUID < fastMinUID {
+		// R2-NC-23: Cap fastMinUID - safeMinUID lag so safeMinUID can never stay frozen unboundedly.
+		if fastMinUID > maxSafeUIDLag && safeMinUID < fastMinUID-maxSafeUIDLag {
+			safeMinUID = fastMinUID - maxSafeUIDLag
+		}
+		if !hasGapNow && len(deferredEarly) == 0 && safeMinUID < fastMinUID {
 			if !gapSince.IsZero() && time.Since(gapSince) >= 8*time.Second {
 				safeMinUID = fastMinUID
 				gapSince = time.Time{}
@@ -927,6 +1066,7 @@ func (s *Server) gcLoop() {
 			for _, sc := range expired {
 				sc.closeLocal(true)
 			}
+			s.evictStalledGappedConns(now)
 		}
 	}
 }

@@ -322,6 +322,10 @@ func (s *Session) removeDatagramFlow(flowID uint32, expected *DatagramFlow) {
 
 func (s *Session) nextDatagramSeq(flowID uint32) uint32 {
 	s.dgramMu.Lock()
+	if s.IsClosed() || s.dgramTxSeq == nil {
+		s.dgramMu.Unlock()
+		return 0
+	}
 	if len(s.dgramTxSeq) >= maxDatagramFlows*2 {
 		// Bound map for stateless SendDatagram callers without registered DatagramFlow.
 		if _, exists := s.dgramTxSeq[flowID]; !exists {
@@ -384,7 +388,10 @@ func (s *Session) SendDatagram(flowID uint32, payload []byte, dupSmall bool) err
 		return fmt.Errorf("conflux datagram payload %d exceeds max %d", len(payload), maxMuxPayload)
 	}
 	dseq := s.nextDatagramSeq(flowID)
-	if fp := s.dgramFastPath.Load(); fp != nil && (*fp)(flowID, dseq, payload) {
+	if dseq == 0 {
+		return io.ErrClosedPipe
+	}
+	if fp := s.dgramFastPath.Load(); fp != nil && fp.fn != nil && fp.fn(flowID, dseq, payload) {
 		s.DatagramsSent.Add(1)
 		s.lastUserTrafficNs.Store(time.Now().UnixNano())
 		return nil
@@ -467,6 +474,10 @@ func (s *Session) isDuplicateDatagram(flowID uint32, dseq uint32, payload []byte
 	}
 
 	s.dgramMu.Lock()
+	if s.IsClosed() || s.dgramDedup == nil {
+		s.dgramMu.Unlock()
+		return true
+	}
 	ring, ok := s.dgramDedup[flowID]
 	if !ok {
 		if len(s.dgramDedup) >= maxDatagramDedup {

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -137,20 +138,75 @@ func createPrivateTempFile(dir, prefix string) (*os.File, error) {
 	return nil, fmt.Errorf("createPrivateTempFile: exhausted unique names in %s", dir)
 }
 
-// ensurePrivateDir creates dir if absent and applies an owner-only+SYSTEM PROTECTED_DACL
-// when it is a dedicated Aether state directory (CL-05).
+// isUnsafeToLockDir prevents applying a restrictive PROTECTED_DACL to system/root directories
+// if a user passes e.g. -config C:\aether-config.json or %USERPROFILE%\aether-config.json.
+func isUnsafeToLockDir(dir string) bool {
+	clean := filepath.Clean(dir)
+	vol := filepath.VolumeName(clean)
+	if clean == vol+`\` || clean == vol || clean == `\` || clean == "." {
+		return true
+	}
+	for _, envKey := range []string{
+		"SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)",
+		"USERPROFILE", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP", "PUBLIC",
+	} {
+		if v := strings.TrimSpace(os.Getenv(envKey)); v != "" {
+			if strings.EqualFold(filepath.Clean(v), clean) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isOwnedByCurrentUserOrSystem verifies that path's NTFS owner SID matches the current process
+// user SID, current process default owner SID (for elevated admin tokens), or LocalSystem (R2-CO-08).
+func isOwnedByCurrentUserOrSystem(path string) bool {
+	sd, err := windows.GetNamedSecurityInfo(
+		path,
+		windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION,
+	)
+	if err != nil {
+		return false
+	}
+	ownerSID, _, err := sd.Owner()
+	if err != nil || ownerSID == nil {
+		return false
+	}
+	tok := windows.GetCurrentProcessToken()
+	if tokUser, err := tok.GetTokenUser(); err == nil && tokUser != nil && tokUser.User.Sid != nil {
+		if windows.EqualSid(ownerSID, tokUser.User.Sid) {
+			return true
+		}
+	}
+	var needed uint32
+	_ = windows.GetTokenInformation(tok, windows.TokenOwner, nil, 0, &needed)
+	if needed >= uint32(unsafe.Sizeof((*windows.SID)(nil))) {
+		buf := make([]byte, needed)
+		if err := windows.GetTokenInformation(tok, windows.TokenOwner, &buf[0], needed, &needed); err == nil {
+			ownerPtr := *(**windows.SID)(unsafe.Pointer(&buf[0]))
+			if ownerPtr != nil && windows.EqualSid(ownerSID, ownerPtr) {
+				return true
+			}
+		}
+	}
+	if sysSID, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid); err == nil && windows.EqualSid(ownerSID, sysSID) {
+		return true
+	}
+	return false
+}
+
+// ensurePrivateDir creates dir if absent and always applies an owner-only+SYSTEM PROTECTED_DACL
+// (even on pre-existing Aether/portable directories, skipping only OS/root directories) (CL-05 / R2-CO-08).
 func ensurePrivateDir(dir string) error {
 	if dir == "" || dir == "." {
 		return nil
 	}
-	existed := false
-	if st, err := os.Stat(dir); err == nil && st.IsDir() {
-		existed = true
-	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	if !existed {
+	if !isUnsafeToLockDir(dir) {
 		_ = setOwnerOnlyACL(dir)
 	}
 	return nil

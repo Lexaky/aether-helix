@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -25,7 +26,60 @@ import (
 	"proto-lab/pkg/aether/netutil"
 )
 
-const maxFetchBatchUIDs = 48
+const (
+	maxFetchBatchUIDs        = 48
+	maxSearchUIDScan         = 8192
+	maxListMailboxes         = 1024
+	defaultIMAPCmdReadBudget = 8 << 20
+	listIMAPReadBudget       = 2 << 20
+	searchIMAPReadBudget     = 2 << 20
+	fetchPerMsgReadBudget    = int64(maxMIMECodedBytes) + (512 << 10)
+)
+
+var errIMAPReadBudgetExceeded = errors.New("mail_carrier: imap response read budget exceeded")
+
+// budgetedConn wraps an underlying IMAP net.Conn with a strict per-command/per-message
+// read byte budget so a hostile server sending multi-hundred-MiB quoted BODY[] strings,
+// LIST floods, or oversized untagged lines cannot OOM go-imap's parser (R2-NC-18).
+type budgetedConn struct {
+	net.Conn
+	remaining atomic.Int64
+	exceeded  atomic.Bool
+}
+
+func newBudgetedConn(c net.Conn, limit int64) *budgetedConn {
+	bc := &budgetedConn{Conn: c}
+	bc.remaining.Store(limit)
+	return bc
+}
+
+func (b *budgetedConn) ResetBudget(limit int64) {
+	if b == nil {
+		return
+	}
+	b.remaining.Store(limit)
+}
+
+func (b *budgetedConn) Exceeded() bool {
+	return b != nil && b.exceeded.Load()
+}
+
+func (b *budgetedConn) Read(p []byte) (int, error) {
+	rem := b.remaining.Load()
+	if rem <= 0 {
+		b.exceeded.Store(true)
+		_ = b.Conn.Close()
+		return 0, errIMAPReadBudgetExceeded
+	}
+	if int64(len(p)) > rem {
+		p = p[:rem]
+	}
+	n, err := b.Conn.Read(p)
+	if n > 0 {
+		b.remaining.Add(-int64(n))
+	}
+	return n, err
+}
 
 // runDeleteJanitor decouples UID STORE \Deleted + UID EXPUNGE onto a separate lazily-connected
 // IMAP session so rxSess NEVER executes UID EXPUNGE on the selected receive mailbox.
@@ -107,9 +161,12 @@ func runDeleteJanitor(ctx context.Context, cfg Config, folder string, delCh <-ch
 			// address UIDs appended after its last SELECT/NOOP — UID STORE/EXPUNGE returns OK
 			// while deleting 0 messages! Sync the mailbox snapshot via NOOP before deleting.
 			if reused {
+				// R2-NC-25: Capture curSess by value so context.AfterFunc never races with closeSess().
+				curSess := sess
+				curSess.resetReadBudget(defaultIMAPCmdReadBudget)
 				nctx, ncancel := context.WithTimeout(fctx, 8*time.Second)
-				stopN := context.AfterFunc(nctx, func() { _ = sess.Close() })
-				nerr := sess.client.Noop().Wait()
+				stopN := context.AfterFunc(nctx, func() { _ = curSess.Close() })
+				nerr := curSess.client.Noop().Wait()
 				stopN()
 				ncancel()
 				if nerr != nil {
@@ -203,6 +260,8 @@ type fetchedDraft struct {
 
 type imapSession struct {
 	cfg         Config
+	rawConn     net.Conn
+	budget      *budgetedConn
 	client      *imapclient.Client
 	caps        imap.CapSet
 	wakeCh      chan struct{}
@@ -210,6 +269,35 @@ type imapSession struct {
 
 	mu     sync.Mutex
 	closed bool
+}
+
+func (s *imapSession) resetReadBudget(limit int64) {
+	if s != nil && s.budget != nil {
+		s.budget.ResetBudget(limit)
+	}
+}
+
+// abortRawConn immediately closes the underlying TCP/TLS socket without waiting for
+// go-imap/v2's background reader goroutine (R2-NC-17). Callers holding an open streaming
+// command (FetchCommand/ListCommand) MUST call abortRawConn() -> cmd.Close() -> s.Close()
+// so go-imap's literal/item channel handoff unblocks immediately without deadlocking!
+func (s *imapSession) abortRawConn() {
+	if s == nil {
+		return
+	}
+	if s.rawConn != nil {
+		_ = s.rawConn.Close()
+	}
+}
+
+// hardClose immediately severs the underlying socket (unblocking any I/O wait) and
+// asynchronously closes the IMAP client if called from a context.AfterFunc timer callback.
+func (s *imapSession) hardClose() {
+	if s == nil {
+		return
+	}
+	s.abortRawConn()
+	go func() { _ = s.Close() }()
 }
 
 // dialRawConn establishes the underlying TCP (or proxy-tunneled) + TLS connection to the IMAP server.
@@ -292,15 +380,9 @@ func redactURLString(raw string) string {
 		prefix = raw[:schemeEnd+3]
 		rest = raw[schemeEnd+3:]
 	}
-	slashIdx := strings.IndexByte(rest, '/')
-	authority := rest
-	suffix := ""
-	if slashIdx >= 0 {
-		authority = rest[:slashIdx]
-		suffix = rest[slashIdx:]
-	}
-	if atIdx := strings.LastIndexByte(authority, '@'); atIdx >= 0 {
-		return prefix + "[REDACTED]@" + authority[atIdx+1:] + suffix
+	// R2-NC-25: Locate '@' BEFORE splitting on '/' so passwords containing '/' are fully redacted!
+	if atIdx := strings.LastIndexByte(rest, '@'); atIdx >= 0 {
+		return prefix + "[REDACTED]@" + rest[atIdx+1:]
 	}
 	return raw
 }
@@ -463,9 +545,12 @@ func connectIMAPSessionOnce(ctx context.Context, cfg Config) (*imapSession, erro
 		return nil, err
 	}
 
+	bConn := newBudgetedConn(rawConn, defaultIMAPCmdReadBudget)
 	sess := &imapSession{
-		cfg:    cfg,
-		wakeCh: make(chan struct{}, 1),
+		cfg:     cfg,
+		rawConn: rawConn,
+		budget:  bConn,
+		wakeCh:  make(chan struct{}, 1),
 	}
 	opts := &imapclient.Options{
 		UnilateralDataHandler: &imapclient.UnilateralDataHandler{
@@ -480,9 +565,9 @@ func connectIMAPSessionOnce(ctx context.Context, cfg Config) (*imapSession, erro
 			},
 		},
 	}
-	cli := imapclient.New(rawConn, opts)
+	cli := imapclient.New(bConn, opts)
 	sess.client = cli
-	stopCancel := context.AfterFunc(dctx, func() { _ = cli.Close() })
+	stopCancel := context.AfterFunc(dctx, func() { sess.hardClose() })
 	defer stopCancel()
 
 	if err := cli.WaitGreeting(); err != nil {
@@ -523,11 +608,40 @@ func (s *imapSession) Close() error {
 	}
 	s.closed = true
 	cli := s.client
+	raw := s.rawConn
 	s.mu.Unlock()
+	if raw != nil {
+		_ = raw.Close()
+	}
 	if cli != nil {
 		return cli.Close()
 	}
 	return nil
+}
+
+// listMailboxesBounded streams LIST responses incrementally with a strict entry cap and
+// wire read budget instead of unbounded List().Collect() (R2-NC-18).
+func (s *imapSession) listMailboxesBounded(ref, pattern string, maxItems int) ([]*imap.ListData, error) {
+	s.resetReadBudget(listIMAPReadBudget)
+	cmd := s.client.List(ref, pattern, nil)
+	var out []*imap.ListData
+	for {
+		mb := cmd.Next()
+		if mb == nil {
+			break
+		}
+		if len(out) >= maxItems {
+			s.abortRawConn()
+			_ = cmd.Close()
+			_ = s.Close()
+			return nil, fmt.Errorf("imap LIST exceeded limit %d mailboxes", maxItems)
+		}
+		out = append(out, mb)
+	}
+	if err := cmd.Close(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // resolveFolders discovers or creates the TX and RX folders.
@@ -536,10 +650,10 @@ func (s *imapSession) Close() error {
 func (s *imapSession) resolveFolders(ctx context.Context, isServer bool) (txFolder, rxFolder string, singleFolder bool, err error) {
 	rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	stop := context.AfterFunc(rctx, func() { _ = s.Close() })
+	stop := context.AfterFunc(rctx, func() { s.hardClose() })
 	defer stop()
 
-	mboxes, err := s.client.List("", "*", nil).Collect()
+	mboxes, err := s.listMailboxesBounded("", "*", maxListMailboxes)
 	if err != nil {
 		return "", "", false, fmt.Errorf("imap LIST: %w", err)
 	}
@@ -591,7 +705,7 @@ func (s *imapSession) resolveFolders(ctx context.Context, isServer bool) (txFold
 			return name, true
 		}
 		// Re-check LIST in case peer created it concurrently.
-		if mbs2, lerr := s.client.List("", name, nil).Collect(); lerr == nil && len(mbs2) > 0 {
+		if mbs2, lerr := s.listMailboxesBounded("", name, 16); lerr == nil && len(mbs2) > 0 {
 			return mbs2[0].Mailbox, true
 		}
 		return "", false
@@ -609,9 +723,10 @@ func (s *imapSession) resolveFolders(ctx context.Context, isServer bool) (txFold
 }
 
 func (s *imapSession) selectMailbox(ctx context.Context, mailbox string) (*imap.SelectData, error) {
+	s.resetReadBudget(defaultIMAPCmdReadBudget)
 	sctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
-	stop := context.AfterFunc(sctx, func() { _ = s.Close() })
+	stop := context.AfterFunc(sctx, func() { s.hardClose() })
 	defer stop()
 	data, err := s.client.Select(mailbox, nil).Wait()
 	if err != nil {
@@ -633,9 +748,10 @@ func (s *imapSession) drainWake() bool {
 }
 
 func (s *imapSession) appendDraft(ctx context.Context, mailbox string, mimeBody []byte, markDraft bool) (imap.UID, error) {
+	s.resetReadBudget(defaultIMAPCmdReadBudget)
 	actx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	stop := context.AfterFunc(actx, func() { _ = s.Close() })
+	stop := context.AfterFunc(actx, func() { s.hardClose() })
 	defer stop()
 
 	opts := &imap.AppendOptions{
@@ -671,6 +787,80 @@ func hasDeletedFlag(flags []imap.Flag) bool {
 	return false
 }
 
+// extractBoundedSearchUIDs safely expands a UID SEARCH NumSet without ever invoking
+// go-imap/v2's panicking/unbounded SearchData.AllUIDs() (R2-NC-16).
+// It rejects wildcard/zero bounds, reversed ranges (Stop < Start), guards uint32 wraparound
+// at math.MaxUint32, and caps both total scanned UIDs and output count.
+func extractBoundedSearchUIDs(all imap.NumSet, minUID imap.UID, skipUIDs map[imap.UID]struct{}, capCount int) []imap.UID {
+	if all == nil || capCount <= 0 {
+		return nil
+	}
+	var ranges []imap.UIDRange
+	switch v := all.(type) {
+	case imap.UIDSet:
+		ranges = v
+	case *imap.UIDSet:
+		if v != nil {
+			ranges = *v
+		}
+	default:
+		return nil
+	}
+	if len(ranges) == 0 {
+		return nil
+	}
+	valid := make([]imap.UIDRange, 0, len(ranges))
+	for _, r := range ranges {
+		if r.Start == 0 || r.Stop == 0 || r.Stop < r.Start {
+			continue
+		}
+		start := r.Start
+		if start < minUID {
+			start = minUID
+		}
+		if start > r.Stop {
+			continue
+		}
+		valid = append(valid, imap.UIDRange{Start: start, Stop: r.Stop})
+	}
+	if len(valid) == 0 {
+		return nil
+	}
+	sort.Slice(valid, func(i, j int) bool {
+		if valid[i].Start != valid[j].Start {
+			return valid[i].Start < valid[j].Start
+		}
+		return valid[i].Stop < valid[j].Stop
+	})
+	merged := valid[:0]
+	for _, r := range valid {
+		if len(merged) == 0 || uint64(r.Start) > uint64(merged[len(merged)-1].Stop)+1 {
+			merged = append(merged, r)
+		} else if r.Stop > merged[len(merged)-1].Stop {
+			merged[len(merged)-1].Stop = r.Stop
+		}
+	}
+	if capCount > maxSearchUIDScan {
+		capCount = maxSearchUIDScan
+	}
+	out := make([]imap.UID, 0, capCount)
+	scanned := 0
+	for _, r := range merged {
+		for u := uint64(r.Start); u <= uint64(r.Stop); u++ {
+			if scanned >= maxSearchUIDScan || len(out) >= capCount {
+				return out
+			}
+			scanned++
+			uid := imap.UID(u)
+			if _, seen := skipUIDs[uid]; seen {
+				continue
+			}
+			out = append(out, uid)
+		}
+	}
+	return out
+}
+
 // fetchDraftsStream streams unread drafts (UID >= minUID, excluding any UID in skipUIDs)
 // directly from the IMAP socket to onDraft as each message completes, eliminating Collect()
 // batch latency and reducing peak RAM.
@@ -687,7 +877,7 @@ func (s *imapSession) fetchDraftsStream(
 ) (minFetchedUID imap.UID, maxSeenUID imap.UID, count int, err error) {
 	fctx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
-	stop := context.AfterFunc(fctx, func() { _ = s.Close() })
+	stop := context.AfterFunc(fctx, func() { s.hardClose() })
 	defer stop()
 
 	bodySec := &imap.FetchItemBodySection{
@@ -703,18 +893,24 @@ func (s *imapSession) fetchDraftsStream(
 	streamSet := func(uidSet imap.UIDSet) (imap.UID, imap.UID, int, error) {
 		var localMin, localMax imap.UID
 		var localCount int
+		s.resetReadBudget(fetchPerMsgReadBudget)
 		fetchCmd := s.client.Fetch(uidSet, fetchOpts)
 		for {
+			s.resetReadBudget(fetchPerMsgReadBudget)
 			msgData := fetchCmd.Next()
 			if msgData == nil {
 				break
 			}
-			// TR-06: Stream items with msgData.Next() + io.LimitReader instead of unbounded msgData.Collect(),
-			// so a hostile IMAP server ignoring Partial cannot OOM the process.
+			// TR-06 + R2-NC-17: Stream items with msgData.Next() + io.LimitReader instead of unbounded
+			// msgData.Collect(). If a compliant server honors Partial and returns maxMIMECodedBytes+1
+			// bytes for a legitimate >4 MiB draft, drain & skip that UID cleanly (no poison-pill loop!).
+			// If a hostile server ignores Partial and advertises >maxMIMECodedBytes+1, hardClose the
+			// socket BEFORE fetchCmd.Close() so go-imap never drains multi-GiB literals.
 			var (
-				uid     imap.UID
-				flags   []imap.Flag
-				rawBody []byte
+				uid      imap.UID
+				flags    []imap.Flag
+				rawBody  []byte
+				oversize bool
 			)
 			for {
 				item := msgData.Next()
@@ -730,22 +926,62 @@ func (s *imapSession) fetchDraftsStream(
 					if it.Literal == nil {
 						continue
 					}
-					if it.Literal.Size() > int64(maxMIMECodedBytes) {
+					litSize := it.Literal.Size()
+					if litSize > int64(maxMIMECodedBytes)+1 {
+						if uid >= minUID && uid > 0 {
+							if skipUIDs != nil {
+								skipUIDs[uid] = struct{}{}
+							}
+							if localMin == 0 || uid < localMin {
+								localMin = uid
+							}
+							if uid > localMax {
+								localMax = uid
+							}
+						}
+						s.abortRawConn()
 						_ = fetchCmd.Close()
 						_ = s.Close()
-						return localMin, localMax, localCount, fmt.Errorf("imap UID FETCH body literal %d exceeds limit %d", it.Literal.Size(), maxMIMECodedBytes)
+						return localMin, localMax, localCount, fmt.Errorf("imap UID FETCH body literal %d exceeds limit %d", litSize, maxMIMECodedBytes)
+					}
+					if litSize == int64(maxMIMECodedBytes)+1 {
+						// Compliant server honored Partial<0.max+1> on an oversized (>4 MiB) draft:
+						// discard the bounded prefix without heap allocation and mark this UID skipped.
+						if _, derr := io.CopyN(io.Discard, it.Literal, litSize); derr != nil {
+							s.abortRawConn()
+							_ = fetchCmd.Close()
+							_ = s.Close()
+							return localMin, localMax, localCount, fmt.Errorf("imap UID FETCH oversize discard: %w", derr)
+						}
+						oversize = true
+						rawBody = nil
+						continue
 					}
 					data, rerr := io.ReadAll(io.LimitReader(it.Literal, int64(maxMIMECodedBytes)+1))
 					if rerr != nil {
+						s.abortRawConn()
 						_ = fetchCmd.Close()
+						_ = s.Close()
 						return localMin, localMax, localCount, fmt.Errorf("imap UID FETCH body read: %w", rerr)
 					}
 					if len(data) > maxMIMECodedBytes {
+						if uid >= minUID && uid > 0 {
+							if skipUIDs != nil {
+								skipUIDs[uid] = struct{}{}
+							}
+							if localMin == 0 || uid < localMin {
+								localMin = uid
+							}
+							if uid > localMax {
+								localMax = uid
+							}
+						}
+						s.abortRawConn()
 						_ = fetchCmd.Close()
 						_ = s.Close()
 						return localMin, localMax, localCount, fmt.Errorf("imap UID FETCH body exceeds limit %d", maxMIMECodedBytes)
 					}
-					if len(rawBody) == 0 || it.MatchCommand(bodySec) {
+					if !oversize && (len(rawBody) == 0 || it.MatchCommand(bodySec)) {
 						rawBody = data
 					}
 				}
@@ -762,11 +998,19 @@ func (s *imapSession) fetchDraftsStream(
 			if uid > localMax {
 				localMax = uid
 			}
+			if oversize {
+				// R2-NC-17: Record oversized draft UID as skipped so we never re-fetch it in a loop!
+				if skipUIDs != nil {
+					skipUIDs[uid] = struct{}{}
+				}
+				continue
+			}
 			if len(rawBody) == 0 {
 				continue
 			}
 			localCount++
 			if onDraft != nil && !onDraft(fetchedDraft{UID: uid, Body: rawBody}) {
+				s.resetReadBudget(fetchPerMsgReadBudget)
 				_ = fetchCmd.Close()
 				return localMin, localMax, localCount, nil
 			}
@@ -778,20 +1022,22 @@ func (s *imapSession) fetchDraftsStream(
 	}
 
 	// Fast path: dedicated folder after * EXISTS with no open UID gap -> zero UID SEARCH RTT!
-	// TR-06: Cap directRange to maxFetchBatchUIDs=48 so a mailbox burst never triggers an unbounded FETCH.
+	// TR-06 + R2-NC-16: Cap directRange to maxFetchBatchUIDs=48 with uint32 MaxUint32 wraparound guard.
 	if directRange && subjectFilter == "" {
 		var uidRange imap.UIDSet
 		startUID := minUID
 		if startUID == 0 {
 			startUID = 1
 		}
-		endUID := startUID + imap.UID(maxFetchBatchUIDs) - 1
-		if endUID < startUID {
-			endUID = 0
+		var endUID imap.UID
+		if uint64(startUID)+uint64(maxFetchBatchUIDs)-1 > uint64(math.MaxUint32) {
+			endUID = imap.UID(math.MaxUint32)
+		} else {
+			endUID = startUID + imap.UID(maxFetchBatchUIDs) - 1
 		}
 		uidRange.AddRange(startUID, endUID)
 		lmin, lmax, lc, derr := streamSet(uidRange)
-		if derr == nil && lc > 0 {
+		if derr == nil && (lc > 0 || lmax > 0) {
 			return lmin, lmax, lc, nil
 		}
 		if derr != nil {
@@ -817,30 +1063,18 @@ func (s *imapSession) fetchDraftsStream(
 		}
 	}
 
+	s.resetReadBudget(searchIMAPReadBudget)
 	searchData, err := s.client.UIDSearch(criteria, nil).Wait()
 	if err != nil {
 		return 0, 0, 0, fmt.Errorf("imap UID SEARCH: %w", err)
 	}
-	rawUIDs := searchData.AllUIDs()
-	if len(rawUIDs) == 0 {
+	if searchData == nil {
 		return 0, 0, 0, nil
 	}
-	// RFC 3501 caveat: UID SEARCH minUID:* always returns the highest UID in mailbox even if < minUID!
-	// Also exclude already-processed UIDs so out-of-order UID gap rescans NEVER re-download bodies!
-	filtered := make([]imap.UID, 0, len(rawUIDs))
-	for _, u := range rawUIDs {
-		if u >= minUID {
-			if _, seen := skipUIDs[u]; !seen {
-				filtered = append(filtered, u)
-			}
-		}
-	}
+	// R2-NC-16: NEVER call searchData.AllUIDs(); expand bounded valid ranges directly!
+	filtered := extractBoundedSearchUIDs(searchData.All, minUID, skipUIDs, maxFetchBatchUIDs)
 	if len(filtered) == 0 {
 		return 0, 0, 0, nil
-	}
-	sort.Slice(filtered, func(i, j int) bool { return filtered[i] < filtered[j] })
-	if len(filtered) > maxFetchBatchUIDs {
-		filtered = filtered[:maxFetchBatchUIDs]
 	}
 	return streamSet(imap.UIDSetNum(filtered...))
 }
@@ -862,9 +1096,10 @@ func (s *imapSession) deleteDrafts(ctx context.Context, uids []imap.UID) error {
 	if len(uids) == 0 {
 		return nil
 	}
+	s.resetReadBudget(defaultIMAPCmdReadBudget)
 	dctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	stop := context.AfterFunc(dctx, func() { _ = s.Close() })
+	stop := context.AfterFunc(dctx, func() { s.hardClose() })
 	defer stop()
 
 	uidSet := imap.UIDSetNum(uids...)
@@ -922,8 +1157,9 @@ func (s *imapSession) waitForActivity(ctx context.Context, activeMode bool, maxW
 				return false, ctx.Err()
 			}
 			prevExists := s.existsCount.Load()
+			s.resetReadBudget(defaultIMAPCmdReadBudget)
 			nctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			stop := context.AfterFunc(nctx, func() { _ = s.Close() })
+			stop := context.AfterFunc(nctx, func() { s.hardClose() })
 			nerr := s.client.Noop().Wait()
 			stop()
 			cancel()
@@ -963,8 +1199,9 @@ func (s *imapSession) waitForActivity(ctx context.Context, activeMode bool, maxW
 
 	// Strictly bound IDLE startup (+ idling continuation) so a half-open / dropped TCP flow
 	// NEVER blocks rxLoop waiting 2+ minutes for OS TCP retransmission timeout!
+	s.resetReadBudget(defaultIMAPCmdReadBudget)
 	startCtx, startCancel := context.WithTimeout(ctx, 8*time.Second)
-	stopStart := context.AfterFunc(startCtx, func() { _ = s.Close() })
+	stopStart := context.AfterFunc(startCtx, func() { s.hardClose() })
 	idleCmd, err := s.client.Idle()
 	stopStart()
 	startCancel()
@@ -1012,33 +1249,32 @@ func (s *imapSession) waitForActivity(ctx context.Context, activeMode bool, maxW
 }
 
 // cleanupStaleDrafts deletes expired tunnel drafts (verified via BLAKE3 MAC) left over from prior runs.
+// R2-NC-18: Streams drafts one-by-one via fetchDraftsStream instead of buffering 48x4 MiB = 192 MiB.
 func (s *imapSession) cleanupStaleDrafts(ctx context.Context, subjectFilter string, macKey [32]byte, maxAge time.Duration) int {
 	if maxAge <= 0 {
 		return 0
 	}
-	drafts, err := s.fetchDrafts(ctx, 1, subjectFilter)
-	if err != nil || len(drafts) == 0 {
-		return 0
-	}
 	cutoff := time.Now().Add(-maxAge).Unix()
 	var stale []imap.UID
-	for _, d := range drafts {
+	_, _, _, err := s.fetchDraftsStream(ctx, 1, subjectFilter, false, nil, func(d fetchedDraft) bool {
 		envRaw, ok := decodeDraftMIME(d.Body)
 		if !ok {
-			continue
+			return true
 		}
-		env, err := decodeEnvelope(macKey, envRaw)
-		if err != nil {
-			continue // Never touch drafts that fail our PSK MAC!
+		env, derr := decodeEnvelope(macKey, envRaw)
+		if derr != nil {
+			return true // Never touch drafts that fail our PSK MAC!
 		}
 		if env.Timestamp > 0 && env.Timestamp < cutoff {
 			stale = append(stale, d.UID)
 		}
+		return true
+	})
+	if err != nil || len(stale) == 0 {
+		return 0
 	}
-	if len(stale) > 0 {
-		if err := s.deleteDrafts(ctx, stale); err == nil {
-			return len(stale)
-		}
+	if err := s.deleteDrafts(ctx, stale); err == nil {
+		return len(stale)
 	}
 	return 0
 }

@@ -180,11 +180,13 @@ type ClientEngine struct {
 	probeCancels         map[int]context.CancelFunc
 	logMu                sync.Mutex
 	logs                 []string
-	Diag                 *diag.Recorder
-	telemetryMu          sync.Mutex
-	Telemetry            *telemetry.Collector
-	benignSampler        *telemetry.BenignSampler
-	disableBenignSampler atomic.Bool
+	Diag                       *diag.Recorder
+	telemetryMu                sync.Mutex
+	Telemetry                  *telemetry.Collector
+	benignSampler              *telemetry.BenignSampler
+	EnableActiveBenignSampling bool        // CO-09: Explicit opt-in for active open-world HTTPS sampling (default false)
+	enableBenignSampler        atomic.Bool // CO-09: Thread-safe runtime opt-in toggle
+	disableBenignSampler       atomic.Bool
 }
 
 func NewClientEngine() *ClientEngine {
@@ -407,6 +409,13 @@ func (e *ClientEngine) SetTelemetryDir(dir, hostRole string, lowMem, groupReadab
 // DisableBenignSampler disables periodic public open-world HTTPS sampling (useful in isolated tests).
 func (e *ClientEngine) DisableBenignSampler(disable bool) {
 	e.disableBenignSampler.Store(disable)
+}
+
+// SetEnableActiveBenignSampling explicitly opts in or out of active open-world HTTPS sampling (CO-09).
+// Active benign sampling is OFF by default so enabling telemetry logging never initiates unrequested
+// outbound probes to third-party domains.
+func (e *ClientEngine) SetEnableActiveBenignSampling(enable bool) {
+	e.enableBenignSampler.Store(enable)
 }
 
 func (e *ClientEngine) getTelemetry() *telemetry.Collector {
@@ -656,6 +665,10 @@ func (e *ClientEngine) Start(cfg Config) error {
 
 	cfg.StealthProfile = NormalizeStealthProfile(cfg.StealthProfile)
 	cfg.DesyncMode = NormalizeDesyncMode(cfg.DesyncMode)
+	// R2-NC-31: Reject out-of-range ports on top-level Config and Endpoints[] before startup.
+	if err := validateConfigPorts(cfg); err != nil {
+		return err
+	}
 	if cfg.TCPPort == 0 {
 		cfg.TCPPort = DefaultTCPPort
 	}
@@ -827,7 +840,7 @@ func (e *ClientEngine) Start(cfg Config) error {
 		}
 		if err != nil {
 			ev.Level = "warn"
-			ev.Error = err.Error()
+			ev.Error = diag.SanitizeError(err)
 		} else if rx == 0 && tx > 0 {
 			ev.Level = "warn"
 			ev.Error = "zero_rx_bytes"
@@ -852,8 +865,10 @@ func (e *ClientEngine) Start(cfg Config) error {
 		if col.HostRole() == "pc" {
 			col.SetNetType(telemetry.DetectLocalNetType())
 		}
-		// CO-09: Gate BenignSampler strictly OFF under StrictMode (in addition to loopback/Mail/explicit disable).
-		if col.Dir() != "" && !cfg.StrictMode && !isLoopbackTestHost(cfg.ServerHost) && cfg.Carrier != CarrierMail && !e.disableBenignSampler.Load() {
+		// CO-09: Require explicit opt-in (EnableActiveBenignSampling / SetEnableActiveBenignSampling)
+		// in addition to gating OFF under StrictMode / loopback / CarrierMail / explicit disable.
+		if (e.EnableActiveBenignSampling || e.enableBenignSampler.Load()) &&
+			col.Dir() != "" && !cfg.StrictMode && !isLoopbackTestHost(cfg.ServerHost) && cfg.Carrier != CarrierMail && !e.disableBenignSampler.Load() {
 			osProf := reality.OSProfileAuto
 			if col.HostRole() == "android" {
 				osProf = reality.OSProfileAndroid

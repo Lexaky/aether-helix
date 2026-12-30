@@ -54,8 +54,24 @@ func GenerateDiagNonce() (string, error) {
 	return hex.EncodeToString(buf[:]), nil
 }
 
+func httpRequestScopeKey(r *http.Request) string {
+	if r == nil {
+		return "diag"
+	}
+	if v, ok := r.Context().Value(httpConnUserKey{}).(httpConnUserVal); ok && v.userID != ([8]byte{}) {
+		return "user:" + hex.EncodeToString(v.userID[:])
+	}
+	if ra := strings.TrimSpace(r.RemoteAddr); ra != "" {
+		if host, _, err := net.SplitHostPort(ra); err == nil && host != "" {
+			return "ip:" + host
+		}
+		return "ip:" + ra
+	}
+	return "diag"
+}
+
 // VerifyDiagEKMRequest verifies an EKM+nonce-bound /api/v1/diag request strictly in constant time
-// and records the nonce in rc ONLY after HMAC verification succeeds (AUD-01, AUD-04, AUD-20).
+// and records the nonce in rc ONLY after HMAC verification succeeds (AUD-01, AUD-04, AUD-20, CR-08).
 func VerifyDiagEKMRequest(r *http.Request, psk string, rc *fep.ReplayCache) bool {
 	if r == nil || r.TLS == nil || strings.TrimSpace(psk) == "" {
 		return false
@@ -80,7 +96,7 @@ func VerifyDiagEKMRequest(r *http.Request, psk string, rc *fep.ReplayCache) bool
 	if rc != nil {
 		var rk [16]byte
 		copy(rk[:], nonceBytes)
-		if !rc.CheckAndAdd(rk) {
+		if !rc.CheckAndAddScoped(httpRequestScopeKey(r), rk, time.Now().Unix()) {
 			return false
 		}
 	}

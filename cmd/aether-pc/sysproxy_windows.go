@@ -47,11 +47,93 @@ type sysProxyRegState struct {
 	HasAutoDetect    bool   `json:"has_auto_detect,omitempty"`
 }
 
-// sysProxyBackupFile is persisted atomically as sysproxy_backup.json before enabling Aether's
-// Windows System Proxy so disable/shutdown or crash-recovery restores the user's prior settings.
+// sysProxyBackupFile is persisted atomically as a DPAPI-sealed envelope in sysproxy_backup.json
+// before enabling Aether's Windows System Proxy so disable/shutdown or crash-recovery restores
+// only settings authenticated by the current Windows user SID (M-13 / CL-03 / R2-CO-08).
 type sysProxyBackupFile struct {
 	AppliedProxyServer string           `json:"applied_proxy_server"`
 	Original           sysProxyRegState `json:"original"`
+}
+
+const (
+	sysProxyBackupEnvelopeVersion = 2
+	maxSysProxyBackupBytes        = 64 << 10
+)
+
+type sealedSysProxyBackupFile struct {
+	Version int    `json:"version"`
+	Sealed  string `json:"sealed"`
+}
+
+func saveSysProxyBackup(backupPath string, backup sysProxyBackupFile) error {
+	raw, err := json.Marshal(backup)
+	if err != nil {
+		return fmt.Errorf("marshal system proxy backup: %w", err)
+	}
+	sealed, err := sealSysProxyBackupBytes(raw)
+	for i := range raw {
+		raw[i] = 0
+	}
+	if err != nil {
+		return fmt.Errorf("seal system proxy backup: %w", err)
+	}
+	envBytes, err := json.MarshalIndent(sealedSysProxyBackupFile{
+		Version: sysProxyBackupEnvelopeVersion,
+		Sealed:  sealed,
+	}, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal sealed system proxy backup: %w", err)
+	}
+	if err := writeFileAtomic(backupPath, envBytes, 0600); err != nil {
+		return fmt.Errorf("save system proxy backup %s: %w", backupPath, err)
+	}
+	return nil
+}
+
+// loadSysProxyBackup verifies NTFS ownership, rejects symlinks/oversized files, verifies per-user
+// Windows DPAPI integrity sealing, and validates all restored WinINET fields (R2-CO-08).
+func loadSysProxyBackup(backupPath string) (sysProxyBackupFile, error) {
+	fi, err := os.Lstat(backupPath)
+	if err != nil {
+		return sysProxyBackupFile{}, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return sysProxyBackupFile{}, errors.New("system proxy backup is not a regular file")
+	}
+	if fi.Size() <= 0 || fi.Size() > maxSysProxyBackupBytes {
+		return sysProxyBackupFile{}, errors.New("system proxy backup size out of bounds")
+	}
+	if !isOwnedByCurrentUserOrSystem(backupPath) {
+		return sysProxyBackupFile{}, errors.New("system proxy backup is not owned by current user")
+	}
+	raw, err := os.ReadFile(backupPath)
+	if err != nil {
+		return sysProxyBackupFile{}, err
+	}
+	var env sealedSysProxyBackupFile
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return sysProxyBackupFile{}, fmt.Errorf("parse sealed system proxy backup: %w", err)
+	}
+	if env.Version != sysProxyBackupEnvelopeVersion || !strings.HasPrefix(env.Sealed, dpapiSecretPrefix) {
+		return sysProxyBackupFile{}, errors.New("unsealed or unsupported system proxy backup rejected")
+	}
+	pt, err := unsealSysProxyBackupBytes(env.Sealed)
+	if err != nil {
+		return sysProxyBackupFile{}, fmt.Errorf("verify DPAPI system proxy backup: %w", err)
+	}
+	defer func() {
+		for i := range pt {
+			pt[i] = 0
+		}
+	}()
+	var backup sysProxyBackupFile
+	if err := json.Unmarshal(pt, &backup); err != nil {
+		return sysProxyBackupFile{}, fmt.Errorf("parse system proxy backup payload: %w", err)
+	}
+	if err := validateRestorableProxyState(backup); err != nil {
+		return sysProxyBackupFile{}, err
+	}
+	return backup, nil
 }
 
 type sysProxyRegistry interface {
@@ -283,13 +365,10 @@ func setSystemProxyWithStore(store sysProxyRegistry, enable bool, httpProxyAddr,
 		}
 		if backupPath != "" {
 			var backup sysProxyBackupFile
-			if raw, err := os.ReadFile(backupPath); err == nil {
-				if json.Unmarshal(raw, &backup) == nil && validateRestorableProxyState(backup) == nil {
-					// Preserve original pre-Aether settings if already backed up and valid.
-					backup.AppliedProxyServer = httpProxyAddr
-				} else {
-					backup = sysProxyBackupFile{}
-				}
+			if existing, err := loadSysProxyBackup(backupPath); err == nil {
+				// Preserve original pre-Aether settings if already backed up and DPAPI-verified.
+				backup = existing
+				backup.AppliedProxyServer = httpProxyAddr
 			}
 			if backup.AppliedProxyServer == "" {
 				orig, err := store.Read()
@@ -301,12 +380,8 @@ func setSystemProxyWithStore(store sysProxyRegistry, enable bool, httpProxyAddr,
 					Original:           orig,
 				}
 			}
-			b, err := json.MarshalIndent(backup, "", "  ")
-			if err != nil {
-				return fmt.Errorf("marshal system proxy backup: %w", err)
-			}
-			if err := writeFileAtomic(backupPath, b, 0600); err != nil {
-				return fmt.Errorf("save system proxy backup %s: %w", backupPath, err)
+			if err := saveSysProxyBackup(backupPath, backup); err != nil {
+				return err
 			}
 		}
 
@@ -330,18 +405,16 @@ func setSystemProxyWithStore(store sysProxyRegistry, enable bool, httpProxyAddr,
 		return nil
 	}
 
-	// Disable: restore original backed-up settings when available and valid, then remove backup file.
+	// Disable: restore original backed-up settings when available and DPAPI-verified, then remove backup file.
 	if backupPath != "" {
-		if raw, err := os.ReadFile(backupPath); err == nil {
-			var backup sysProxyBackupFile
-			if json.Unmarshal(raw, &backup) == nil && validateRestorableProxyState(backup) == nil {
-				if err := store.Write(backup.Original); err != nil {
-					return fmt.Errorf("restore system proxy backup: %w", err)
-				}
-				store.Notify()
-				_ = os.Remove(backupPath)
-				return nil
+		if backup, err := loadSysProxyBackup(backupPath); err == nil {
+			if err := store.Write(backup.Original); err != nil {
+				return fmt.Errorf("restore system proxy backup: %w", err)
 			}
+			store.Notify()
+			_ = os.Remove(backupPath)
+			return nil
+		} else if !errors.Is(err, os.ErrNotExist) {
 			_ = os.Remove(backupPath)
 		}
 	}
@@ -368,26 +441,24 @@ func recoverStaleSystemProxyWithStore(store sysProxyRegistry, backupPath, config
 	}
 
 	if backupPath != "" {
-		if raw, rerr := os.ReadFile(backupPath); rerr == nil {
-			var backup sysProxyBackupFile
-			if json.Unmarshal(raw, &backup) == nil && validateRestorableProxyState(backup) == nil {
-				// If user explicitly switched to an unrelated active proxy server after a crash,
-				// do not clobber their new active proxy — only clean up our stale backup file.
-				if cur.HasProxyEnable && cur.ProxyEnable == 1 &&
-					cur.ProxyServer != "" &&
-					!matchesProxyServer(cur.ProxyServer, backup.AppliedProxyServer) &&
-					!isStaleAetherProxyServer(cur.ProxyServer, configuredHTTPAddr) {
-					_ = os.Remove(backupPath)
-					return false, "", nil
-				}
-				if werr := store.Write(backup.Original); werr != nil {
-					return false, "", fmt.Errorf("restore stale system proxy backup: %w", werr)
-				}
-				store.Notify()
+		if backup, lerr := loadSysProxyBackup(backupPath); lerr == nil {
+			// If user explicitly switched to an unrelated active proxy server after a crash,
+			// do not clobber their new active proxy — only clean up our stale backup file.
+			if cur.HasProxyEnable && cur.ProxyEnable == 1 &&
+				cur.ProxyServer != "" &&
+				!matchesProxyServer(cur.ProxyServer, backup.AppliedProxyServer) &&
+				!isStaleAetherProxyServer(cur.ProxyServer, configuredHTTPAddr) {
 				_ = os.Remove(backupPath)
-				return true, "Восстановлены настройки Windows System Proxy после предыдущего аварийного завершения", nil
+				return false, "", nil
 			}
-			// Tampered or malformed backup file: discard safely without restoring untrusted state (CL-03).
+			if werr := store.Write(backup.Original); werr != nil {
+				return false, "", fmt.Errorf("restore stale system proxy backup: %w", werr)
+			}
+			store.Notify()
+			_ = os.Remove(backupPath)
+			return true, "Восстановлены настройки Windows System Proxy после предыдущего аварийного завершения", nil
+		} else if !errors.Is(lerr, os.ErrNotExist) {
+			// Unsealed, wrong-owner, tampered, or malformed backup file: discard safely without restoring untrusted state (CL-03 / R2-CO-08).
 			_ = os.Remove(backupPath)
 		}
 	}

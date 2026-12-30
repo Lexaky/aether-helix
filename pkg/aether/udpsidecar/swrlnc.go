@@ -274,6 +274,7 @@ type SWRLNCDecoder struct {
 	known        map[uint32][]byte
 	knownOrder   []uint32
 	knownCap     int
+	maxPayload   int
 	eqs          map[uint32]*rlncEquation // keyed by leading pivot seq
 	evictFloor   uint32                   // sequences < evictFloor are proactively evicted
 	EvictedCount int64
@@ -282,13 +283,22 @@ type SWRLNCDecoder struct {
 
 // NewSWRLNCDecoder creates a lightweight SW-RLNC decoder with Early Eviction.
 func NewSWRLNCDecoder(knownCap int) *SWRLNCDecoder {
+	return NewSWRLNCDecoderWithMax(knownCap, maxUDPPayload)
+}
+
+// NewSWRLNCDecoderWithMax creates an SW-RLNC decoder enforcing a strict maxPayload byte bound (R2-NC-08).
+func NewSWRLNCDecoderWithMax(knownCap, maxPayload int) *SWRLNCDecoder {
 	if knownCap < 64 {
 		knownCap = swrlncKnownCap
+	}
+	if maxPayload <= 0 || maxPayload > maxUDPPayload {
+		maxPayload = maxUDPPayload
 	}
 	return &SWRLNCDecoder{
 		known:      make(map[uint32][]byte, knownCap),
 		knownOrder: make([]uint32, 0, knownCap),
 		knownCap:   knownCap,
+		maxPayload: maxPayload,
 		eqs:        make(map[uint32]*rlncEquation, swrlncMaxEquations),
 	}
 }
@@ -348,7 +358,7 @@ func (d *SWRLNCDecoder) AdvanceDeliveryFloor(floorSeq uint32) {
 // AddSource records an incoming systematic source packet and cascades substitution
 // into active SW-RLNC equations, returning any newly unlocked lost packets!
 func (d *SWRLNCDecoder) AddSource(seq uint32, data []byte) []RecoveredPacket {
-	if seq == 0 || len(data) == 0 || len(data) > maxUDPPayload {
+	if seq == 0 || len(data) == 0 || len(data) > d.maxPayload {
 		return nil
 	}
 	d.mu.Lock()
@@ -371,7 +381,7 @@ func (d *SWRLNCDecoder) AddCoded(wire []byte) []RecoveredPacket {
 	wlen := int(wire[4])
 	seed := binary.BigEndian.Uint32(wire[5:9])
 	maxLen := int(binary.BigEndian.Uint16(wire[9:11]))
-	if wlen < 2 || wlen > swrlncMaxWindow || maxLen <= 0 || maxLen > maxUDPPayload {
+	if wlen < 2 || wlen > swrlncMaxWindow || maxLen <= 0 || maxLen > d.maxPayload {
 		return nil
 	}
 	if winStart == 0 || uint64(winStart)+uint64(wlen)-1 > math.MaxUint32 {
@@ -386,7 +396,7 @@ func (d *SWRLNCDecoder) AddCoded(wire []byte) []RecoveredPacket {
 	off := 11
 	for i := 0; i < wlen; i++ {
 		l := int(binary.BigEndian.Uint16(wire[off : off+2]))
-		if l <= 0 || l > maxLen || l > maxUDPPayload {
+		if l <= 0 || l > maxLen || l > d.maxPayload {
 			return nil
 		}
 		origLens[i] = l
@@ -444,7 +454,7 @@ func (d *SWRLNCDecoder) insertEquationLocked(eq *rlncEquation, out *[]RecoveredP
 		}
 		factor := eq.coeffs[eq.pivot]
 		if factor != 0 {
-			if len(pivRow.data) > maxUDPPayload {
+			if len(pivRow.data) > d.maxPayload {
 				return
 			}
 			eq.ensureLen(len(pivRow.data))

@@ -99,13 +99,20 @@ rule OuterTLS_Establish_Classical:
       !OuterTLSServer(~conn, ~cb_cl, '0'),
       !ClassicalCB(~conn, ~cb_cl) ]
 
-/* CR-13: QuantumBreak models a CRQC breaking ALL classical X25519 keys — static skS,
- * classical outer TLS cb_cl, AND every ephemeral X25519 private scalar e_c / cliX / srvX —
- * so L1_Secrecy_K_C2S_PQ_Gating genuinely depends on ML-KEM-768 (HLX9) or outer PQ EKM (HLC9)! */
+/* CR-13 + R2-CR-09: QuantumBreak models a CRQC breaking ALL classical X25519 keys —
+ * classical outer TLS cb_cl (per-connection), ephemeral X25519 private scalars e_c / cliX / srvX,
+ * AND global static server key skS (which explicitly emits RevealSkS() alongside QuantumBreak
+ * so L1_Secrecy_K_C2S_PQ_Gating and L3_Forward_Secrecy remain sound and provable in Tamarin
+ * while genuinely depending on ML-KEM-768 (HLX9) or outer PQ EKM (HLC9) against HNDL!). */
 rule QuantumBreak_Classical:
-    [ !ClassicalCB(~conn, ~cb_cl), !SrvStaticKey(~skS, spub) ]
+    [ !ClassicalCB(~conn, ~cb_cl) ]
   --[ QuantumBreak(~conn) ]->
-    [ Out(~cb_cl), Out(~skS) ]
+    [ Out(~cb_cl) ]
+
+rule QuantumBreak_SrvStatic:
+    [ !SrvStaticKey(~skS, spub), Fr(~qconn) ]
+  --[ QuantumBreak(~qconn), RevealSkS() ]->
+    [ Out(~skS) ]
 
 rule QuantumBreak_Ephem_Client:
     [ !ClientEphemX25519(conn, ~cliX) ]

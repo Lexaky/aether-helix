@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -276,6 +277,34 @@ type optServerCarriers struct {
 	cover     http.Handler
 }
 
+func legacyCarrierTenantOpts(base ProxyOptions, carrier string, st io.ReadWriteCloser) ProxyOptions {
+	opts := base
+	if opts.SessionKey != "" {
+		return opts
+	}
+	if ra, ok := st.(interface{ RemoteAddr() net.Addr }); ok {
+		if addr := ra.RemoteAddr(); addr != nil {
+			s := strings.TrimSpace(addr.String())
+			if host, _, err := net.SplitHostPort(s); err == nil && host != "" {
+				opts.SessionKey = "legacy:" + carrier + ":" + host
+				return opts
+			}
+			if s != "" && s != "<nil>" {
+				opts.SessionKey = "legacy:" + carrier + ":" + s
+				return opts
+			}
+		}
+	}
+	if sp, ok := st.(interface{ SessionID() string }); ok {
+		if sid := strings.TrimSpace(sp.SessionID()); sid != "" {
+			opts.SessionKey = "legacy:" + carrier + ":" + sid
+			return opts
+		}
+	}
+	opts.SessionKey = "legacy:" + carrier
+	return opts
+}
+
 func startOptServerCarriers(_ context.Context, cfg ServerConfig, legacyPSK string, _ tls.Certificate, mux *http.ServeMux, helixReg *conflux.ServerRegistry, rec *diag.Recorder, proxyOpts ProxyOptions, _ func(*http.Request) bool) (*optServerCarriers, error) {
 	staticCover := newStaticCoverHandler()
 	// CO-02 / TR-02: Disable legacy-PSK-only Huma & AnyTLS carriers completely when legacyPSK is empty
@@ -285,7 +314,7 @@ func startOptServerCarriers(_ context.Context, cfg ServerConfig, legacyPSK strin
 	}
 
 	humaSrv := netguise_huma.NewServerWithOptions(legacyPSK, netguise_huma.ServerOptions{}, func(st io.ReadWriteCloser) {
-		HandleServerStreamFullWithOptions(st, "huma", rec, helixReg.HandleCarrierLeg, proxyOpts)
+		HandleServerStreamFullWithOptions(st, "huma", rec, helixReg.HandleCarrierLeg, legacyCarrierTenantOpts(proxyOpts, "huma", st))
 	})
 	humaSrv.SetDiag(rec)
 
@@ -295,7 +324,7 @@ func startOptServerCarriers(_ context.Context, cfg ServerConfig, legacyPSK strin
 		AllowEKMAuth:  true,
 		ReplayCache:   anytlsRC,
 	}, func(st io.ReadWriteCloser) {
-		HandleServerStreamFullWithOptions(st, "anytls", rec, helixReg.HandleCarrierLeg, proxyOpts)
+		HandleServerStreamFullWithOptions(st, "anytls", rec, helixReg.HandleCarrierLeg, legacyCarrierTenantOpts(proxyOpts, "anytls", st))
 	})
 	anytlsSrv.SetDiag(rec)
 

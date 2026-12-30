@@ -31,4 +31,4 @@
    ```bash
    yc serverless api-gateway create --name helix-censorless --spec=deploy/censorless_yc/apigw-spec.yaml
    ```
-3. Выставите в Yandex Cloud Billing жёсткий бюджет-алерт, чтобы оставаться строго в пределах Free Tier (`0 ₽/мес`), и передавайте заголовок `X-Censorless-Token: <BRIDGE_TOKEN>` на каждом запросе клиента к `https://<gateway-id>.apigw.yandexcloud.net/sync` (или `wss://<gateway-id>.apigw.yandexcloud.net/ws`).
+3. Выставите в Yandex Cloud Billing жёсткий бюджет-алерт, чтобы оставаться строго в пределах Free Tier (`0 ₽/мес`), и передавайте заголовок `X-Censorless-Token: <BRIDGE_TOKEN>` на каждом HTTPS `POST` запросе клиента к `https://<gateway-id>.apigw.yandexcloud.net/sync` (маршрут `/ws` намеренно отключён, так как Yandex API Gateway не передаёт HTTP-заголовки аутентификации в фреймах `MESSAGE`/`DISCONNECT`).

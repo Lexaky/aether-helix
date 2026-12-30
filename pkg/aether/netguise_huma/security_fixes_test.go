@@ -105,15 +105,8 @@ func TestTR12HumaCookieCapUpBufCapCtxCancelRespLimitAndMinInt64(t *testing.T) {
 		}
 	}
 
-	// 3. pushUpContext respects byte cap AND unblocks immediately on cancelled ctx!
-	sess := &serverSess{
-		id:         "deadbeefdeadbeef",
-		upCh:       make(chan []byte, 1),
-		upDone:     make(chan struct{}),
-		pending:    make(map[uint32][]byte),
-		maxPending: 64,
-		maxUpBuf:   4096,
-	}
+	// 3. pushUpContext respects exact atomic byte cap across pending+ready AND rejects cancelled ctx!
+	sess := newServerSess("deadbeefdeadbeef", 64, 4096, 4096)
 	// Fill pending OOO up to 4096B byte cap (4 * 1024B)
 	for seq := uint32(1); seq <= 4; seq++ {
 		if !sess.pushUpContext(context.Background(), seq, bytes.Repeat([]byte("A"), 1024)) {
@@ -124,20 +117,10 @@ func TestTR12HumaCookieCapUpBufCapCtxCancelRespLimitAndMinInt64(t *testing.T) {
 	if sess.pushUpContext(context.Background(), 5, bytes.Repeat([]byte("A"), 1024)) {
 		t.Fatal("TR-12 VIOLATION: pending exceeded MaxUpBufBytes=4096!")
 	}
-	// Fill upCh(cap=1) and verify pushUpContext aborts immediately when ctx cancels!
-	sess.upCh <- []byte("fill")
-	sess.upChBytes.Store(4)
+	// Cancelled ctx MUST immediately return false without blocking or mutating state!
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	sess2 := &serverSess{
-		id:         "cafebabecafebabe",
-		upCh:       make(chan []byte, 1),
-		upDone:     make(chan struct{}),
-		pending:    make(map[uint32][]byte),
-		maxPending: 64,
-		maxUpBuf:   4096,
-	}
-	sess2.upCh <- []byte("full")
+	sess2 := newServerSess("cafebabecafebabe", 64, 4096, 4096)
 	done := make(chan bool, 1)
 	go func() {
 		done <- sess2.pushUpContext(ctx, 0, []byte("blocked"))

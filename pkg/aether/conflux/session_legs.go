@@ -221,14 +221,18 @@ func (s *Session) attachClientLegMode(raw io.ReadWriteCloser, carrierName string
 
 	forceFull := s.forceFullHandshake.Swap(false)
 	isHLXA := s.opts.AnonPQUserID != ([8]byte{})
-	// XV-CP-05: Skip HLR6 0-RTT on HLXA sessions over bridge/mail/anonymous carriers (or after a prior
-	// HLR6 failure) because HLR6 masks with userSecret while outer per-user auth is absent; use folded 1-RTT directly.
-	skipZeroRTT := isHLXA && (isAnonymousOuterCarrier(carrierName) || s.disableZeroRTTForAnonPQ.Load())
+	// XV-CP-05: Canonical HLR7 masks its prefix with srvStaticPub & body with ssES0,
+	// so multi-user HLXA/HLXB sessions resume cleanly in 0-RTT over ZTB/Mail without outer AuthenticatedUser!
+	// Skip 0-RTT on anonymous outer carriers only when PreferLegacyHLR6 is set (or after a runtime failure).
+	skipZeroRTT := isHLXA && ((s.opts.PreferLegacyHLR6 && isAnonymousOuterCarrier(carrierName)) || s.disableZeroRTTForAnonPQ.Load())
 	use0RTT := allowZeroRTT && !forceFull && !skipZeroRTT && hasRes && (legsSoFar%uint64(s.cfg.PQRefreshEvery) != 0)
 	if use0RTT {
 		hs, err := helix_crypto.ClientResume0RTT(raw, s.psk, s.ID, resSecret, s.opts)
 		if err != nil {
-			if isHLXA {
+			// R2-CR-01 / v8.1.1: Force 1-RTT full handshake on the next dial so evicted-session
+			// HLR7 early closes immediately recover via 1-RTT HLX9/HLXA and observe opAttachExpired.
+			s.forceFullHandshake.Store(true)
+			if isHLXA && s.opts.PreferLegacyHLR6 {
 				s.disableZeroRTTForAnonPQ.Store(true)
 			}
 			_ = raw.Close()

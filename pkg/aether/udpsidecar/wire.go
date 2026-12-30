@@ -122,6 +122,18 @@ func computeLWOMasks(obfsSeed [32]byte, hdrByte byte, salt []byte) (tokMask [8]b
 	return tokMask, seqMask
 }
 
+// computeNonceSaltMask derives a 3-byte mask for carrying a 24-bit instance/packet nonce salt
+// inside wire salt[0:3] without exposing static header bytes (R2-NC-04).
+func computeNonceSaltMask(obfsSeed [32]byte, hdrByte byte, saltTail byte) [3]byte {
+	h := blake3.New(32, obfsSeed[:])
+	_, _ = h.Write([]byte("lwo-ns-v80"))
+	_, _ = h.Write([]byte{hdrByte, saltTail})
+	sum := h.Sum(nil)
+	var out [3]byte
+	copy(out[:], sum[0:3])
+	return out
+}
+
 // UnmaskHeader recovers the O(1) session token and packet sequence from the 21-byte LWO wire header.
 func UnmaskHeader(obfsSeed [32]byte, pkt []byte) (token [8]byte, pktSeq uint64, ok bool) {
 	if len(pkt) < minPacketLen {
@@ -154,6 +166,13 @@ type Packet struct {
 
 // SealPacket encrypts and LWO-masks one UDP packet into dst (appending/reusing dst[:0]).
 func SealPacket(dst []byte, sk *SessionKeys, isClient bool, pktSeq uint64, pktType byte, flowID, subSeq uint32, payload []byte, addJitterPad bool) ([]byte, error) {
+	return SealPacketWithNonceSalt(dst, sk, isClient, [3]byte{}, pktSeq, pktType, flowID, subSeq, payload, addJitterPad)
+}
+
+// SealPacketWithNonceSalt encrypts and LWO-masks one UDP packet using a non-zero 3-byte nonceSalt
+// placed into ChaCha20-Poly1305 nonce[1:4] and masked into wire salt[0:3] (R2-NC-04).
+// If nonceSalt is zero, a fresh random non-zero 3-byte salt is generated automatically.
+func SealPacketWithNonceSalt(dst []byte, sk *SessionKeys, isClient bool, nonceSalt [3]byte, pktSeq uint64, pktType byte, flowID, subSeq uint32, payload []byte, addJitterPad bool) ([]byte, error) {
 	if sk == nil {
 		return nil, errors.New("udpsidecar: nil session keys")
 	}
@@ -166,7 +185,19 @@ func SealPacket(dst []byte, sk *SessionKeys, isClient bool, pktSeq uint64, pktTy
 		return nil, err
 	}
 	hdrByte := byte(0x40 | (rnd[0] & 0x3F)) // QUIC 1-RTT short-header range 0x40..0x7F
-	salt := rnd[1:5]
+	if nonceSalt == ([3]byte{}) {
+		copy(nonceSalt[:], rnd[1:4])
+		if nonceSalt == ([3]byte{}) {
+			nonceSalt[0] = 1
+		}
+	}
+	saltTail := rnd[4]
+	nsMask := computeNonceSaltMask(sk.ObfsSeed, hdrByte, saltTail)
+	var salt [4]byte
+	salt[0] = nonceSalt[0] ^ nsMask[0]
+	salt[1] = nonceSalt[1] ^ nsMask[1]
+	salt[2] = nonceSalt[2] ^ nsMask[2]
+	salt[3] = saltTail
 	padLen := 0
 	if addJitterPad {
 		padLen = int(rnd[5] % (maxPadBytes + 1))
@@ -184,8 +215,8 @@ func SealPacket(dst []byte, sk *SessionKeys, isClient bool, pktSeq uint64, pktTy
 	}
 
 	dst[0] = hdrByte
-	copy(dst[1:5], salt)
-	tokMask, seqMask := computeLWOMasks(sk.ObfsSeed, hdrByte, salt)
+	copy(dst[1:5], salt[:])
+	tokMask, seqMask := computeLWOMasks(sk.ObfsSeed, hdrByte, salt[:])
 	for i := 0; i < 8; i++ {
 		dst[5+i] = sk.Token[i] ^ tokMask[i]
 	}
@@ -214,6 +245,7 @@ func SealPacket(dst []byte, sk *SessionKeys, isClient bool, pktSeq uint64, pktTy
 		nonce[0] = dirServerToClient
 		aead = sk.S2C
 	}
+	copy(nonce[1:4], nonceSalt[:])
 	binary.BigEndian.PutUint64(nonce[4:12], pktSeq)
 
 	out := aead.Seal(dst, nonce[:], plain, dst[:wireHeaderLen])
@@ -234,6 +266,10 @@ func OpenPacket(sk *SessionKeys, fromClient bool, pktSeq uint64, raw []byte) (Pa
 		nonce[0] = dirServerToClient
 		aead = sk.S2C
 	}
+	nsMask := computeNonceSaltMask(sk.ObfsSeed, raw[0], raw[4])
+	nonce[1] = raw[1] ^ nsMask[0]
+	nonce[2] = raw[2] ^ nsMask[1]
+	nonce[3] = raw[3] ^ nsMask[2]
 	binary.BigEndian.PutUint64(nonce[4:12], pktSeq)
 
 	plain, err := aead.Open(nil, nonce[:], raw[wireHeaderLen:], raw[:wireHeaderLen])

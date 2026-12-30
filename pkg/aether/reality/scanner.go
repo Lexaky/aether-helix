@@ -735,6 +735,73 @@ func (p *DonorPool) Snapshot() []DonorEntry {
 	return out
 }
 
+// ProfileForAddr returns any already-cached DonorProfile and SNI for addr in the pool (R2-CR-02).
+func (p *DonorPool) ProfileForAddr(addr string) (*DonorProfile, string, bool) {
+	if p == nil {
+		return nil, "", false
+	}
+	key := strings.ToLower(strings.TrimSpace(addr))
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	for _, e := range p.entries {
+		if strings.ToLower(e.Addr) == key {
+			if e.Profile != nil {
+				return e.Profile, e.SNI, true
+			}
+			return nil, e.SNI, false
+		}
+	}
+	return nil, "", false
+}
+
+// ProbeAddr probes a specific configured pool entry via the pool's ProbeFunc and caches its
+// DonorProfile so authenticated handshakes targeting alternate pool SNIs match that donor's
+// exact JA4S/CertLen/Ticket/RTT parity (R2-CR-02).
+func (p *DonorPool) ProbeAddr(addr string) (*DonorProfile, string, error) {
+	if p == nil {
+		return nil, "", errors.New("reality: donor pool is nil")
+	}
+	key := strings.ToLower(strings.TrimSpace(addr))
+	p.mu.RLock()
+	idx := -1
+	var eAddr, eSNI string
+	probeFn := p.probeFn
+	for i, e := range p.entries {
+		if strings.ToLower(e.Addr) == key {
+			idx = i
+			eAddr = e.Addr
+			eSNI = e.SNI
+			break
+		}
+	}
+	p.mu.RUnlock()
+	if idx < 0 {
+		return nil, "", fmt.Errorf("reality: donor %q not in pool", addr)
+	}
+	pr, err := probeFn(eAddr, eSNI)
+	if err != nil || pr == nil {
+		if err == nil {
+			err = errors.New("empty donor profile")
+		}
+		return nil, eSNI, err
+	}
+	p.mu.Lock()
+	if idx < len(p.entries) && strings.ToLower(p.entries[idx].Addr) == key {
+		e := p.entries[idx]
+		e.Profile = pr
+		e.ParityCompatible = pr.IsServerParityCompatible()
+		e.LastProbedAt = p.nowFn()
+		if e.SNI == "" && pr.CertCN != "" && net.ParseIP(pr.CertCN) == nil {
+			e.SNI = strings.ToLower(strings.TrimPrefix(pr.CertCN, "*."))
+		}
+		if e.SNI != "" {
+			eSNI = e.SNI
+		}
+	}
+	p.mu.Unlock()
+	return pr, eSNI, nil
+}
+
 // RecordSuccess clears failure counters and cooldown backoff for addr.
 func (p *DonorPool) RecordSuccess(addr string) {
 	if p == nil {

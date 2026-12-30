@@ -466,3 +466,184 @@ func TestCR16MalformedJSONAndAddUserExternalRevoke(t *testing.T) {
 		t.Fatalf("CR-16 FAILURE: corrupted users.json was modified on parse failure")
 	}
 }
+
+// TestR2CR07SecretRotationPreservesFutureExpiryReap verifies rotating a still-active user's
+// secret does NOT set revokedNotified=true on shared *userCounters, so future expiry/quota
+// ReapExpired() sweeps still fire even when ActiveSessions == 0 (e.g. ZTB bridge).
+func TestR2CR07SecretRotationPreservesFutureExpiryReap(t *testing.T) {
+	uid, _ := GenerateUserID()
+	sec1, _ := GenerateUserSecret()
+	sec2, _ := GenerateUserSecret()
+	exp := time.Now().Unix() + 1
+
+	st, err := NewMemoryStore([]Record{{
+		ID:        formatHex8(uid),
+		Secret:    sec1,
+		Label:     "alice-rot",
+		Enabled:   true,
+		CreatedAt: time.Now().Unix(),
+		ExpiresAt: exp,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	var kicks atomic.Int32
+	unsub := st.OnRevoke(func(id [8]byte) {
+		if id == uid {
+			kicks.Add(1)
+		}
+	})
+	defer unsub()
+
+	// Rotate alice's secret while still active (ActiveSessions == 0!).
+	if err := st.ReplaceRecords([]Record{{
+		ID:        formatHex8(uid),
+		Secret:    sec2,
+		Label:     "alice-rot",
+		Enabled:   true,
+		CreatedAt: time.Now().Unix(),
+		ExpiresAt: exp,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if kicks.Load() != 1 {
+		t.Fatalf("expected 1 revoke kick on secret rotation, got %d", kicks.Load())
+	}
+
+	// Wait for alice's ExpiresAt to pass, then ReapExpired() MUST fire a 2nd kick!
+	time.Sleep(1200 * time.Millisecond)
+	reaped := st.ReapExpired()
+	if len(reaped) != 1 || reaped[0] != uid || kicks.Load() != 2 {
+		t.Fatalf("R2-CR-07 FAILURE: expiry ReapExpired suppressed after secret rotation! reaped=%v kicks=%d", reaped, kicks.Load())
+	}
+}
+
+// TestR2CR08ConcurrentReloadAndRevocationNoResurrection verifies Reload() + FindRecord() +
+// SetEnabled()/AddUser() serialize cleanly under s.mu + OS advisory file lock (with Windows
+// FILE_SHARE_DELETE) so revocations never fail with sharing violations or get resurrected!
+func TestR2CR08ConcurrentReloadAndRevocationNoResurrection(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "users.json")
+
+	st, err := NewStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	alice, err := st.AddUser("alice-lock", 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceID, _ := ParseUserID(alice.ID)
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	var errCnt atomic.Int32
+	for r := 0; r < 4; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					if err := st.Reload(); err != nil {
+						errCnt.Add(1)
+					}
+					if _, _, err := st.FindRecord("alice-lock"); err != nil {
+						errCnt.Add(1)
+					}
+				}
+			}
+		}()
+	}
+
+	for i := 0; i < 15; i++ {
+		if _, err := st.SetEnabled("alice-lock", i%2 == 0); err != nil {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("R2-CR-08 FAILURE: SetEnabled iter %d failed under concurrent Reload: %v", i, err)
+		}
+	}
+	// Final state: disabled/revoked!
+	if _, err := st.SetEnabled("alice-lock", false); err != nil {
+		close(stop)
+		wg.Wait()
+		t.Fatalf("R2-CR-08 FAILURE: final SetEnabled(false) failed: %v", err)
+	}
+	time.Sleep(30 * time.Millisecond)
+	close(stop)
+	wg.Wait()
+
+	if errCnt.Load() != 0 {
+		t.Fatalf("R2-CR-08 FAILURE: %d Reload/FindRecord errors under concurrency", errCnt.Load())
+	}
+	if st.IsUserActive(aliceID) {
+		t.Fatal("R2-CR-08 FAILURE: revoked user alice was resurrected by stale Reload() snapshot!")
+	}
+}
+
+// TestR2CR10StopWatchWaitGroupRaceAndOnRevokeUnsubscribe verifies concurrent StopWatch /
+// StartWatch / StartExpiryReaper / OnRevoke never race on sync.WaitGroup, and OnRevoke
+// unsubscribe cleanly removes the callback and stops an auto-started reaper.
+func TestR2CR10StopWatchWaitGroupRaceAndOnRevokeUnsubscribe(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "users.json")
+	st, err := NewStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// 1. Concurrent lifecycle hammer under -race (previously panicked on wg.Add vs wg.Wait!)
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				switch (id + i) % 4 {
+				case 0:
+					_ = st.StartWatch(nil)
+				case 1:
+					_ = st.StopWatch()
+				case 2:
+					st.StartExpiryReaper(25 * time.Millisecond)
+				case 3:
+					unsub := st.OnRevoke(func([8]byte) {})
+					unsub()
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	_ = st.StopWatch()
+
+	// 2. Non-owned store OnRevoke unsubscribe removes callback AND stops auto-started reaper!
+	st2, err := NewMemoryStore(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var called atomic.Int32
+	unsub := st2.OnRevoke(func([8]byte) { called.Add(1) })
+	st2.mu.Lock()
+	runningBefore := st2.reaperRunning
+	cbBefore := len(st2.onRevoke)
+	st2.mu.Unlock()
+	if !runningBefore || cbBefore != 1 {
+		t.Fatalf("expected auto-started reaper & 1 cb, got running=%v cbs=%d", runningBefore, cbBefore)
+	}
+	unsub()
+	unsub() // idempotent
+	st2.mu.Lock()
+	runningAfter := st2.reaperRunning
+	cbAfter := len(st2.onRevoke)
+	st2.mu.Unlock()
+	if runningAfter || cbAfter != 0 {
+		t.Fatalf("R2-CR-10 FAILURE: unsubscribe leaked reaper/callback: running=%v cbs=%d", runningAfter, cbAfter)
+	}
+}

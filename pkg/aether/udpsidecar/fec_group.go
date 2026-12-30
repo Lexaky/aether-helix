@@ -119,25 +119,34 @@ func (e *fecEncoder) AddData(subSeq uint32, data []byte) (uint32, []byte, bool) 
 // fecDecoder tracks recent received packets by subSeq so when a parity shard arrives with
 // exactly 1 missing subSeq out of K, it reconstructs the lost packet in 0 RTT!
 type fecDecoder struct {
-	mu      sync.Mutex
-	recent  map[uint32][]byte
-	order   []uint32
-	capSize int
+	mu         sync.Mutex
+	recent     map[uint32][]byte
+	order      []uint32
+	capSize    int
+	maxPayload int
 }
 
 func newFECDecoder(capSize int) *fecDecoder {
+	return newFECDecoderWithMax(capSize, maxUDPPayload)
+}
+
+func newFECDecoderWithMax(capSize, maxPayload int) *fecDecoder {
 	if capSize < 64 {
 		capSize = 64
 	}
+	if maxPayload <= 0 || maxPayload > maxUDPPayload {
+		maxPayload = maxUDPPayload
+	}
 	return &fecDecoder{
-		recent:  make(map[uint32][]byte, capSize),
-		order:   make([]uint32, 0, capSize),
-		capSize: capSize,
+		recent:     make(map[uint32][]byte, capSize),
+		order:      make([]uint32, 0, capSize),
+		capSize:    capSize,
+		maxPayload: maxPayload,
 	}
 }
 
 func (d *fecDecoder) RecordData(subSeq uint32, data []byte) {
-	if len(data) == 0 || len(data) > maxUDPPayload {
+	if len(data) == 0 || len(data) > d.maxPayload {
 		return
 	}
 	d.mu.Lock()
@@ -164,7 +173,7 @@ func (d *fecDecoder) Recover(parityWire []byte) (uint32, []byte, bool) {
 	}
 	k := int(parityWire[4])
 	maxLen := int(binary.BigEndian.Uint16(parityWire[5:7]))
-	if k < 2 || k > maxFECGroupSlots || maxLen <= 0 || maxLen > maxUDPPayload {
+	if k < 2 || k > maxFECGroupSlots || maxLen <= 0 || maxLen > d.maxPayload {
 		return 0, nil, false
 	}
 	hdrSz := 7 + k*6
@@ -178,7 +187,7 @@ func (d *fecDecoder) Recover(parityWire []byte) (uint32, []byte, bool) {
 	for i := 0; i < k; i++ {
 		subSeqs[i] = binary.BigEndian.Uint32(parityWire[off : off+4])
 		origLens[i] = int(binary.BigEndian.Uint16(parityWire[off+4 : off+6]))
-		if origLens[i] <= 0 || origLens[i] > maxLen || origLens[i] > maxUDPPayload {
+		if origLens[i] <= 0 || origLens[i] > maxLen || origLens[i] > d.maxPayload {
 			return 0, nil, false
 		}
 		for j := 0; j < i; j++ {

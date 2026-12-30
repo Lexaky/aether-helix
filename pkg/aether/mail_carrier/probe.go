@@ -101,26 +101,29 @@ func Probe(ctx context.Context, cfg Config, roundTripDraft bool) (*ProbeResult, 
 		if uid > 0 {
 			minUID = uid
 		}
-		drafts, err := sess.fetchDrafts(ctx, minUID, subj)
-		if err != nil {
-			res.Error = err.Error()
-			return res, err
-		}
+		// R2-NC-18: Stream probe drafts one-by-one instead of buffering up to 48*4 MiB in memory.
 		matched := false
 		var delUIDs []imap.UID
-		for _, d := range drafts {
+		skip := make(map[imap.UID]struct{})
+		_, _, _, err = sess.fetchDraftsStream(ctx, minUID, subj, false, skip, func(d fetchedDraft) bool {
 			rawEnv, ok := decodeDraftMIME(d.Body)
 			if !ok {
-				continue
+				return true
 			}
 			env, derr := decodeEnvelope(key, rawEnv)
 			if derr != nil || env.ConnID != cid {
-				continue
+				return true
 			}
 			delUIDs = append(delUIDs, d.UID)
 			if bytes.Equal(env.Payload, token) {
 				matched = true
+				return false
 			}
+			return true
+		})
+		if err != nil {
+			res.Error = err.Error()
+			return res, err
 		}
 		if len(delUIDs) > 0 {
 			_ = sess.deleteDrafts(ctx, delUIDs)

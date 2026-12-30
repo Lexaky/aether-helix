@@ -15,6 +15,7 @@ import (
 	mrand "math/rand"
 	"net"
 	"net/netip"
+	"proto-lab/pkg/aether/netutil"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,11 +24,12 @@ import (
 )
 
 const (
-	// CR-15: Bounded maximum simulated delay and idle timeout for HandleTunnelStream.
+	// CR-15 + R2-CR-11: Bounded maximum simulated delay, idle timeout, and half-close grace for HandleTunnelStream.
 	maxTunnelDelayMs     = 5000
 	maxTunnelChunkDelay  = 250 * time.Millisecond
 	tunnelIdleTimeout    = 2 * time.Minute
 	tunnelDialTimeout    = 10 * time.Second
+	tunnelHalfCloseGrace = 2 * time.Second
 )
 
 // GenerateSelfSignedCert creates a clean in-memory ECDSA P-256 certificate for host without
@@ -176,43 +178,39 @@ func HandleTunnelStream(stream io.ReadWriteCloser) {
 }
 
 // IsBlockedTunnelIP reports whether ip belongs to loopback, private/RFC1918, link-local
-// (including cloud metadata 169.254.169.254), CGNAT, multicast, unspecified, or reserved ranges (CR-15).
+// (including cloud metadata 169.254.169.254), CGNAT, multicast, unspecified, transition
+// (NAT64, 6to4, Teredo, SIIT, ::/96, fec0::/10), local host interface, or reserved ranges
+// by delegating to netutil.IsBlockedUpstreamIP (CR-15 / R2-CR-11).
 func IsBlockedTunnelIP(ip net.IP) bool {
 	if ip == nil {
 		return true
 	}
-	addr, ok := netip.AddrFromSlice(ip)
+	var (
+		addr netip.Addr
+		ok   bool
+	)
+	if v4 := ip.To4(); v4 != nil {
+		addr, ok = netip.AddrFromSlice(v4)
+	} else {
+		addr, ok = netip.AddrFromSlice(ip)
+	}
 	if !ok {
 		return true
 	}
-	addr = addr.Unmap()
-	if !addr.IsValid() || addr.IsLoopback() || addr.IsPrivate() ||
-		addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
-		addr.IsMulticast() || addr.IsUnspecified() || addr.IsInterfaceLocalMulticast() {
-		return true
-	}
-	if addr.Is4() {
-		b := addr.As4()
-		// 0.0.0.0/8 ("this network"), 100.64.0.0/10 (CGNAT RFC 6598), 240.0.0.0/4 (reserved/broadcast)
-		if b[0] == 0 || (b[0] == 100 && (b[1]&0xC0) == 64) || b[0] >= 240 {
-			return true
-		}
-	}
-	return false
+	return netutil.IsBlockedUpstreamIP(addr)
 }
 
-// safeTunnelDialControl rejects post-DNS connections to private/loopback/link-local/metadata IPs
-// to eliminate SSRF and DNS-rebinding bypasses in HandleTunnelStream (CR-15).
-func safeTunnelDialControl(_ string, address string, _ syscall.RawConn) error {
-	host, _, err := net.SplitHostPort(address)
-	if err != nil {
-		return errors.New("common: invalid dial address")
-	}
-	ip := net.ParseIP(host)
-	if IsBlockedTunnelIP(ip) {
-		return fmt.Errorf("common: blocked upstream IP %s (SSRF policy)", host)
+// safeTunnelDialControl rejects post-DNS connections to private/loopback/link-local/metadata/
+// transition/local-interface IPs via netutil.SafeDialControl (CR-15 / R2-CR-11).
+func safeTunnelDialControl(network string, address string, c syscall.RawConn) error {
+	if err := netutil.SafeDialControl(false)(network, address, c); err != nil {
+		return fmt.Errorf("common: %w", err)
 	}
 	return nil
+}
+
+type deadlineSetter interface {
+	SetDeadline(time.Time) error
 }
 
 func handleDial(stream io.ReadWriteCloser, addr string, extraDelay time.Duration) {
@@ -224,8 +222,12 @@ func handleDial(stream io.ReadWriteCloser, addr string, extraDelay time.Duration
 	if perr != nil || port < 1 || port > 65535 {
 		return
 	}
-	// Fast pre-DNS check for literal IPs (post-DNS safeTunnelDialControl also enforces on resolved IPs).
-	if ip := net.ParseIP(host); ip != nil && IsBlockedTunnelIP(ip) {
+	// Fast pre-DNS check for literal IPs (blocks IPv4-mapped IPv6, zones, NAT64, 6to4, Teredo, local IF).
+	if parsed, perr := netip.ParseAddr(strings.Trim(host, "[]")); perr == nil {
+		if netutil.IsBlockedUpstreamIP(parsed) {
+			return
+		}
+	} else if ip := net.ParseIP(host); ip != nil && IsBlockedTunnelIP(ip) {
 		return
 	}
 	if extraDelay > time.Duration(maxTunnelDelayMs)*time.Millisecond {
@@ -234,82 +236,122 @@ func handleDial(stream io.ReadWriteCloser, addr string, extraDelay time.Duration
 	if extraDelay > 0 {
 		time.Sleep(extraDelay / 2)
 	}
-	d := net.Dialer{
-		Timeout: tunnelDialTimeout,
-		Control: safeTunnelDialControl,
-	}
+	d := netutil.NewSafeNoMPTCPDialer(tunnelDialTimeout, false)
 	remote, err := d.Dial("tcp", net.JoinHostPort(host, portStr))
 	if err != nil {
 		return
 	}
 	defer remote.Close()
-	_ = remote.SetDeadline(time.Now().Add(tunnelIdleTimeout))
+
+	streamDL, _ := stream.(deadlineSetter)
+	initDL := time.Now().Add(tunnelIdleTimeout)
+	_ = remote.SetDeadline(initDL)
+	if streamDL != nil {
+		_ = streamDL.SetDeadline(initDL)
+	}
 
 	chunkDelay := extraDelay / 2
 	if chunkDelay > maxTunnelChunkDelay {
 		chunkDelay = maxTunnelChunkDelay
 	}
 
-	var wg sync.WaitGroup
-	wg.Add(2)
+	done1 := make(chan error, 1)
+	done2 := make(chan error, 1)
 	go func() {
-		defer wg.Done()
+		var cerr error
 		if chunkDelay > 0 {
-			copyWithDelay(remote, stream, chunkDelay, remote)
+			cerr = copyWithDelay(remote, stream, chunkDelay, remote, streamDL)
 		} else {
-			copyWithIdleDeadline(remote, stream, remote)
+			cerr = copyWithIdleDeadline(remote, stream, remote, streamDL)
 		}
 		if tc, ok := remote.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
+		done1 <- cerr
 	}()
 	go func() {
-		defer wg.Done()
+		var cerr error
 		if chunkDelay > 0 {
-			copyWithDelay(stream, remote, chunkDelay, remote)
+			cerr = copyWithDelay(stream, remote, chunkDelay, remote, streamDL)
 		} else {
-			copyWithIdleDeadline(stream, remote, remote)
+			cerr = copyWithIdleDeadline(stream, remote, remote, streamDL)
 		}
 		if cw, ok := stream.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		}
+		done2 <- cerr
 	}()
-	wg.Wait()
-}
 
-func copyWithIdleDeadline(dst io.Writer, src io.Reader, dlConn net.Conn) {
-	buf := make([]byte, 16*1024)
-	for {
-		n, err := src.Read(buf)
-		if n > 0 {
-			if dlConn != nil {
-				_ = dlConn.SetDeadline(time.Now().Add(tunnelIdleTimeout))
-			}
-			if _, werr := dst.Write(buf[:n]); werr != nil {
-				return
-			}
+	// R2-CR-11: Guarantee both goroutines terminate even if stream stalls without EOF after
+	// remote closes or times out (zero goroutine/FD leak).
+	select {
+	case err1 := <-done1:
+		if err1 != nil && !errors.Is(err1, io.EOF) {
+			_ = remote.Close()
+			_ = stream.Close()
 		}
-		if err != nil {
+		<-done2
+	case err2 := <-done2:
+		if err2 != nil && !errors.Is(err2, io.EOF) {
+			_ = stream.Close()
+			_ = remote.Close()
+			<-done1
 			return
+		}
+		if streamDL != nil {
+			_ = streamDL.SetDeadline(time.Now().Add(tunnelHalfCloseGrace))
+		}
+		grace := time.NewTimer(tunnelHalfCloseGrace)
+		select {
+		case <-done1:
+			grace.Stop()
+		case <-grace.C:
+			_ = stream.Close()
+			_ = remote.Close()
+			<-done1
 		}
 	}
 }
 
-func copyWithDelay(dst io.Writer, src io.Reader, d time.Duration, dlConn net.Conn) {
+func refreshTunnelDeadlines(dl1, dl2 deadlineSetter) {
+	dl := time.Now().Add(tunnelIdleTimeout)
+	if dl1 != nil {
+		_ = dl1.SetDeadline(dl)
+	}
+	if dl2 != nil {
+		_ = dl2.SetDeadline(dl)
+	}
+}
+
+func copyWithIdleDeadline(dst io.Writer, src io.Reader, dl1, dl2 deadlineSetter) error {
 	buf := make([]byte, 16*1024)
 	for {
 		n, err := src.Read(buf)
 		if n > 0 {
-			if dlConn != nil {
-				_ = dlConn.SetDeadline(time.Now().Add(tunnelIdleTimeout))
-			}
-			time.Sleep(d)
+			refreshTunnelDeadlines(dl1, dl2)
 			if _, werr := dst.Write(buf[:n]); werr != nil {
-				return
+				return werr
 			}
 		}
 		if err != nil {
-			return
+			return err
+		}
+	}
+}
+
+func copyWithDelay(dst io.Writer, src io.Reader, d time.Duration, dl1, dl2 deadlineSetter) error {
+	buf := make([]byte, 16*1024)
+	for {
+		n, err := src.Read(buf)
+		if n > 0 {
+			refreshTunnelDeadlines(dl1, dl2)
+			time.Sleep(d)
+			if _, werr := dst.Write(buf[:n]); werr != nil {
+				return werr
+			}
+		}
+		if err != nil {
+			return err
 		}
 	}
 }

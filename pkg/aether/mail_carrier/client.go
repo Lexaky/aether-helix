@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -502,12 +503,22 @@ func (c *ClientConn) rxLoop(initUIDValidity uint32, initMinUID imap.UID) {
 	}
 
 	pruneProcessed := func(floor imap.UID) {
-		if len(processedUIDs) <= 256 {
-			return
+		if len(processedUIDs) > 256 {
+			for u := range processedUIDs {
+				if u < floor {
+					delete(processedUIDs, u)
+				}
+			}
 		}
-		for u := range processedUIDs {
-			if u < floor {
-				delete(processedUIDs, u)
+		if len(processedUIDs) > maxProcessedUIDsCap {
+			var minKeep imap.UID
+			if fastMinUID > maxSafeUIDLag {
+				minKeep = fastMinUID - maxSafeUIDLag
+			}
+			for u := range processedUIDs {
+				if u < minKeep || len(processedUIDs) > maxProcessedUIDsCap {
+					delete(processedUIDs, u)
+				}
 			}
 		}
 	}
@@ -645,6 +656,14 @@ func (c *ClientConn) rxLoop(initUIDValidity uint32, initMinUID imap.UID) {
 			return
 		}
 		if err != nil {
+			// R2-NC-17: Advance fastMinUID past any poisoned UID observed before aborting the socket!
+			if maxSeenUID >= fastMinUID && maxSeenUID > 0 {
+				if maxSeenUID < math.MaxUint32 {
+					fastMinUID = maxSeenUID + 1
+				} else {
+					fastMinUID = math.MaxUint32
+				}
+			}
 			c.dropRxSession(sess)
 			if c.ctx.Err() != nil {
 				return
@@ -669,7 +688,12 @@ func (c *ClientConn) rxLoop(initUIDValidity uint32, initMinUID imap.UID) {
 		}
 		if maxSeenUID >= fastMinUID && maxSeenUID > 0 {
 			prevFast := fastMinUID
-			fastMinUID = maxSeenUID + 1
+			// R2-NC-16: Guard uint32 MaxUint32 wraparound on fastMinUID!
+			if maxSeenUID < math.MaxUint32 {
+				fastMinUID = maxSeenUID + 1
+			} else {
+				fastMinUID = math.MaxUint32
+			}
 			// Only advance safeMinUID past skipped UID numbers once there is no reorder gap
 			// AND either no UIDs were skipped or the gap window has settled cleanly.
 			if !hasGapNow {
@@ -682,6 +706,9 @@ func (c *ClientConn) rxLoop(initUIDValidity uint32, initMinUID imap.UID) {
 			} else if gapSince.IsZero() {
 				gapSince = time.Now()
 			}
+		}
+		if fastMinUID > maxSafeUIDLag && safeMinUID < fastMinUID-maxSafeUIDLag {
+			safeMinUID = fastMinUID - maxSafeUIDLag
 		}
 		if !hasGapNow && safeMinUID < fastMinUID {
 			// Advance safeMinUID once we observed a clean rescan or the parallel-commit settle window elapsed.

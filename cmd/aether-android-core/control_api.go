@@ -209,6 +209,10 @@ func applyAndroidConfigDefaults(cfg *core.Config) {
 	if cfg.VideoFPSPkt <= 0 {
 		cfg.VideoFPSPkt = 5
 	}
+	// R2-CO-03: StrictMode forces SplitTunnel=false so no traffic bypasses the tunnel.
+	if cfg.StrictMode {
+		cfg.SplitTunnel = false
+	}
 }
 
 func newControlMux(engine *core.ClientEngine, tunMgr tunController, cronet *cronetBridge) *http.ServeMux {
@@ -274,6 +278,10 @@ func newControlMuxWithDialer(engine *core.ClientEngine, tunMgr tunController, cr
 			}
 		}
 		applyAndroidConfigDefaults(&cfg)
+		if outer != nil {
+			// R2-CO-03: Propagate strict_mode into outer dialer to disable plaintext ISP UDP/53 fallback.
+			outer.SetStrictMode(cfg.StrictMode)
+		}
 		if err := validateAndroidProxyAddrs(cfg); err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
@@ -322,6 +330,9 @@ func newControlMuxWithDialer(engine *core.ClientEngine, tunMgr tunController, cr
 		}
 		tunMgr.StopTun()
 		engine.Stop()
+		if outer != nil {
+			outer.SetStrictMode(false)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(engine.Status())
 	})
@@ -389,6 +400,10 @@ func newControlMuxWithDialer(engine *core.ClientEngine, tunMgr tunController, cr
 			return
 		}
 		applyAndroidConfigDefaults(&cfg)
+		if outer != nil {
+			// R2-CO-03: Propagate strict_mode into outer dialer to disable plaintext ISP UDP/53 fallback.
+			outer.SetStrictMode(cfg.StrictMode)
+		}
 		if err := validateAndroidProxyAddrs(cfg); err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
@@ -424,6 +439,10 @@ func newControlMuxWithDialer(engine *core.ClientEngine, tunMgr tunController, cr
 			outer.SetSystemDNS(netMeta.SystemDNS)
 		}
 		applyAndroidConfigDefaults(&cfg)
+		if outer != nil {
+			// R2-CO-03: Propagate strict_mode into outer dialer to disable plaintext ISP UDP/53 fallback.
+			outer.SetStrictMode(cfg.StrictMode)
+		}
 		if err := validateAndroidProxyAddrs(cfg); err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return

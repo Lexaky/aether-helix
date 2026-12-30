@@ -246,3 +246,86 @@ func TestRL12SecureDNSIPv4FilterRedirectBlockAndTruncatedFailClosed(t *testing.T
 		t.Fatalf("RL-12 FAILURE: ValidateWireDNSResponse accepted mismatched Question name: %v", err)
 	}
 }
+
+func buildLocalDNSRCODEResp(q []byte, rcode byte) []byte {
+	resp := buildLocalDNSAnswerMulti(q, nil, nil)
+	resp[3] = (resp[3] & 0xF0) | (rcode & 0x0F)
+	return resp
+}
+
+// TestR2CR14SecureDNSFailoverOnRCODEAndStrictValidation verifies:
+//   1. QueryWireSecureDNS & ResolveHostIPv4Secure fail over across SERVFAIL/REFUSED/FORMERR
+//      to a subsequent healthy upstream instead of aborting early.
+//   2. When all upstreams return SERVFAIL, QueryWireSecureDNS returns the last wire response.
+//   3. ValidateWireDNSResponse enforces rQD == qQD and slice-by-slice label equality (no dot conflation).
+//   4. ParseDNSResponseIPs ignores AAAA answers on a Type A query.
+func TestR2CR14SecureDNSFailoverOnRCODEAndStrictValidation(t *testing.T) {
+	cert, roots := makeSelfSignedCertForDNS(t, "doh.r2cr14.test")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsLn := tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{cert}})
+	mux := http.NewServeMux()
+	mux.HandleFunc("/servfail", func(w http.ResponseWriter, r *http.Request) {
+		q, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(buildLocalDNSRCODEResp(q, 2)) // SERVFAIL
+	})
+	mux.HandleFunc("/refused", func(w http.ResponseWriter, r *http.Request) {
+		q, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(buildLocalDNSRCODEResp(q, 5)) // REFUSED
+	})
+	mux.HandleFunc("/ok", func(w http.ResponseWriter, r *http.Request) {
+		q, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(buildLocalDNSAnswer(q, [4]byte{93, 184, 216, 34}))
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(tlsLn) }()
+	defer func() { _ = srv.Close(); _ = tlsLn.Close() }()
+
+	upstreams := []SecureDNSUpstream{
+		{Mode: "doh", Addr: ln.Addr().String(), ServerName: "doh.r2cr14.test", Path: "/servfail"},
+		{Mode: "doh", Addr: ln.Addr().String(), ServerName: "doh.r2cr14.test", Path: "/refused"},
+		{Mode: "doh", Addr: ln.Addr().String(), ServerName: "doh.r2cr14.test", Path: "/ok"},
+	}
+	ips, err := resolveHostIPv4SecureWithRoots(context.Background(), "example.com", upstreams, nil, roots)
+	if err != nil || len(ips) != 1 || ips[0].String() != "93.184.216.34" {
+		t.Fatalf("R2-CR-14 FAILURE: expected failover across SERVFAIL/REFUSED to 93.184.216.34, got ips=%v err=%v", ips, err)
+	}
+
+	// If ALL upstreams return SERVFAIL, QueryWireSecureDNS retains the last SERVFAIL wire response.
+	q, _ := BuildDNSQuery("example.com", 1)
+	failResp, err := queryWireSecureDNSWithRoots(context.Background(), q, upstreams[:2], nil, roots)
+	if err != nil || len(failResp) < 12 || (failResp[3]&0x0F) != 5 {
+		t.Fatalf("expected retained REFUSED wire response when all upstreams return error RCODEs, got len=%d err=%v", len(failResp), err)
+	}
+
+	// ValidateWireDNSResponse rejects rQD != qQD!
+	badQD := buildLocalDNSAnswer(q, [4]byte{1, 1, 1, 1})
+	binary.BigEndian.PutUint16(badQD[4:6], 2) // rQD=2 != qQD=1
+	if err := ValidateWireDNSResponse(q, badQD); !errors.Is(err, ErrSecureDNSBadResponse) {
+		t.Fatalf("R2-CR-14 FAILURE: ValidateWireDNSResponse accepted rQD=2 != qQD=1: %v", err)
+	}
+
+	// ValidateWireDNSResponse rejects label-dot conflation: ["a.b", "com"] vs ["a", "b", "com"]!
+	qNormal, _ := BuildDNSQuery("a.b.com", 1)
+	respConflated := make([]byte, 12)
+	copy(respConflated[:2], qNormal[:2])
+	respConflated[2] = 0x81
+	respConflated[3] = 0x80
+	respConflated[5] = 0x01 // QDCOUNT=1
+	respConflated = append(respConflated, 3, 'a', '.', 'b', 3, 'c', 'o', 'm', 0x00, 0x00, 0x01, 0x00, 0x01)
+	if err := ValidateWireDNSResponse(qNormal, respConflated); !errors.Is(err, ErrSecureDNSBadResponse) {
+		t.Fatalf("R2-CR-14 FAILURE: ValidateWireDNSResponse conflated literal dot inside label: %v", err)
+	}
+
+	// ParseDNSResponseIPs ignores AAAA answers on a Type A (qtype=1) query!
+	v6 := netip.MustParseAddr("2606:4700:4700::1111").As16()
+	aaaaOnTypeA := buildLocalDNSAnswerMulti(q, nil, [][16]byte{v6})
+	if got, perr := ParseDNSResponseIPs(aaaaOnTypeA); !errors.Is(perr, ErrSecureDNSNoAnswers) {
+		t.Fatalf("R2-CR-14 FAILURE: ParseDNSResponseIPs accepted AAAA on Type A query: got=%v err=%v", got, perr)
+	}
+}
