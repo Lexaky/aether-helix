@@ -24,7 +24,6 @@ import (
 	"lukechampine.com/blake3"
 	"proto-lab/pkg/aether/diag"
 	"proto-lab/pkg/aether/reality"
-	"proto-lab/pkg/common"
 	"proto-lab/pkg/fep"
 )
 
@@ -43,9 +42,14 @@ import (
 const (
 	defaultMaxSessions        = 512
 	defaultMaxPendingPackets  = 256
+	defaultMaxUpBufBytes      = 2 << 20 // TR-12: 2 MiB per-session uplink cap (pending + upCh)
 	defaultMaxDownBufBytes    = 2 << 20 // 2 MiB per session/client downlink cap
 	defaultMaxUpQueueBytes    = 2 << 20 // 2 MiB per client uplink cap
 	defaultSessionIdleTimeout = 45 * time.Second
+
+	maxSessionCookieBytes  = 8 * 1024   // TR-12: cap session_ctx cookie size <= 8 KiB before base64/AEAD
+	maxCookieUpPayloadLen  = 2048       // TR-12: cap per-cookie uplink payload bytes
+	maxClientRespBodyBytes = 256 * 1024 // TR-12: cap client HTTP response body read (max cover asset = 57 KiB)
 
 	cookieHeaderLen      = 23  // [8B sid][1B op][4B seq][2B upLen][8B unixSec]
 	maxCookieSkewSeconds = 120 // CODE-P1-05: strictly < 5m ReplayCache generation -> 0 post-10m replay!
@@ -238,6 +242,7 @@ func compactBytes(buf []byte, consumed int) []byte {
 type ServerOptions struct {
 	MaxSessions        int
 	MaxPendingPackets  int
+	MaxUpBufBytes      int
 	MaxDownBufBytes    int
 	SessionIdleTimeout time.Duration
 }
@@ -246,12 +251,15 @@ type serverSess struct {
 	id           string
 	pipeW        *io.PipeWriter
 	upCh         chan []byte
+	upChBytes    atomic.Int64 // TR-12: tracks queued bytes in upCh
 	upDone       chan struct{}
 	closeOnce    sync.Once
 	inMu         sync.Mutex
 	nextSeq      uint32
 	pending      map[uint32][]byte
+	pendingBytes int // TR-12: tracks buffered bytes in pending map
 	maxPending   int
+	maxUpBuf     int
 	downMu       sync.Mutex
 	downCond     *sync.Cond
 	downBuf      []byte
@@ -285,6 +293,7 @@ func (s *serverSess) startUplinkWriter() {
 			case <-s.upDone:
 				return
 			case b := <-s.upCh:
+				s.upChBytes.Add(-int64(len(b)))
 				if len(b) == 0 {
 					continue
 				}
@@ -297,18 +306,37 @@ func (s *serverSess) startUplinkWriter() {
 }
 
 func (s *serverSess) pushUp(seq uint32, data []byte) {
-	s.touch()
+	s.pushUpContext(context.Background(), seq, data)
+}
+
+func (s *serverSess) pushUpContext(ctx context.Context, seq uint32, data []byte) bool {
+	if len(data) == 0 || len(data) > maxCookieUpPayloadLen {
+		return false
+	}
 	s.inMu.Lock()
 	if seq < s.nextSeq {
 		s.inMu.Unlock()
-		return
+		return false
 	}
-	// AUD-19: Strict bound on out-of-order pending packets (prevents OOM DoS).
+	// AUD-19 + TR-12: Strict count AND total byte caps across pending + upCh (prevents 17.4 GiB OOM DoS).
 	if seq >= s.nextSeq+uint32(s.maxPending) || len(s.pending) >= s.maxPending {
 		s.inMu.Unlock()
-		return
+		return false
+	}
+	if _, dup := s.pending[seq]; dup {
+		s.inMu.Unlock()
+		return false
+	}
+	maxUp := s.maxUpBuf
+	if maxUp <= 0 {
+		maxUp = defaultMaxUpBufBytes
+	}
+	if int64(s.pendingBytes)+s.upChBytes.Load()+int64(len(data)) > int64(maxUp) {
+		s.inMu.Unlock()
+		return false
 	}
 	s.pending[seq] = data
+	s.pendingBytes += len(data)
 	var ordered [][]byte
 	for {
 		ch, ok := s.pending[s.nextSeq]
@@ -316,6 +344,10 @@ func (s *serverSess) pushUp(seq uint32, data []byte) {
 			break
 		}
 		delete(s.pending, s.nextSeq)
+		s.pendingBytes -= len(ch)
+		if s.pendingBytes < 0 {
+			s.pendingBytes = 0
+		}
 		s.nextSeq++
 		if len(ch) > 0 {
 			ordered = append(ordered, ch)
@@ -323,13 +355,30 @@ func (s *serverSess) pushUp(seq uint32, data []byte) {
 	}
 	s.inMu.Unlock()
 
+	if len(ordered) == 0 {
+		// Buffered out-of-order within strict bounds; count as active progress.
+		s.touch()
+		return true
+	}
+
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
 	for _, ch := range ordered {
+		s.upChBytes.Add(int64(len(ch)))
 		select {
 		case s.upCh <- ch:
+			s.touch()
+		case <-ctxDone:
+			s.upChBytes.Add(-int64(len(ch)))
+			return false
 		case <-s.upDone:
-			return
+			s.upChBytes.Add(-int64(len(ch)))
+			return false
 		}
 	}
+	return true
 }
 
 type srvStream struct {
@@ -372,6 +421,7 @@ func (s *srvStream) Close() error {
 }
 
 type Server struct {
+	psk         string
 	c2sAEAD     cipher.AEAD
 	s2cAEAD     cipher.AEAD
 	blobs       map[string][]byte
@@ -381,6 +431,7 @@ type Server struct {
 	diagRec     *diag.Recorder
 	maxSessions int
 	maxPending  int
+	maxUpBuf    int
 	maxDownBuf  int
 	idleTimeout time.Duration
 
@@ -404,15 +455,23 @@ func NewServerWithOptions(psk string, opts ServerOptions, onStream func(io.ReadW
 	if opts.MaxPendingPackets <= 0 {
 		opts.MaxPendingPackets = defaultMaxPendingPackets
 	}
+	if opts.MaxUpBufBytes <= 0 {
+		opts.MaxUpBufBytes = defaultMaxUpBufBytes
+	}
 	if opts.MaxDownBufBytes <= 0 {
 		opts.MaxDownBufBytes = defaultMaxDownBufBytes
 	}
 	if opts.SessionIdleTimeout <= 0 {
 		opts.SessionIdleTimeout = defaultSessionIdleTimeout
 	}
-	c2s, s2c := deriveDirectionalAEADs(psk)
+	// TR-02: Never derive AEAD keys from empty psk == "" (fail closed when legacy PSK is disabled!).
+	var c2s, s2c cipher.AEAD
+	if psk != "" {
+		c2s, s2c = deriveDirectionalAEADs(psk)
+	}
 	blobs, ctypes := makeBlobs()
 	s := &Server{
+		psk:         psk,
 		c2sAEAD:     c2s,
 		s2cAEAD:     s2c,
 		blobs:       blobs,
@@ -421,6 +480,7 @@ func NewServerWithOptions(psk string, opts ServerOptions, onStream func(io.ReadW
 		onStream:    onStream,
 		maxSessions: opts.MaxSessions,
 		maxPending:  opts.MaxPendingPackets,
+		maxUpBuf:    opts.MaxUpBufBytes,
 		maxDownBuf:  opts.MaxDownBufBytes,
 		idleTimeout: opts.SessionIdleTimeout,
 		sessions:    make(map[string]*serverSess),
@@ -476,6 +536,10 @@ func (s *Server) gcLoop() {
 }
 
 func (s *Server) getOrCreate(sid string) *serverSess {
+	// TR-12 / CR-15: Fail closed when onStream is nil — NEVER fall back to unguarded common.HandleTunnelStream!
+	if s.onStream == nil {
+		return nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	select {
@@ -484,7 +548,6 @@ func (s *Server) getOrCreate(sid string) *serverSess {
 	default:
 	}
 	if sess, ok := s.sessions[sid]; ok {
-		sess.touch()
 		return sess
 	}
 	if len(s.sessions) >= s.maxSessions {
@@ -498,6 +561,7 @@ func (s *Server) getOrCreate(sid string) *serverSess {
 		upDone:     make(chan struct{}),
 		pending:    make(map[uint32][]byte),
 		maxPending: s.maxPending,
+		maxUpBuf:   s.maxUpBuf,
 		maxDownBuf: s.maxDownBuf,
 	}
 	sess.downCond = sync.NewCond(&sess.downMu)
@@ -509,11 +573,7 @@ func (s *Server) getOrCreate(sid string) *serverSess {
 	}
 	go func() {
 		st := &srvStream{r: pr, sess: sess}
-		if s.onStream != nil {
-			s.onStream(st)
-		} else {
-			common.HandleTunnelStream(st)
-		}
+		s.onStream(st)
 		_ = st.Close()
 	}()
 	return sess
@@ -538,6 +598,12 @@ func (s *Server) serveCover(w http.ResponseWriter, path string) {
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	blob, ctype := s.coverForPath(r.URL.Path)
 
+	// TR-02: Fail closed immediately when PSK is empty or onStream is unset (serve cover site only).
+	if s.psk == "" || s.c2sAEAD == nil || s.s2cAEAD == nil || s.onStream == nil {
+		s.serveCover(w, r.URL.Path)
+		return
+	}
+
 	ck := r.Header.Get("Cookie")
 	const pfx = "session_ctx="
 	if len(ck) <= len(pfx) || ck[:len(pfx)] != pfx {
@@ -547,6 +613,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	val := ck[len(pfx):]
 	if semi := strings.IndexByte(val, ';'); semi >= 0 {
 		val = val[:semi]
+	}
+	// TR-12: Cap session_ctx cookie size <= 8 KiB BEFORE base64 decoding or AEAD decryption!
+	if len(val) == 0 || len(val) > maxSessionCookieBytes {
+		s.serveCover(w, r.URL.Path)
+		return
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(val)
 	if err != nil || len(raw) < xchachaNonceSize+xchachaOverhead+cookieHeaderLen {
@@ -568,14 +639,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	seq := binary.BigEndian.Uint32(plain[9:13])
 	upLen := int(binary.BigEndian.Uint16(plain[13:15]))
 	ts := int64(binary.BigEndian.Uint64(plain[15:23]))
-	if cookieHeaderLen+upLen > len(plain) {
+	if upLen > maxCookieUpPayloadLen || cookieHeaderLen+upLen > len(plain) {
 		s.serveCover(w, r.URL.Path)
 		return
 	}
-	// CODE-P1-05 fix: Enforce ±120s timestamp window (strictly within 5m ReplayCache generation)
-	// so captured Cookies can NEVER be replayed after 10 minutes!
-	nowSec := time.Now().Unix()
-	if nowSec-ts > maxCookieSkewSeconds || ts-nowSec > maxCookieSkewSeconds {
+	// CODE-P1-05 + MinInt64 guard: Enforce ts > 0 and ±120s timestamp window safely without int64 wraparound!
+	if ts <= 0 {
+		s.serveCover(w, r.URL.Path)
+		return
+	}
+	diff := time.Now().Unix() - ts
+	if diff < -maxCookieSkewSeconds || diff > maxCookieSkewSeconds {
 		s.serveCover(w, r.URL.Path)
 		return
 	}
@@ -610,7 +684,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if op == 1 && upLen > 0 {
-		sess.pushUp(seq, append([]byte(nil), plain[cookieHeaderLen:cookieHeaderLen+upLen]...))
+		if !sess.pushUpContext(r.Context(), seq, append([]byte(nil), plain[cookieHeaderLen:cookieHeaderLen+upLen]...)) {
+			if r.Context().Err() != nil {
+				return
+			}
+		}
+	} else {
+		// Poll request keeps active session alive only when request wasn't blocked in pushUp.
+		sess.touch()
 	}
 
 	// Determine downlink payload capacity: if client polled idleStatusPath and downlink data
@@ -792,6 +873,11 @@ func DialWithOptions(addr, sni, psk string, opts ClientOptions) *ClientStream {
 	}
 	c.upCond = sync.NewCond(&c.upMu)
 	c.downCond = sync.NewCond(&c.downMu)
+	if psk == "" {
+		// TR-02: Refuse empty PSK on client as well.
+		_ = c.Close()
+		return c
+	}
 	go c.browseLoop()
 	return c
 }
@@ -926,7 +1012,7 @@ func (c *ClientStream) browseLoop() {
 		if err == nil {
 			r2.Header.Set("Cookie", "session_ctx="+base64.RawURLEncoding.EncodeToString(ct))
 			if resp2, e2 := cli.Do(r2); e2 == nil {
-				_, _ = io.CopyBuffer(io.Discard, resp2.Body, readScratch)
+				_, _ = io.CopyBuffer(io.Discard, io.LimitReader(resp2.Body, maxClientRespBodyBytes), readScratch)
 				resp2.Body.Close()
 			}
 		}
@@ -1034,7 +1120,8 @@ func (c *ClientStream) browseLoop() {
 			return
 		}
 		bodyBuf.Reset()
-		_, _ = io.CopyBuffer(&bodyBuf, resp.Body, readScratch)
+		// TR-12: Bound client response body read to 256 KiB (max legitimate CoverAsset is 57 KiB) to prevent client OOM.
+		_, _ = io.CopyBuffer(&bodyBuf, io.LimitReader(resp.Body, maxClientRespBodyBytes), readScratch)
 		resp.Body.Close()
 		body := bodyBuf.Bytes()
 

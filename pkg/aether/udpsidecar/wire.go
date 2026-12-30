@@ -41,9 +41,11 @@ const (
 	pktDatagram     byte = 0x03 // Unreliable cmdDATAGRAM fast-path (games/VoIP/DNS)
 	pktDatagramFEC  byte = 0x04 // GF(2^8) systematic parity shard for small datagrams (v8.0 compat)
 	pktDatagramRLNC byte = 0x05 // v8.1: Sliding-Window RLNC coded packet for small datagrams (arXiv:2610.28097)
-	pktMigrateProbe byte = 0x06 // v8.1: Stork connection migration PATH_CHALLENGE (arXiv:2610.06179)
-	pktMigrateOK    byte = 0x07 // v8.1: Stork connection migration PATH_RESPONSE
-	pktBulkData     byte = 0x10 // Brutal/Olympus-paced reliable bulk data chunk
+	pktMigrateProbe  byte = 0x06 // v8.1: Stork connection migration PATH_CHALLENGE (arXiv:2610.06179)
+	pktMigrateOK     byte = 0x07 // v8.1: Stork connection migration PATH_RESPONSE
+	pktPathChallenge byte = 0x08 // RFC 9000 §8.2 server -> client path validation challenge
+	pktPathResponse  byte = 0x09 // RFC 9000 §8.2 client -> server path validation response
+	pktBulkData      byte = 0x10 // Brutal/Olympus-paced reliable bulk data chunk
 	pktBulkACK      byte = 0x11 // Cumulative ACK + 64-bit SACK + loss/queue telemetry
 	pktBulkFEC      byte = 0x12 // Proactive GF(2^8) systematic parity for bulk stream (v8.0 compat)
 	pktBulkClose    byte = 0x13 // Graceful bulk stream teardown

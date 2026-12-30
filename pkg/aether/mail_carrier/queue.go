@@ -7,7 +7,10 @@ import (
 	"time"
 )
 
-var errDeadlineExceeded = &timeoutError{}
+var (
+	errDeadlineExceeded = &timeoutError{}
+	errQueueFull        = errors.New("mail_carrier: rx queue full")
+)
 
 type timeoutError struct{}
 
@@ -55,6 +58,37 @@ func (q *byteQueue) Push(data []byte) error {
 			return q.closeErr
 		}
 		return io.ErrClosedPipe
+	}
+	if q.readOff > 65536 {
+		rem := copy(q.buf, q.buf[q.readOff:])
+		q.buf = q.buf[:rem]
+		q.readOff = 0
+	}
+	q.buf = append(q.buf, data...)
+	q.cond.Broadcast()
+	return nil
+}
+
+// TryPush appends data without blocking. If the queue is at or over maxBytes, returns errQueueFull
+// immediately so a single stalled serverConn can never head-of-line block Server.rxLoop (TR-05).
+func (q *byteQueue) TryPush(data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed {
+		if q.closeErr != nil {
+			return q.closeErr
+		}
+		return io.ErrClosedPipe
+	}
+	used := len(q.buf) - q.readOff
+	if used > 0 && used+len(data) > q.maxBytes {
+		return errQueueFull
+	}
+	if len(data) > q.maxBytes {
+		return errQueueFull
 	}
 	if q.readOff > 65536 {
 		rem := copy(q.buf, q.buf[q.readOff:])
@@ -277,19 +311,30 @@ func (b *txByteBuffer) Close() {
 
 var errReorderOverflow = errors.New("mail_carrier: reorder window overflow")
 
-// seqReorder guarantees strict in-order byte delivery even if IMAP UIDs arrive out of sequence.
+// seqReorder guarantees strict in-order byte delivery even if IMAP UIDs arrive out of sequence,
+// with both a sequence-span limit and a hard buffered-byte ceiling (TR-06).
 type seqReorder struct {
-	mu      sync.Mutex
-	nextSeq uint64
-	pending map[uint64][]byte
-	maxSpan uint64
+	mu           sync.Mutex
+	nextSeq      uint64
+	pending      map[uint64][]byte
+	pendingBytes int
+	maxSpan      uint64
+	maxBytes     int
 }
 
 func newSeqReorder() *seqReorder {
+	return newSeqReorderWithLimit(defaultMaxRxBufBytes)
+}
+
+func newSeqReorderWithLimit(maxBytes int) *seqReorder {
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxRxBufBytes
+	}
 	return &seqReorder{
-		nextSeq: 1,
-		pending: make(map[uint64][]byte, 32),
-		maxSpan: 2048,
+		nextSeq:  1,
+		pending:  make(map[uint64][]byte, 32),
+		maxSpan:  2048,
+		maxBytes: maxBytes,
 	}
 }
 
@@ -332,6 +377,10 @@ func (r *seqReorder) Insert(seq uint64, payload []byte) ([][]byte, error) {
 				break
 			}
 			delete(r.pending, r.nextSeq)
+			r.pendingBytes -= len(nxt)
+			if r.pendingBytes < 0 {
+				r.pendingBytes = 0
+			}
 			if len(nxt) > 0 {
 				out = append(out, nxt)
 			}
@@ -340,7 +389,11 @@ func (r *seqReorder) Insert(seq uint64, payload []byte) ([][]byte, error) {
 		return out, nil
 	}
 	if _, dup := r.pending[seq]; !dup {
+		if r.pendingBytes+len(payload) > r.maxBytes {
+			return nil, errReorderOverflow
+		}
 		r.pending[seq] = payload
+		r.pendingBytes += len(payload)
 	}
 	return nil, nil
 }

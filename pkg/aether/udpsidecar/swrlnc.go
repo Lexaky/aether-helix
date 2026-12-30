@@ -3,6 +3,7 @@ package udpsidecar
 import (
 	"crypto/rand"
 	"encoding/binary"
+	"math"
 	"sync"
 
 	"proto-lab/pkg/aether/fec"
@@ -258,7 +259,7 @@ func (eq *rlncEquation) recomputePivot() bool {
 }
 
 func (eq *rlncEquation) ensureLen(n int) {
-	if n <= len(eq.data) {
+	if n <= len(eq.data) || n > maxUDPPayload {
 		return
 	}
 	nb := make([]byte, n)
@@ -347,7 +348,7 @@ func (d *SWRLNCDecoder) AdvanceDeliveryFloor(floorSeq uint32) {
 // AddSource records an incoming systematic source packet and cascades substitution
 // into active SW-RLNC equations, returning any newly unlocked lost packets!
 func (d *SWRLNCDecoder) AddSource(seq uint32, data []byte) []RecoveredPacket {
-	if seq == 0 || len(data) == 0 {
+	if seq == 0 || len(data) == 0 || len(data) > maxUDPPayload {
 		return nil
 	}
 	d.mu.Lock()
@@ -373,6 +374,9 @@ func (d *SWRLNCDecoder) AddCoded(wire []byte) []RecoveredPacket {
 	if wlen < 2 || wlen > swrlncMaxWindow || maxLen <= 0 || maxLen > maxUDPPayload {
 		return nil
 	}
+	if winStart == 0 || uint64(winStart)+uint64(wlen)-1 > math.MaxUint32 {
+		return nil
+	}
 	hdrSz := 11 + wlen*2
 	if len(wire) < hdrSz+maxLen {
 		return nil
@@ -382,7 +386,7 @@ func (d *SWRLNCDecoder) AddCoded(wire []byte) []RecoveredPacket {
 	off := 11
 	for i := 0; i < wlen; i++ {
 		l := int(binary.BigEndian.Uint16(wire[off : off+2]))
-		if l <= 0 || l > maxLen {
+		if l <= 0 || l > maxLen || l > maxUDPPayload {
 			return nil
 		}
 		origLens[i] = l
@@ -409,6 +413,9 @@ func (d *SWRLNCDecoder) AddCoded(wire []byte) []RecoveredPacket {
 		s := winStart + uint32(i)
 		c := rlncCoeff(seed, i)
 		if knownData, ok := d.known[s]; ok {
+			if len(knownData) != origLens[i] || len(knownData) > len(eq.data) {
+				return nil
+			}
 			fec.AddMul(eq.data[:len(knownData)], c, knownData)
 		} else {
 			eq.coeffs[s] = c
@@ -437,7 +444,13 @@ func (d *SWRLNCDecoder) insertEquationLocked(eq *rlncEquation, out *[]RecoveredP
 		}
 		factor := eq.coeffs[eq.pivot]
 		if factor != 0 {
+			if len(pivRow.data) > maxUDPPayload {
+				return
+			}
 			eq.ensureLen(len(pivRow.data))
+			if len(pivRow.data) > len(eq.data) {
+				return
+			}
 			fec.AddMul(eq.data[:len(pivRow.data)], factor, pivRow.data)
 			for col, pc := range pivRow.coeffs {
 				nc := eq.coeffs[col] ^ fec.Mul(factor, pc)
@@ -446,8 +459,10 @@ func (d *SWRLNCDecoder) insertEquationLocked(eq *rlncEquation, out *[]RecoveredP
 					delete(eq.origLens, col)
 				} else {
 					eq.coeffs[col] = nc
-					if _, hasLen := eq.origLens[col]; !hasLen {
+					if curLen, hasLen := eq.origLens[col]; !hasLen {
 						eq.origLens[col] = pivRow.origLens[col]
+					} else if pivLen, pHas := pivRow.origLens[col]; pHas && pivLen != curLen {
+						return
 					}
 				}
 			}
@@ -498,8 +513,16 @@ func (d *SWRLNCDecoder) insertEquationLocked(eq *rlncEquation, out *[]RecoveredP
 		if !has || factor == 0 {
 			continue
 		}
+		if len(eq.data) > maxUDPPayload {
+			continue
+		}
 		row.ensureLen(len(eq.data))
+		if len(eq.data) > len(row.data) {
+			delete(d.eqs, piv)
+			continue
+		}
 		fec.AddMul(row.data[:len(eq.data)], factor, eq.data)
+		conflict := false
 		for col, ec := range eq.coeffs {
 			nc := row.coeffs[col] ^ fec.Mul(factor, ec)
 			if nc == 0 {
@@ -507,10 +530,17 @@ func (d *SWRLNCDecoder) insertEquationLocked(eq *rlncEquation, out *[]RecoveredP
 				delete(row.origLens, col)
 			} else {
 				row.coeffs[col] = nc
-				if _, hasLen := row.origLens[col]; !hasLen {
+				if curLen, hasLen := row.origLens[col]; !hasLen {
 					row.origLens[col] = eq.origLens[col]
+				} else if eqLen, eHas := eq.origLens[col]; eHas && eqLen != curLen {
+					conflict = true
+					break
 				}
 			}
+		}
+		if conflict {
+			delete(d.eqs, piv)
+			continue
 		}
 		if len(row.coeffs) == 1 {
 			row.recomputePivot()
@@ -550,7 +580,16 @@ func (d *SWRLNCDecoder) substituteKnownCascadeLocked(seedSeq uint32, seedData []
 			if !has {
 				continue
 			}
+			expectedLen, hasLen := row.origLens[cur.Seq]
+			if !hasLen || len(cur.Data) != expectedLen || len(cur.Data) > maxUDPPayload {
+				delete(d.eqs, piv)
+				continue
+			}
 			row.ensureLen(len(cur.Data))
+			if len(cur.Data) > len(row.data) {
+				delete(d.eqs, piv)
+				continue
+			}
 			fec.AddMul(row.data[:len(cur.Data)], coeff, cur.Data)
 			delete(row.coeffs, cur.Seq)
 			delete(row.origLens, cur.Seq)

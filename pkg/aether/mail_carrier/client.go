@@ -78,6 +78,9 @@ type ClientConn struct {
 	txBuf   *txByteBuffer
 	rxQueue *byteQueue
 	reorder *seqReorder
+	synSent atomic.Bool
+	synCh   chan struct{}
+	synOnce sync.Once
 
 	hasIdle     atomic.Bool
 	hasLiteralP atomic.Bool
@@ -192,6 +195,7 @@ func Dial(ctx context.Context, cfg Config) (*ClientConn, error) {
 		txBuf:        newTxByteBufferWithChunk(defaultMaxTxBufBytes, cfg.MaxChunkBytes),
 		rxQueue:      newByteQueue(defaultMaxRxBufBytes),
 		reorder:      newSeqReorder(),
+		synCh:        make(chan struct{}),
 	}
 	c.hasIdle.Store(rxSess.hasCap(imap.CapIdle))
 	c.hasLiteralP.Store(txSess0.hasCap(imap.CapLiteralPlus))
@@ -308,6 +312,16 @@ func (c *ClientConn) txWorkerLoop(idx int) {
 		}
 	}
 
+	// Ensure auxiliary lanes (1..N-1) wait until lane 0 has committed Seq=1 (FlagSYN)
+	// so Seq>=2 never races ahead of Seq=1 when the server rejects non-Seq-1 conn creation (TR-07).
+	if idx > 0 {
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-c.synCh:
+		}
+	}
+
 	for {
 		if idx == 0 {
 			if c.txBuf.Len() == 0 {
@@ -388,6 +402,10 @@ func (c *ClientConn) txWorkerLoop(idx int) {
 				return
 			}
 			c.nudgeRxActive()
+			if seq == 1 {
+				c.synSent.Store(true)
+				c.synOnce.Do(func() { close(c.synCh) })
+			}
 			c.DraftsSent.Add(1)
 			c.BytesTx.Add(int64(len(chunk)))
 		}
@@ -592,8 +610,12 @@ func (c *ClientConn) rxLoop(initUIDValidity uint32, initMinUID imap.UID) {
 				return true // Belongs to another concurrent client on the same mailbox
 			}
 			c.enqueueDelete(d.UID)
-			c.DraftsRecv.Add(1)
 			now := time.Now()
+			// TR-07: Enforce envelope timestamp freshness (±5m skew) on S2C drafts too!
+			if !isEnvelopeTimestampFresh(env.Timestamp, now, maxEnvelopeClockSkew) {
+				return true
+			}
+			c.DraftsRecv.Add(1)
 			lastActivity = now
 			lastRxAt = now
 

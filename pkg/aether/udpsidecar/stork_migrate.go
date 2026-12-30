@@ -76,6 +76,21 @@ func (o MigrationOffer) DirectAddr() string {
 	return net.JoinHostPort(o.DirectHost, strconv.Itoa(int(o.DirectPort)))
 }
 
+// ValidateMigrationOffer verifies a presented Stork migration challenge nonce against
+// a server-issued MigrationOffer's Nonce and ExpiresUnix timestamp in constant time.
+func ValidateMigrationOffer(offer MigrationOffer, presentedNonce []byte, now time.Time) error {
+	if offer.ExpiresUnix <= 0 || now.Unix() > offer.ExpiresUnix {
+		return errors.New("stork: migration offer expired")
+	}
+	if len(presentedNonce) != migrationNonceLen {
+		return errors.New("stork: invalid migration challenge nonce length")
+	}
+	if subtle.ConstantTimeCompare(presentedNonce, offer.Nonce[:]) != 1 {
+		return errors.New("stork: migration challenge nonce mismatch")
+	}
+	return nil
+}
+
 // Marshal encodes MigrationOffer into a compact binary payload (29 + len(DirectHost) bytes).
 func (o MigrationOffer) Marshal() ([]byte, error) {
 	if o.DirectHost == "" || len(o.DirectHost) > migrationMaxHostLen || o.DirectPort == 0 {

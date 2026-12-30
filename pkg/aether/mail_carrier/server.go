@@ -299,7 +299,17 @@ func (s *Server) enqueueDelete(uid imap.UID) {
 	}
 }
 
+func (s *Server) tombstoneTTL() time.Duration {
+	minTTL := 2*maxEnvelopeClockSkew + time.Minute
+	if s.cfg.SessionIdleTimeout > minTTL {
+		return s.cfg.SessionIdleTimeout
+	}
+	return minTTL
+}
+
 func (s *Server) removeConn(connID [8]byte) {
+	now := time.Now().Unix()
+	tombCutoff := now - int64(s.tombstoneTTL()/time.Second)
 	s.mu.Lock()
 	if _, ok := s.conns[connID]; ok {
 		delete(s.conns, connID)
@@ -310,9 +320,30 @@ func (s *Server) removeConn(connID [8]byte) {
 			}
 		}
 	}
-	if len(s.closedConns) < 1024 {
-		s.closedConns[connID] = time.Now().Unix()
+	// TR-05 / TR-07: Always tombstone closed/evicted connIDs; evict expired/oldest if cap reached.
+	if len(s.closedConns) >= 4096 {
+		for id, ts := range s.closedConns {
+			if ts < tombCutoff {
+				delete(s.closedConns, id)
+			}
+		}
+		if len(s.closedConns) >= 4096 {
+			var oldestID [8]byte
+			var oldestTS int64
+			first := true
+			for id, ts := range s.closedConns {
+				if first || ts < oldestTS {
+					oldestID = id
+					oldestTS = ts
+					first = false
+				}
+			}
+			if !first {
+				delete(s.closedConns, oldestID)
+			}
+		}
 	}
+	s.closedConns[connID] = now
 	s.mu.Unlock()
 }
 
@@ -486,8 +517,12 @@ func (s *Server) rxLoop(initUIDValidity uint32) {
 				return true // Ignore unrelated drafts or forged/corrupted drafts
 			}
 			s.enqueueDelete(d.UID)
-			s.DraftsRecv.Add(1)
 			now := time.Now()
+			// TR-07: Enforce envelope timestamp freshness (±5m skew) to block cross-restart/stale replays!
+			if !isEnvelopeTimestampFresh(env.Timestamp, now, maxEnvelopeClockSkew) {
+				return true
+			}
+			s.DraftsRecv.Add(1)
 			lastActivity = now
 
 			if env.Flags&FlagFIN != 0 {
@@ -498,9 +533,10 @@ func (s *Server) rxLoop(initUIDValidity uint32) {
 				return true
 			}
 
-			// Every envelope here passed keyed BLAKE3-MAC auth; allow creation even if parallel TX
-			// worker delivered Seq=2 milliseconds ahead of Seq=1 (closedConns prevents resurrection).
-			sc, _ := s.getOrCreateConn(env.ConnID, true)
+			// TR-07: Reject non-Seq-1 creation of new serverConn so replayed/forged Seq>1 drafts
+			// cannot occupy MaxServerConns slots waiting indefinitely for Seq=1!
+			allowCreate := env.Seq == 1
+			sc, _ := s.getOrCreateConn(env.ConnID, allowCreate)
 			if sc == nil {
 				return true
 			}
@@ -510,8 +546,12 @@ func (s *Server) rxLoop(initUIDValidity uint32) {
 				sc.closeLocal(true)
 				return true
 			}
+			// TR-05: Non-blocking TryPush prevents one stalled connID from deadlocking Server.rxLoop!
 			for _, pay := range ready {
-				_ = sc.rxQueue.Push(pay)
+				if perr := sc.rxQueue.TryPush(pay); perr != nil {
+					sc.closeLocal(true)
+					break
+				}
 			}
 			return true
 		})
@@ -868,7 +908,9 @@ func (s *Server) gcLoop() {
 		case <-s.ctx.Done():
 			return
 		case <-t.C:
-			cutoff := time.Now().Add(-s.cfg.SessionIdleTimeout).Unix()
+			now := time.Now()
+			cutoff := now.Add(-s.cfg.SessionIdleTimeout).Unix()
+			tombCutoff := now.Add(-s.tombstoneTTL()).Unix()
 			var expired []*serverConn
 			s.mu.Lock()
 			for _, sc := range s.conns {
@@ -877,7 +919,7 @@ func (s *Server) gcLoop() {
 				}
 			}
 			for id, closedAt := range s.closedConns {
-				if closedAt < cutoff {
+				if closedAt < tombCutoff {
 					delete(s.closedConns, id)
 				}
 			}

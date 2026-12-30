@@ -144,7 +144,32 @@ func openChromeH2Stream(ctx context.Context, conn net.Conn, sni, path string, he
 
 	go st.readLoop()
 
-	hdr := <-st.headersCh
+	// TR-08: Always select on ctx.Done() and st.readDone so openChromeH2Stream can never wedge.
+	var hdr h2ResponseHeaders
+	select {
+	case h, ok := <-st.headersCh:
+		if ok {
+			hdr = h
+		} else {
+			hdr = h2ResponseHeaders{err: io.EOF}
+		}
+	case <-st.readDone:
+		select {
+		case h, ok := <-st.headersCh:
+			if ok {
+				hdr = h
+			} else {
+				hdr = h2ResponseHeaders{err: io.EOF}
+			}
+		default:
+			hdr = h2ResponseHeaders{err: io.EOF}
+		}
+	case <-ctx.Done():
+		dialState.CompareAndSwap(0, 2)
+		close(dialDone)
+		_ = st.Close()
+		return nil, fmt.Errorf("h2connect dial canceled: %w", ctx.Err())
+	}
 	established := dialState.CompareAndSwap(0, 1)
 	close(dialDone)
 	if !established {
@@ -289,7 +314,6 @@ func (s *chromeH2Stream) creditRxWindow(n int64) {
 }
 
 func (s *chromeH2Stream) readLoop() {
-	defer close(s.readDone)
 	headersSent := false
 	deliverHeader := func(h h2ResponseHeaders) {
 		if !headersSent {
@@ -297,6 +321,12 @@ func (s *chromeH2Stream) readLoop() {
 			s.headersCh <- h
 		}
 	}
+	// TR-08: Always guarantee headersCh is signaled/closed on any exit path.
+	defer func() {
+		deliverHeader(h2ResponseHeaders{err: io.EOF})
+		close(s.headersCh)
+		close(s.readDone)
+	}()
 
 	for {
 		f, err := s.fr.ReadFrame()
@@ -373,9 +403,20 @@ func (s *chromeH2Stream) readLoop() {
 
 		case *http2.DataFrame:
 			if fr.StreamID == chromeStreamID {
+				// TR-08: Reject HTTP/2 DATA received before response HEADERS as a protocol error.
+				if !headersSent {
+					perr := errors.New("h2connect: data frame received before headers")
+					deliverHeader(h2ResponseHeaders{err: perr})
+					s.markWriteClosed(perr)
+					_ = s.rxPipe.Close()
+					return
+				}
 				data := fr.Data()
 				if len(data) > 0 {
 					if _, werr := s.rxPipe.Write(data); werr != nil {
+						deliverHeader(h2ResponseHeaders{err: werr})
+						s.markWriteClosed(werr)
+						_ = s.rxPipe.Close()
 						return
 					}
 				}

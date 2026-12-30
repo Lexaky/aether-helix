@@ -45,8 +45,11 @@ const (
 
 	maxAnyTLSReadBufBytes = 2 * 1024 * 1024 // CODE-P2-06: strict 2 MiB cap on early readBuf
 
-	anytlsSmallBufCap = 4096
-	anytlsLargeBufCap = 5 + 32768 + 16384 // 49157B max single AnyTLS frame
+	anytlsSmallBufCap    = 4096
+	anytlsLargeBufCap    = 5 + 32768 + 16384 // 49157B max single AnyTLS frame
+	heartRateBurst       = 4
+	heartRateRefillNs    = int64(50 * time.Millisecond) // TR-16: max 20 heartbeats/sec per stream
+	schemeUpdateMinGapNs = int64(time.Second)           // TR-16: rate-limit ParsePaddingScheme CPU on client
 )
 
 var (
@@ -108,9 +111,16 @@ type paddedStream struct {
 	rng            *randv2.Rand
 	padRng         *randv2.ChaCha8
 	closed         atomic.Bool
+	isServer       bool
 	scheme         atomic.Pointer[PaddingScheme]
 	onSchemeUpdate func(*PaddingScheme)
 	pongCh         chan struct{}
+
+	// TR-16: Rate limit state for cmdHeartRequest and client cmdUpdatePaddingScheme (accessed under rMu).
+	heartTokens     int
+	heartLastNs     int64
+	schemeUpdCount  int
+	schemeUpdLastNs int64
 }
 
 func newPaddedStream(r io.ReadCloser, w io.Writer, flush func(), closeW func() error, scheme *PaddingScheme, onSchemeUpdate func(*PaddingScheme)) *paddedStream {
@@ -320,6 +330,17 @@ func (p *paddedStream) readLocked(dst []byte, stopOnPong bool) (int, error) {
 			continue
 
 		case cmdUpdatePaddingScheme:
+			// TR-16: Server NEVER accepts client-pushed padding schemes (prevents outbound waste amplification).
+			// Client rate-limits ParsePaddingScheme updates to cap CPU cost.
+			if p.isServer {
+				continue
+			}
+			nowNs := time.Now().UnixNano()
+			if p.schemeUpdCount >= 2 && nowNs-p.schemeUpdLastNs < schemeUpdateMinGapNs {
+				continue
+			}
+			p.schemeUpdCount++
+			p.schemeUpdLastNs = nowNs
 			if parsed, err := ParsePaddingScheme(string(payload)); err == nil {
 				p.scheme.Store(parsed)
 				if p.onSchemeUpdate != nil {
@@ -329,10 +350,26 @@ func (p *paddedStream) readLocked(dst []byte, stopOnPong bool) (int, error) {
 			continue
 
 		case cmdHeartRequest:
-			// Reply immediately with randomized-pad cmdHeartResponse (eliminates 31B constant spike).
+			// TR-16: Token-bucket rate limit cmdHeartRequest responses to prevent outbound flood amplification.
+			nowNs := time.Now().UnixNano()
+			if p.heartLastNs == 0 {
+				p.heartTokens = heartRateBurst
+				p.heartLastNs = nowNs
+			} else if elapsed := nowNs - p.heartLastNs; elapsed >= heartRateRefillNs {
+				p.heartTokens += int(elapsed / heartRateRefillNs)
+				if p.heartTokens > heartRateBurst {
+					p.heartTokens = heartRateBurst
+				}
+				p.heartLastNs = nowNs
+			}
+			if p.heartTokens <= 0 {
+				continue
+			}
+			p.heartTokens--
+			// Reply with bounded randomized-pad cmdHeartResponse (16..47B).
 			var pb [1]byte
 			_, _ = rand.Read(pb[:])
-			padLen := 24 + int(pb[0]%96)
+			padLen := 16 + int(pb[0]%32)
 			_ = p.writeRawFrame(cmdHeartResponse, nil, padLen)
 			continue
 
@@ -432,10 +469,11 @@ func (p *paddedStream) Close() error {
 
 // ServerOptions configures AnyTLS v2 server behavior.
 type ServerOptions struct {
-	PaddingScheme  string           // Optional custom declarative PaddingScheme (defaults to DefaultPaddingSchemeRaw)
-	AllowEKMAuth   bool             // Enforce RFC 5705 EKM channel-bound auth (closes static X-Stream-Auth downgrade!)
-	RequireEKMAuth bool             // Explicit alias for enforcing EKM V2 auth
-	ReplayCache    *fep.ReplayCache // Optional ReplayCache for EKM nonce anti-replay
+	PaddingScheme                 string           // Optional custom declarative PaddingScheme (defaults to DefaultPaddingSchemeRaw)
+	AllowEKMAuth                  bool             // Kept for API compatibility (EKM V2 auth is now enforced by default)
+	RequireEKMAuth                bool             // Explicit alias for enforcing EKM V2 auth (default true)
+	AllowInsecureLegacyStaticAuth bool             // Explicitly opt out of mandatory EKM V2 auth (legacy/tests only)
+	ReplayCache                   *fep.ReplayCache // Optional ReplayCache for EKM nonce anti-replay
 }
 
 type Server struct {
@@ -457,10 +495,17 @@ func NewServerWithOptions(psk string, opts ServerOptions, onStream func(io.ReadW
 	if rc == nil {
 		rc = fep.NewReplayCache()
 	}
+	// TR-02: Never derive a valid authTok when psk == ""; fail closed on empty PSK!
+	authTok := ""
+	if psk != "" {
+		authTok = AuthToken(psk)
+	}
+	// TR-16: Enforce RFC 5705 EKM V2 auth by default unless explicitly opted out.
+	enforceEKM := !opts.AllowInsecureLegacyStaticAuth || opts.RequireEKMAuth
 	s := &Server{
 		psk:        psk,
-		authTok:    AuthToken(psk),
-		enforceEKM: opts.AllowEKMAuth || opts.RequireEKMAuth,
+		authTok:    authTok,
+		enforceEKM: enforceEKM,
 		onStream:   onStream,
 		rc:         rc,
 	}
@@ -494,7 +539,8 @@ func (s *Server) PaddingScheme() *PaddingScheme {
 }
 
 func (s *Server) verifyAuth(r *http.Request) bool {
-	if r.Method != http.MethodPost {
+	// TR-02: Fail closed immediately when PSK is empty (disabled legacy PSK can never authenticate!).
+	if s.psk == "" || r.Method != http.MethodPost {
 		return false
 	}
 	// 1. RFC 5705 EKM channel-bound + single-use nonce token (AUD-01 / CODE-P1-04).
@@ -561,6 +607,7 @@ func (s *Server) HandleHTTP(w http.ResponseWriter, r *http.Request, fallback htt
 	}
 
 	ps := newPaddedStream(r.Body, w, fl.Flush, nil, activeScheme, nil)
+	ps.isServer = true
 	defer func() {
 		_ = ps.Close()
 		// Fence in-flight background writers (e.g. conflux txLegLoop) before returning
@@ -593,8 +640,9 @@ type PoolOptions struct {
 	EnableIdlePool     bool                                                                            // Enable background pre-warmed idle session pool with heartbeat
 	IdlePoolSize       int                                                                             // Target warmed idle streams when EnableIdlePool is true (default 2)
 	IdleSessionTimeout time.Duration                                                                   // Max idle age before eviction (default 60s)
-	HeartbeatInterval  time.Duration                                                                   // Heartbeat ping/pong cadence on idle streams (default 20s)
-	CustomDialTLS      func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) // Optional custom TLS dialer (tests)
+	HeartbeatInterval             time.Duration                                                                   // Heartbeat ping/pong cadence on idle streams (default 20s)
+	AllowInsecureLegacyStaticAuth bool                                                                            // Explicitly allow legacy static X-Stream-Auth fallback if EKM fails (default false)
+	CustomDialTLS                 func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) // Optional custom TLS dialer (tests)
 }
 
 type idleStreamEntry struct {
@@ -828,7 +876,15 @@ func (p *ClientPool) getOrDialH2Conn(ctx context.Context) (*http2.ClientConn, []
 	if err != nil {
 		return nil, nil, err
 	}
-	ekm, _ := reality.ExportKeyingMaterial(tlsConn, reality.DefaultEKMLabel, nil, 32)
+	// TR-16: Fail closed on ExportKeyingMaterial error instead of silently downgrading to static X-Stream-Auth!
+	ekm, ekmErr := reality.ExportKeyingMaterial(tlsConn, reality.DefaultEKMLabel, nil, 32)
+	if (ekmErr != nil || len(ekm) != 32) && !p.opts.AllowInsecureLegacyStaticAuth {
+		_ = tlsConn.Close()
+		if ekmErr == nil {
+			ekmErr = errors.New("empty EKM")
+		}
+		return nil, nil, fmt.Errorf("anytls_tcp: EKM export failed: %w", ekmErr)
+	}
 	cc, err := p.tr.NewClientConn(tlsConn)
 	if err != nil {
 		_ = tlsConn.Close()
@@ -1071,6 +1127,9 @@ func (p *ClientPool) OpenStream(ctx context.Context) (io.ReadWriteCloser, error)
 }
 
 func (p *ClientPool) dialFreshStream(ctx context.Context) (*paddedStream, error) {
+	if p.psk == "" {
+		return nil, errors.New("anytls_tcp: empty PSK refused")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1092,15 +1151,21 @@ func (p *ClientPool) dialFreshStream(ctx context.Context) (*paddedStream, error)
 		}
 		scheme := p.activeScheme.Load()
 		req.Header.Set("Content-Type", "application/octet-stream")
-		// CODE-P1-04 fix: Send RFC 5705 EKM V2 channel-bound auth + 16B single-use nonce!
+		// CODE-P1-04 / TR-16: Send RFC 5705 EKM V2 channel-bound auth + 16B single-use nonce;
+		// fail closed rather than silently downgrading to static X-Stream-Auth!
 		if len(ekm) == 32 {
 			var nb [16]byte
 			_, _ = rand.Read(nb[:])
 			nonceHex := hex.EncodeToString(nb[:])
 			req.Header.Set(HeaderStreamNonce, nonceHex)
 			req.Header.Set(HeaderStreamAuthV2, ComputeChannelAuthToken(p.psk, ekm, nonceHex))
-		} else {
+		} else if p.opts.AllowInsecureLegacyStaticAuth {
 			req.Header.Set(HeaderStreamAuth, p.authTok)
+		} else {
+			cancel()
+			_ = pr.Close()
+			_ = pw.Close()
+			return nil, errors.New("anytls_tcp: refusing downgrade to static X-Stream-Auth without EKM")
 		}
 		req.Header.Set(HeaderAnyTLSVersion, "2")
 		if scheme != nil {

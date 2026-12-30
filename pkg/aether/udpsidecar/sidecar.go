@@ -2,7 +2,10 @@ package udpsidecar
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -24,29 +27,160 @@ import (
 // =============================================================================
 
 const (
-	probeTimeout      = 450 * time.Millisecond
-	probeInterval     = 2 * time.Second
-	maxMissedProbes   = 3
-	udpPeerIdleExpiry = 45 * time.Second
+	probeTimeout        = 450 * time.Millisecond
+	probeInterval       = 2 * time.Second
+	maxMissedProbes     = 3
+	udpPeerIdleExpiry   = 45 * time.Second
+	maxDatagramFECFlows = 64
+	maxProbeEchoBytes   = 64
+	pathChallengeLen    = 16
+	pathChallengeTTL    = 10 * time.Second
+	probeRateBurst      = 8
+	probeRateRefillNs   = int64(100 * time.Millisecond)
+	chalRateBurst       = 4
+	chalRateRefillNs    = int64(200 * time.Millisecond)
 )
 
+type flowFECEntry struct {
+	fecDec   *fecDecoder
+	rlncEnc  *SWRLNCEncoder
+	rlncDec  *SWRLNCDecoder
+	dgramCnt atomic.Uint32
+	lastUsed atomic.Int64
+}
+
+type flowFECMap struct {
+	mu    sync.Mutex
+	flows map[uint32]*flowFECEntry
+}
+
+func newFlowFECMap() *flowFECMap {
+	return &flowFECMap{
+		flows: make(map[uint32]*flowFECEntry, 8),
+	}
+}
+
+func (m *flowFECMap) getOrCreate(flowID uint32) *flowFECEntry {
+	now := time.Now().UnixNano()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if e, ok := m.flows[flowID]; ok {
+		e.lastUsed.Store(now)
+		return e
+	}
+	if len(m.flows) >= maxDatagramFECFlows {
+		var oldestID uint32
+		var oldestTs int64
+		first := true
+		for id, e := range m.flows {
+			ts := e.lastUsed.Load()
+			if first || ts < oldestTs {
+				oldestID = id
+				oldestTs = ts
+				first = false
+			}
+		}
+		if !first {
+			delete(m.flows, oldestID)
+		}
+	}
+	e := &flowFECEntry{
+		fecDec:  newFECDecoder(256),
+		rlncEnc: NewSWRLNCEncoder(8),
+		rlncDec: NewSWRLNCDecoder(256),
+	}
+	e.lastUsed.Store(now)
+	m.flows[flowID] = e
+	return e
+}
+
+type keySlot struct {
+	gen      uint64
+	keys     *SessionKeys
+	txSeq    atomic.Uint64
+	replayMu sync.Mutex
+	replay   replayWindow
+}
+
+type pendingPathChallenge struct {
+	peer          *net.UDPAddr
+	nonce         [pathChallengeLen]byte
+	expiresNs     int64
+	hasProbe      bool
+	probeFlowID   uint32
+	probeSubSeq   uint32
+	probePayload  []byte
+	hasMigrate    bool
+	migrateSubSeq uint32
+	migrateNonce  []byte
+}
+
+func udpAddrEqual(a, b *net.UDPAddr) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Port == b.Port && a.IP.Equal(b.IP) && a.Zone == b.Zone
+}
+
+func cloneUDPAddr(a *net.UDPAddr) *net.UDPAddr {
+	if a == nil {
+		return nil
+	}
+	ip := make(net.IP, len(a.IP))
+	copy(ip, a.IP)
+	return &net.UDPAddr{IP: ip, Port: a.Port, Zone: a.Zone}
+}
+
 type boundServerSession struct {
-	sid       [16]byte
-	sess      *conflux.Session
-	keys      *SessionKeys
-	txSeq     atomic.Uint64
-	peerMu    sync.RWMutex
-	peerAddr  *net.UDPAddr
-	peerSeen  atomic.Int64 // unix nanos
-	replayMu  sync.Mutex
-	replay    replayWindow
-	fecEnc    *fecEncoder
-	fecDec    *fecDecoder
-	rlncEnc   *SWRLNCEncoder
-	rlncDec   *SWRLNCDecoder
-	dgramCnt  atomic.Uint32
-	bulkMu    sync.Mutex
-	bulks     map[uint32]*BulkStream
+	sid  [16]byte
+	sess *conflux.Session
+
+	// 2-slot key ring (TR-14 / XV-CP-04): each slot owns independent txSeq & replayWindow.
+	keyMu    sync.RWMutex
+	keyGen   uint64
+	active   *keySlot // active TX key slot
+	prevKeys *keySlot // secondary grace or newly rotated pending key slot
+
+	peerMu        sync.RWMutex
+	peerAddr      *net.UDPAddr
+	peerSeen      atomic.Int64 // unix nanos
+	pendingPath   *pendingPathChallenge
+	migOffer      MigrationOffer
+	hasMigOffer   bool
+	probeTokens   int
+	probeLastNs   int64
+	chalTokens    int
+	chalLastNs    int64
+	flowFEC       *flowFECMap
+	bulkMu        sync.Mutex
+	bulks         map[uint32]*BulkStream
+}
+
+func (b *boundServerSession) activeSlot() *keySlot {
+	b.keyMu.RLock()
+	sl := b.active
+	b.keyMu.RUnlock()
+	return sl
+}
+
+func (b *boundServerSession) lookupSlot(tok [8]byte) (*keySlot, bool) {
+	b.keyMu.RLock()
+	defer b.keyMu.RUnlock()
+	if b.active != nil && b.active.keys.Token == tok {
+		return b.active, false
+	}
+	if b.prevKeys != nil && b.prevKeys.keys.Token == tok {
+		return b.prevKeys, b.prevKeys.gen > b.active.gen
+	}
+	return nil, false
+}
+
+func (b *boundServerSession) promoteSlot(sl *keySlot) {
+	b.keyMu.Lock()
+	if b.prevKeys == sl && b.active != nil && sl.gen > b.active.gen {
+		b.prevKeys, b.active = b.active, sl
+	}
+	b.keyMu.Unlock()
 }
 
 func (b *boundServerSession) peer() *net.UDPAddr {
@@ -56,11 +190,57 @@ func (b *boundServerSession) peer() *net.UDPAddr {
 	return a
 }
 
+func (b *boundServerSession) isPeerIdle() bool {
+	seen := b.peerSeen.Load()
+	if seen == 0 {
+		return true
+	}
+	return time.Now().UnixNano()-seen > int64(udpPeerIdleExpiry)
+}
+
 func (b *boundServerSession) setPeer(a *net.UDPAddr) {
 	b.peerMu.Lock()
-	b.peerAddr = a
+	b.peerAddr = cloneUDPAddr(a)
 	b.peerMu.Unlock()
 	b.peerSeen.Store(time.Now().UnixNano())
+}
+
+func (b *boundServerSession) allowProbeLocked(nowNs int64) bool {
+	if b.probeLastNs == 0 {
+		b.probeTokens = probeRateBurst
+		b.probeLastNs = nowNs
+	} else if elapsed := nowNs - b.probeLastNs; elapsed >= probeRateRefillNs {
+		add := int(elapsed / probeRateRefillNs)
+		b.probeTokens += add
+		if b.probeTokens > probeRateBurst {
+			b.probeTokens = probeRateBurst
+		}
+		b.probeLastNs = nowNs
+	}
+	if b.probeTokens <= 0 {
+		return false
+	}
+	b.probeTokens--
+	return true
+}
+
+func (b *boundServerSession) allowChallengeLocked(nowNs int64) bool {
+	if b.chalLastNs == 0 {
+		b.chalTokens = chalRateBurst
+		b.chalLastNs = nowNs
+	} else if elapsed := nowNs - b.chalLastNs; elapsed >= chalRateRefillNs {
+		add := int(elapsed / chalRateRefillNs)
+		b.chalTokens += add
+		if b.chalTokens > chalRateBurst {
+			b.chalTokens = chalRateBurst
+		}
+		b.chalLastNs = nowNs
+	}
+	if b.chalTokens <= 0 {
+		return false
+	}
+	b.chalTokens--
+	return true
 }
 
 // Server listens on a single shared UDP port and dispatches packets in O(1) to bound Conflux sessions.
@@ -70,17 +250,17 @@ type Server struct {
 	onBulkStream   func(sess *conflux.Session, st *BulkStream)
 	bulkTargetMbps int
 
-	mu        sync.RWMutex
-	byToken   map[[8]byte]*boundServerSession
-	bySID     map[[16]byte]*boundServerSession
-	prevTok   map[[16]byte][8]byte // Grace previous token across HLX9 PQRefreshEvery rotation!
-	closed    chan struct{}
-	closeOnce sync.Once
+	mu            sync.RWMutex
+	byToken       map[[8]byte]*boundServerSession
+	bySID         map[[16]byte]*boundServerSession
+	pendingOffers map[[16]byte]MigrationOffer
+	closed        chan struct{}
+	closeOnce     sync.Once
 
-	PacketsIn       atomic.Int64
-	PacketsOut      atomic.Int64
-	PacketsDropped  atomic.Int64
-	FECRecovered    atomic.Int64
+	PacketsIn      atomic.Int64
+	PacketsOut     atomic.Int64
+	PacketsDropped atomic.Int64
+	FECRecovered   atomic.Int64
 }
 
 // StartServer starts a single-socket Helix-UDP-Sidecar listener (e.g. ":443").
@@ -103,7 +283,7 @@ func StartServer(listenAddr string, serverStaticPub []byte, fallbackKey string, 
 		bulkTargetMbps: 100,
 		byToken:        make(map[[8]byte]*boundServerSession),
 		bySID:          make(map[[16]byte]*boundServerSession),
-		prevTok:        make(map[[16]byte][8]byte),
+		pendingOffers:  make(map[[16]byte]MigrationOffer),
 		closed:         make(chan struct{}),
 	}
 	go s.readLoop()
@@ -118,6 +298,39 @@ func (s *Server) Addr() net.Addr {
 	return s.conn.LocalAddr()
 }
 
+// RegisterMigrationOffer records a server-issued Stork MigrationOffer for session sid
+// so incoming pktMigrateProbe packets are validated against offer.Nonce and offer.ExpiresUnix.
+func (s *Server) RegisterMigrationOffer(sid [16]byte, offer MigrationOffer) error {
+	if s == nil {
+		return errors.New("udpsidecar: nil server")
+	}
+	if offer.ExpiresUnix <= 0 {
+		return errors.New("stork: migration offer missing expiry")
+	}
+	s.mu.Lock()
+	bs := s.bySID[sid]
+	if bs == nil {
+		if len(s.pendingOffers) >= 4096 {
+			nowSec := time.Now().Unix()
+			for k, v := range s.pendingOffers {
+				if v.ExpiresUnix <= nowSec {
+					delete(s.pendingOffers, k)
+				}
+			}
+		}
+		s.pendingOffers[sid] = offer
+		s.mu.Unlock()
+		return nil
+	}
+	s.mu.Unlock()
+
+	bs.peerMu.Lock()
+	bs.migOffer = offer
+	bs.hasMigOffer = true
+	bs.peerMu.Unlock()
+	return nil
+}
+
 // BindSession registers a Conflux session's HLX9 SessionMaster for O(1) UDP fast-path dispatch
 // and installs a lock-free server -> client native UDP datagram fast-path hook on sess!
 func (s *Server) BindSession(sess *conflux.Session, master [32]byte) error {
@@ -128,65 +341,76 @@ func (s *Server) BindSession(sess *conflux.Session, master [32]byte) error {
 	if err != nil {
 		return err
 	}
-	bs := &boundServerSession{
-		sid:     sess.ID,
-		sess:    sess,
-		keys:    keys,
-		fecEnc:  newFECEncoder(defaultDgramFECGroupSize),
-		fecDec:  newFECDecoder(256),
-		rlncEnc: NewSWRLNCEncoder(8),
-		rlncDec: NewSWRLNCDecoder(256),
-		bulks:   make(map[uint32]*BulkStream),
-	}
 
 	s.mu.Lock()
 	if old, ok := s.bySID[sess.ID]; ok {
-		// If the session is ALREADY bound with an active UDP peer, keep the existing live
-		// UDP session keys intact across secondary TCP leg HLX9 PQRefreshEvery rotations so
-		// live UDP datagrams/BulkStreams NEVER blackhole when leg #5 rotates SessionMaster!
-		// Still index the new token pointing to the active session as a grace alias.
-		if old.peer() != nil && old.keys.Token != keys.Token {
-			if prev, hasPrev := s.prevTok[sess.ID]; hasPrev && prev != old.keys.Token {
-				delete(s.byToken, prev)
-			}
-			s.prevTok[sess.ID] = keys.Token
-			s.byToken[keys.Token] = old
+		old.keyMu.Lock()
+		// TR-14: Idempotent re-bind with the SAME Token must NEVER reset txSeq, replayWindow,
+		// or orphan active BulkStreams (prevents ChaCha20-Poly1305 nonce reuse!).
+		if (old.active != nil && old.active.keys.Token == keys.Token) ||
+			(old.prevKeys != nil && old.prevKeys.keys.Token == keys.Token) {
+			old.keyMu.Unlock()
 			s.mu.Unlock()
 			return nil
 		}
-		if prev, hasPrev := s.prevTok[sess.ID]; hasPrev {
-			delete(s.byToken, prev)
-			delete(s.prevTok, sess.ID)
+
+		// TR-14 & XV-CP-04: Genuine PQRefreshEvery rotation (new Token):
+		// Keep a 2-slot key ring so active UDP peers continue uninterrupted on old.active,
+		// while newly attached/rotated clients authenticate under newSlot and atomically promote it!
+		old.keyGen++
+		newSlot := &keySlot{gen: old.keyGen, keys: keys}
+		if old.prevKeys != nil && old.prevKeys.keys.Token != old.active.keys.Token {
+			delete(s.byToken, old.prevKeys.keys.Token)
 		}
-		if old.keys.Token != keys.Token {
-			// Retain old token as grace alias pointing to old session keys? No peer yet -> clean replace
-			delete(s.byToken, old.keys.Token)
+		if old.peer() != nil {
+			// Live peer exists: preserve old.active for TX; store newSlot in prevKeys awaiting C2S promotion.
+			old.prevKeys = newSlot
+		} else {
+			// No active peer yet: activate newSlot immediately and keep old.active as grace slot.
+			old.prevKeys = old.active
+			old.active = newSlot
 		}
+		s.byToken[keys.Token] = old
+		old.keyMu.Unlock()
+		s.mu.Unlock()
+		return nil
+	}
+
+	bs := &boundServerSession{
+		sid:     sess.ID,
+		sess:    sess,
+		keyGen:  1,
+		active:  &keySlot{gen: 1, keys: keys},
+		flowFEC: newFlowFECMap(),
+		bulks:   make(map[uint32]*BulkStream),
+	}
+	if offer, hasOff := s.pendingOffers[sess.ID]; hasOff {
+		delete(s.pendingOffers, sess.ID)
+		bs.migOffer = offer
+		bs.hasMigOffer = true
 	}
 	s.bySID[sess.ID] = bs
 	s.byToken[keys.Token] = bs
 	s.mu.Unlock()
 
 	// Install server -> client UDP fast-path on sess; automatically returns false (TCP fallback)
-	// if client hasn't probed UDP yet or UDP peer went idle!
+	// if client hasn't validated UDP yet or UDP peer went idle!
 	sess.SetDatagramFastPath(func(flowID uint32, seq uint32, payload []byte) bool {
 		if len(payload) > maxUDPPayload {
 			return false
 		}
 		peer := bs.peer()
-		if peer == nil {
-			return false
-		}
-		if time.Now().UnixNano()-bs.peerSeen.Load() > int64(udpPeerIdleExpiry) {
+		if peer == nil || bs.isPeerIdle() {
 			return false
 		}
 		if err := s.sendBound(bs, peer, pktDatagram, flowID, seq, payload, true); err != nil {
 			return false
 		}
 		if len(payload) <= maxFECSmallDgramBytes {
-			bs.rlncEnc.AddSource(seq, payload)
-			if bs.dgramCnt.Add(1)%4 == 0 {
-				if coded, ready := bs.rlncEnc.EmitCoded(); ready {
+			fe := bs.flowFEC.getOrCreate(flowID)
+			fe.rlncEnc.AddSource(seq, payload)
+			if fe.dgramCnt.Add(1)%4 == 0 {
+				if coded, ready := fe.rlncEnc.EmitCoded(); ready {
 					_ = s.sendBound(bs, peer, pktDatagramRLNC, flowID, seq, coded, false)
 				}
 			}
@@ -202,30 +426,41 @@ func (s *Server) UnbindSession(sid [16]byte) {
 		return
 	}
 	s.mu.Lock()
+	delete(s.pendingOffers, sid)
 	bs, ok := s.bySID[sid]
 	if ok {
 		delete(s.bySID, sid)
-		delete(s.byToken, bs.keys.Token)
-		if prev, hasPrev := s.prevTok[sid]; hasPrev {
-			delete(s.byToken, prev)
-			delete(s.prevTok, sid)
+		bs.keyMu.RLock()
+		if bs.active != nil {
+			delete(s.byToken, bs.active.keys.Token)
 		}
+		if bs.prevKeys != nil {
+			delete(s.byToken, bs.prevKeys.keys.Token)
+		}
+		bs.keyMu.RUnlock()
 	}
 	s.mu.Unlock()
 	if ok && bs != nil {
 		bs.sess.SetDatagramFastPath(nil)
 		bs.bulkMu.Lock()
+		streams := make([]*BulkStream, 0, len(bs.bulks))
 		for _, st := range bs.bulks {
-			_ = st.Close()
+			streams = append(streams, st)
 		}
 		bs.bulks = nil
 		bs.bulkMu.Unlock()
+		for _, st := range streams {
+			_ = st.Close()
+		}
 	}
 }
 
-func (s *Server) sendBound(bs *boundServerSession, peer *net.UDPAddr, pktType byte, flowID, subSeq uint32, payload []byte, jitterPad bool) error {
-	seq := bs.txSeq.Add(1)
-	wire, err := SealPacket(nil, bs.keys, false, seq, pktType, flowID, subSeq, payload, jitterPad)
+func (s *Server) sendBoundWithSlot(slot *keySlot, peer *net.UDPAddr, pktType byte, flowID, subSeq uint32, payload []byte, jitterPad bool) error {
+	if slot == nil || slot.keys == nil || peer == nil {
+		return io.ErrClosedPipe
+	}
+	seq := slot.txSeq.Add(1)
+	wire, err := SealPacket(nil, slot.keys, false, seq, pktType, flowID, subSeq, payload, jitterPad)
 	if err != nil {
 		return err
 	}
@@ -234,6 +469,10 @@ func (s *Server) sendBound(bs *boundServerSession, peer *net.UDPAddr, pktType by
 	}
 	s.PacketsOut.Add(1)
 	return nil
+}
+
+func (s *Server) sendBound(bs *boundServerSession, peer *net.UDPAddr, pktType byte, flowID, subSeq uint32, payload []byte, jitterPad bool) error {
+	return s.sendBoundWithSlot(bs.activeSlot(), peer, pktType, flowID, subSeq, payload, jitterPad)
 }
 
 func (s *Server) readLoop() {
@@ -252,94 +491,288 @@ func (s *Server) readLoop() {
 			s.PacketsDropped.Add(1)
 			continue
 		}
-		raw := buf[:n]
-		tok, pktSeq, ok := UnmaskHeader(s.obfsSeed, raw)
-		if !ok {
-			s.PacketsDropped.Add(1)
-			continue
-		}
-		s.mu.RLock()
-		bs := s.byToken[tok]
-		s.mu.RUnlock()
-		if bs == nil || bs.sess.IsClosed() {
-			// Silent drop: zero bytes sent back (immune to active probing & amplification!)
-			s.PacketsDropped.Add(1)
-			continue
-		}
-		pkt, err := OpenPacket(bs.keys, true, pktSeq, raw)
-		if err != nil {
-			s.PacketsDropped.Add(1)
-			continue
-		}
-		// AUD-04: Anti-replay window updated strictly AFTER AEAD auth succeeds!
-		bs.replayMu.Lock()
-		accepted := bs.replay.CheckAndAccept(pktSeq)
-		bs.replayMu.Unlock()
-		if !accepted {
-			s.PacketsDropped.Add(1)
-			continue
-		}
+		s.handleRawPacket(buf[:n], peer)
+	}
+}
 
-		// Authenticated packet: update roaming NAT address atomically!
-		bs.setPeer(peer)
-		s.PacketsIn.Add(1)
+func (s *Server) handleRawPacket(raw []byte, peer *net.UDPAddr) {
+	// TR-01: Per-packet panic recovery guard so malformed packets can never crash the process.
+	defer func() {
+		if recover() != nil {
+			s.PacketsDropped.Add(1)
+		}
+	}()
 
-		switch pkt.Type {
-		case pktProbeReq:
-			_ = s.sendBound(bs, peer, pktProbeResp, pkt.FlowID, pkt.SubSeq, pkt.Payload, true)
-		case pktMigrateProbe:
-			// v8.1 Stork connection migration PATH_CHALLENGE -> PATH_RESPONSE:
-			// Peer has already proved possession of HLX9 SessionMaster via AEAD + anti-replay!
-			_ = s.sendBound(bs, peer, pktMigrateOK, pkt.FlowID, pkt.SubSeq, pkt.Payload, true)
-		case pktDatagram:
-			if len(pkt.Payload) <= maxFECSmallDgramBytes {
-				bs.fecDec.RecordData(pkt.SubSeq, pkt.Payload)
-				for _, rp := range bs.rlncDec.AddSource(pkt.SubSeq, pkt.Payload) {
-					s.FECRecovered.Add(1)
-					bs.sess.DeliverExternalDatagram(pkt.FlowID, rp.Seq, rp.Data)
+	tok, pktSeq, ok := UnmaskHeader(s.obfsSeed, raw)
+	if !ok {
+		s.PacketsDropped.Add(1)
+		return
+	}
+	s.mu.RLock()
+	bs := s.byToken[tok]
+	s.mu.RUnlock()
+	if bs == nil || bs.sess.IsClosed() {
+		// Silent drop: zero bytes sent back (immune to active probing & amplification!)
+		s.PacketsDropped.Add(1)
+		return
+	}
+	slot, shouldPromote := bs.lookupSlot(tok)
+	if slot == nil {
+		s.PacketsDropped.Add(1)
+		return
+	}
+	pkt, err := OpenPacket(slot.keys, true, pktSeq, raw)
+	if err != nil {
+		s.PacketsDropped.Add(1)
+		return
+	}
+	// AUD-04: Anti-replay window updated strictly AFTER AEAD auth succeeds!
+	slot.replayMu.Lock()
+	accepted := slot.replay.CheckAndAccept(pktSeq)
+	slot.replayMu.Unlock()
+	if !accepted {
+		s.PacketsDropped.Add(1)
+		return
+	}
+	if shouldPromote {
+		bs.promoteSlot(slot)
+	}
+
+	s.PacketsIn.Add(1)
+	now := time.Now()
+	nowNs := now.UnixNano()
+
+	// TR-03: RFC 9000 §8.2 PATH_RESPONSE validation completes peer address binding/roaming.
+	if pkt.Type == pktPathResponse {
+		var (
+			validated     bool
+			hasProbe      bool
+			probeFlowID   uint32
+			probeSubSeq   uint32
+			probePayload  []byte
+			hasMigrate    bool
+			migrateSubSeq uint32
+			migrateNonce  []byte
+		)
+		bs.peerMu.Lock()
+		pv := bs.pendingPath
+		if pv != nil && nowNs <= pv.expiresNs && udpAddrEqual(pv.peer, peer) &&
+			len(pkt.Payload) == pathChallengeLen && subtle.ConstantTimeCompare(pkt.Payload, pv.nonce[:]) == 1 {
+			bs.peerAddr = cloneUDPAddr(peer)
+			bs.peerSeen.Store(nowNs)
+			validated = true
+			hasProbe = pv.hasProbe
+			probeFlowID = pv.probeFlowID
+			probeSubSeq = pv.probeSubSeq
+			probePayload = pv.probePayload
+			hasMigrate = pv.hasMigrate
+			migrateSubSeq = pv.migrateSubSeq
+			migrateNonce = pv.migrateNonce
+			bs.pendingPath = nil
+		}
+		bs.peerMu.Unlock()
+		if !validated {
+			s.PacketsDropped.Add(1)
+			return
+		}
+		if hasProbe {
+			_ = s.sendBoundWithSlot(slot, peer, pktProbeResp, probeFlowID, probeSubSeq, probePayload, true)
+		}
+		if hasMigrate {
+			_ = s.sendBoundWithSlot(slot, peer, pktMigrateOK, 0, migrateSubSeq, migrateNonce, true)
+		}
+		return
+	}
+
+	switch pkt.Type {
+	case pktProbeReq:
+		// TR-03: Cap ping/probe echo payload <= 64 bytes with per-session rate limit.
+		if len(pkt.Payload) > maxProbeEchoBytes {
+			s.PacketsDropped.Add(1)
+			return
+		}
+		var (
+			alreadyValid bool
+			sendChal     bool
+			chalNonce    [pathChallengeLen]byte
+		)
+		bs.peerMu.Lock()
+		if !bs.allowProbeLocked(nowNs) {
+			bs.peerMu.Unlock()
+			s.PacketsDropped.Add(1)
+			return
+		}
+		if udpAddrEqual(bs.peerAddr, peer) {
+			alreadyValid = true
+			bs.peerSeen.Store(nowNs)
+		} else if bs.allowChallengeLocked(nowNs) {
+			if _, rerr := rand.Read(chalNonce[:]); rerr == nil {
+				payCopy := make([]byte, len(pkt.Payload))
+				copy(payCopy, pkt.Payload)
+				bs.pendingPath = &pendingPathChallenge{
+					peer:         cloneUDPAddr(peer),
+					nonce:        chalNonce,
+					expiresNs:    nowNs + int64(pathChallengeTTL),
+					hasProbe:     true,
+					probeFlowID:  pkt.FlowID,
+					probeSubSeq:  pkt.SubSeq,
+					probePayload: payCopy,
 				}
+				sendChal = true
 			}
-			bs.sess.DeliverExternalDatagram(pkt.FlowID, pkt.SubSeq, pkt.Payload)
-		case pktDatagramFEC:
-			if recSeq, recPay, ok := bs.fecDec.Recover(pkt.Payload); ok {
-				s.FECRecovered.Add(1)
-				bs.sess.DeliverExternalDatagram(pkt.FlowID, recSeq, recPay)
+		}
+		bs.peerMu.Unlock()
+		if alreadyValid {
+			_ = s.sendBoundWithSlot(slot, peer, pktProbeResp, pkt.FlowID, pkt.SubSeq, pkt.Payload, true)
+		} else if sendChal {
+			_ = s.sendBoundWithSlot(slot, peer, pktPathChallenge, pkt.FlowID, pkt.SubSeq, chalNonce[:], true)
+		}
+		return
+
+	case pktMigrateProbe:
+		if len(pkt.Payload) != migrationNonceLen {
+			s.PacketsDropped.Add(1)
+			return
+		}
+		var (
+			sendOK    bool
+			sendChal  bool
+			chalNonce [pathChallengeLen]byte
+		)
+		bs.peerMu.Lock()
+		if bs.hasMigOffer {
+			if err := ValidateMigrationOffer(bs.migOffer, pkt.Payload, now); err != nil {
+				bs.peerMu.Unlock()
+				s.PacketsDropped.Add(1)
+				return
 			}
-		case pktDatagramRLNC:
-			for _, rp := range bs.rlncDec.AddCoded(pkt.Payload) {
+			// Valid single-use server-generated E2E nonce proves reachability in 1 RTT!
+			bs.hasMigOffer = false
+			bs.peerAddr = cloneUDPAddr(peer)
+			bs.peerSeen.Store(nowNs)
+			sendOK = true
+		} else if udpAddrEqual(bs.peerAddr, peer) {
+			if !bs.allowProbeLocked(nowNs) {
+				bs.peerMu.Unlock()
+				s.PacketsDropped.Add(1)
+				return
+			}
+			bs.peerSeen.Store(nowNs)
+			sendOK = true
+		} else if bs.allowChallengeLocked(nowNs) {
+			if _, rerr := rand.Read(chalNonce[:]); rerr == nil {
+				nonceCopy := make([]byte, len(pkt.Payload))
+				copy(nonceCopy, pkt.Payload)
+				bs.pendingPath = &pendingPathChallenge{
+					peer:          cloneUDPAddr(peer),
+					nonce:         chalNonce,
+					expiresNs:     nowNs + int64(pathChallengeTTL),
+					hasMigrate:    true,
+					migrateSubSeq: pkt.SubSeq,
+					migrateNonce:  nonceCopy,
+				}
+				sendChal = true
+			}
+		}
+		bs.peerMu.Unlock()
+		if sendOK {
+			_ = s.sendBoundWithSlot(slot, peer, pktMigrateOK, pkt.FlowID, pkt.SubSeq, pkt.Payload, true)
+		} else if sendChal {
+			_ = s.sendBoundWithSlot(slot, peer, pktPathChallenge, pkt.FlowID, pkt.SubSeq, chalNonce[:], true)
+		}
+		return
+	}
+
+	// TR-03: For data/bulk packets, NEVER switch bs.peerAddr on IP:port change without
+	// RFC 9000 PATH_CHALLENGE / PATH_RESPONSE validation!
+	peerValidated := false
+	var sendRoamChal bool
+	var roamChalNonce [pathChallengeLen]byte
+	bs.peerMu.Lock()
+	if udpAddrEqual(bs.peerAddr, peer) {
+		peerValidated = true
+		bs.peerSeen.Store(nowNs)
+	} else {
+		needChal := bs.pendingPath == nil || nowNs > bs.pendingPath.expiresNs || !udpAddrEqual(bs.pendingPath.peer, peer)
+		if needChal && bs.allowChallengeLocked(nowNs) {
+			if _, rerr := rand.Read(roamChalNonce[:]); rerr == nil {
+				bs.pendingPath = &pendingPathChallenge{
+					peer:      cloneUDPAddr(peer),
+					nonce:     roamChalNonce,
+					expiresNs: nowNs + int64(pathChallengeTTL),
+				}
+				sendRoamChal = true
+			}
+		}
+	}
+	bs.peerMu.Unlock()
+	if sendRoamChal {
+		_ = s.sendBoundWithSlot(slot, peer, pktPathChallenge, 0, 0, roamChalNonce[:], true)
+	}
+
+	switch pkt.Type {
+	case pktDatagram:
+		if len(pkt.Payload) <= maxFECSmallDgramBytes {
+			fe := bs.flowFEC.getOrCreate(pkt.FlowID)
+			fe.fecDec.RecordData(pkt.SubSeq, pkt.Payload)
+			for _, rp := range fe.rlncDec.AddSource(pkt.SubSeq, pkt.Payload) {
 				s.FECRecovered.Add(1)
 				bs.sess.DeliverExternalDatagram(pkt.FlowID, rp.Seq, rp.Data)
 			}
-		case pktBulkData, pktBulkACK, pktBulkFEC, pktBulkRLNC, pktBulkClose:
-			bs.bulkMu.Lock()
-			st := bs.bulks[pkt.FlowID]
-			isNew := false
-			if st == nil && pkt.Type == pktBulkData && bs.bulks != nil && len(bs.bulks) < 64 {
-				fid := pkt.FlowID
-				st = NewBulkStream(fid, BulkConfig{
-					TargetMbps: s.bulkTargetMbps,
-					EnableFEC:  true,
-				}, func(pt byte, f uint32, sq uint32, pay []byte) error {
-					p := bs.peer()
-					if p == nil {
-						return io.ErrClosedPipe
-					}
-					return s.sendBound(bs, p, pt, f, sq, pay, false)
-				})
-				bs.bulks[fid] = st
-				isNew = true
-			}
-			bs.bulkMu.Unlock()
-			if isNew && s.onBulkStream != nil {
-				go s.onBulkStream(bs.sess, st)
-			}
-			if st != nil {
-				st.HandlePacket(pkt)
-				if pkt.Type == pktBulkClose {
+		}
+		bs.sess.DeliverExternalDatagram(pkt.FlowID, pkt.SubSeq, pkt.Payload)
+	case pktDatagramFEC:
+		fe := bs.flowFEC.getOrCreate(pkt.FlowID)
+		if recSeq, recPay, ok := fe.fecDec.Recover(pkt.Payload); ok {
+			s.FECRecovered.Add(1)
+			bs.sess.DeliverExternalDatagram(pkt.FlowID, recSeq, recPay)
+		}
+	case pktDatagramRLNC:
+		fe := bs.flowFEC.getOrCreate(pkt.FlowID)
+		for _, rp := range fe.rlncDec.AddCoded(pkt.Payload) {
+			s.FECRecovered.Add(1)
+			bs.sess.DeliverExternalDatagram(pkt.FlowID, rp.Seq, rp.Data)
+		}
+	case pktBulkData, pktBulkACK, pktBulkFEC, pktBulkRLNC, pktBulkClose:
+		bs.bulkMu.Lock()
+		st := bs.bulks[pkt.FlowID]
+		isNew := false
+		if st == nil && pkt.Type == pktBulkData && peerValidated && bs.bulks != nil && len(bs.bulks) < 64 {
+			fid := pkt.FlowID
+			var created *BulkStream
+			created = NewBulkStream(fid, BulkConfig{
+				TargetMbps: s.bulkTargetMbps,
+				EnableFEC:  true,
+				OnClose: func() {
 					bs.bulkMu.Lock()
-					delete(bs.bulks, pkt.FlowID)
+					if bs.bulks != nil && bs.bulks[fid] == created {
+						delete(bs.bulks, fid)
+					}
 					bs.bulkMu.Unlock()
+				},
+			}, func(pt byte, f uint32, sq uint32, pay []byte) error {
+				p := bs.peer()
+				if p == nil || bs.isPeerIdle() {
+					return io.ErrClosedPipe
 				}
+				return s.sendBound(bs, p, pt, f, sq, pay, false)
+			})
+			st = created
+			bs.bulks[fid] = st
+			isNew = true
+		}
+		bs.bulkMu.Unlock()
+		if isNew && s.onBulkStream != nil {
+			go s.onBulkStream(bs.sess, st)
+		}
+		if st != nil {
+			st.HandlePacket(pkt)
+			if pkt.Type == pktBulkClose {
+				bs.bulkMu.Lock()
+				if bs.bulks != nil && bs.bulks[pkt.FlowID] == st {
+					delete(bs.bulks, pkt.FlowID)
+				}
+				bs.bulkMu.Unlock()
 			}
 		}
 	}
@@ -360,15 +793,20 @@ func (s *Server) Close() error {
 		}
 		s.bySID = make(map[[16]byte]*boundServerSession)
 		s.byToken = make(map[[8]byte]*boundServerSession)
+		s.pendingOffers = make(map[[16]byte]MigrationOffer)
 		s.mu.Unlock()
 		for _, bs := range all {
 			bs.sess.SetDatagramFastPath(nil)
 			bs.bulkMu.Lock()
+			streams := make([]*BulkStream, 0, len(bs.bulks))
 			for _, st := range bs.bulks {
-				_ = st.Close()
+				streams = append(streams, st)
 			}
 			bs.bulks = nil
 			bs.bulkMu.Unlock()
+			for _, st := range streams {
+				_ = st.Close()
+			}
 		}
 	})
 	return err
@@ -393,19 +831,15 @@ type Client struct {
 
 	replayMu sync.Mutex
 	replay   replayWindow
-	fecEnc   *fecEncoder
-	fecDec   *fecDecoder
-	rlncEnc  *SWRLNCEncoder
-	rlncDec  *SWRLNCDecoder
-	dgramCnt atomic.Uint32
+	flowFEC  *flowFECMap
 
 	migrateMu   sync.Mutex
 	migrateWait map[uint32]chan []byte
 	migrated    atomic.Bool
 
-	bulkMu    sync.Mutex
-	bulks     map[uint32]*BulkStream
-	nextBulk  atomic.Uint32
+	bulkMu   sync.Mutex
+	bulks    map[uint32]*BulkStream
+	nextBulk atomic.Uint32
 
 	PacketsIn    atomic.Int64
 	PacketsOut   atomic.Int64
@@ -463,10 +897,7 @@ func AttachClient(ctx context.Context, serverUDPAddr string, sess *conflux.Sessi
 		enableFEC:   opts.EnableFEC,
 		probeWait:   make(map[uint32]chan time.Time),
 		migrateWait: make(map[uint32]chan []byte),
-		fecEnc:      newFECEncoder(defaultDgramFECGroupSize),
-		fecDec:      newFECDecoder(256),
-		rlncEnc:     NewSWRLNCEncoder(8),
-		rlncDec:     NewSWRLNCDecoder(256),
+		flowFEC:     newFlowFECMap(),
 		bulks:       make(map[uint32]*BulkStream),
 		closed:      make(chan struct{}),
 	}
@@ -494,9 +925,10 @@ func AttachClient(ctx context.Context, serverUDPAddr string, sess *conflux.Sessi
 			return false
 		}
 		if c.enableFEC && len(payload) <= maxFECSmallDgramBytes {
-			c.rlncEnc.AddSource(seq, payload)
-			if c.dgramCnt.Add(1)%4 == 0 {
-				if coded, ready := c.rlncEnc.EmitCoded(); ready {
+			fe := c.flowFEC.getOrCreate(flowID)
+			fe.rlncEnc.AddSource(seq, payload)
+			if fe.dgramCnt.Add(1)%4 == 0 {
+				if coded, ready := fe.rlncEnc.EmitCoded(); ready {
 					_ = c.sendPacket(pktDatagramRLNC, flowID, seq, coded, false)
 				}
 			}
@@ -567,14 +999,27 @@ func (c *Client) OpenBulkStream(targetMbps int) (*BulkStream, error) {
 		return nil, ErrUDPBlocked
 	}
 	fid := c.nextBulk.Add(1)
-	st := NewBulkStream(fid, BulkConfig{
+	var st *BulkStream
+	st = NewBulkStream(fid, BulkConfig{
 		TargetMbps: targetMbps,
 		EnableFEC:  true,
+		OnClose: func() {
+			c.bulkMu.Lock()
+			if c.bulks != nil && c.bulks[fid] == st {
+				delete(c.bulks, fid)
+			}
+			c.bulkMu.Unlock()
+		},
 	}, func(pt byte, f uint32, sq uint32, pay []byte) error {
 		c.lastUseNs.Store(time.Now().UnixNano())
 		return c.sendPacket(pt, f, sq, pay, false)
 	})
 	c.bulkMu.Lock()
+	if c.bulks == nil {
+		c.bulkMu.Unlock()
+		_ = st.Close()
+		return nil, io.ErrClosedPipe
+	}
 	c.bulks[fid] = st
 	c.bulkMu.Unlock()
 	return st, nil
@@ -611,71 +1056,94 @@ func (c *Client) readLoop() {
 		if n < minPacketLen {
 			continue
 		}
-		raw := buf[:n]
-		tok, pktSeq, ok := UnmaskHeader(c.keys.ObfsSeed, raw)
-		if !ok || tok != c.keys.Token {
-			continue
-		}
-		pkt, err := OpenPacket(c.keys, false, pktSeq, raw)
-		if err != nil {
-			continue
-		}
-		c.replayMu.Lock()
-		accepted := c.replay.CheckAndAccept(pktSeq)
-		c.replayMu.Unlock()
-		if !accepted {
-			continue
-		}
-		c.PacketsIn.Add(1)
+		c.handleRawPacket(buf[:n])
+	}
+}
 
-		switch pkt.Type {
-		case pktProbeResp:
-			c.probeMu.Lock()
-			ch := c.probeWait[pkt.SubSeq]
-			c.probeMu.Unlock()
-			if ch != nil {
-				select {
-				case ch <- time.Now():
-				default:
-				}
+func (c *Client) handleRawPacket(raw []byte) {
+	// TR-01: Per-packet panic recovery guard so malformed packets can never crash the process.
+	defer func() {
+		_ = recover()
+	}()
+
+	tok, pktSeq, ok := UnmaskHeader(c.keys.ObfsSeed, raw)
+	if !ok || tok != c.keys.Token {
+		return
+	}
+	pkt, err := OpenPacket(c.keys, false, pktSeq, raw)
+	if err != nil {
+		return
+	}
+	c.replayMu.Lock()
+	accepted := c.replay.CheckAndAccept(pktSeq)
+	c.replayMu.Unlock()
+	if !accepted {
+		return
+	}
+	c.PacketsIn.Add(1)
+
+	switch pkt.Type {
+	case pktPathChallenge:
+		// RFC 9000 §8.2: Echo the server's 16-byte path validation nonce immediately.
+		if len(pkt.Payload) == pathChallengeLen {
+			_ = c.sendPacket(pktPathResponse, pkt.FlowID, pkt.SubSeq, pkt.Payload, true)
+		}
+	case pktProbeResp:
+		c.probeMu.Lock()
+		ch := c.probeWait[pkt.SubSeq]
+		c.probeMu.Unlock()
+		if ch != nil {
+			select {
+			case ch <- time.Now():
+			default:
 			}
-		case pktMigrateOK:
-			c.migrateMu.Lock()
-			ch := c.migrateWait[pkt.SubSeq]
-			c.migrateMu.Unlock()
-			if ch != nil {
-				cp := make([]byte, len(pkt.Payload))
-				copy(cp, pkt.Payload)
-				select {
-				case ch <- cp:
-				default:
-				}
+		}
+	case pktMigrateOK:
+		c.migrateMu.Lock()
+		ch := c.migrateWait[pkt.SubSeq]
+		c.migrateMu.Unlock()
+		if ch != nil {
+			cp := make([]byte, len(pkt.Payload))
+			copy(cp, pkt.Payload)
+			select {
+			case ch <- cp:
+			default:
 			}
-		case pktDatagram:
-			if len(pkt.Payload) <= maxFECSmallDgramBytes {
-				c.fecDec.RecordData(pkt.SubSeq, pkt.Payload)
-				for _, rp := range c.rlncDec.AddSource(pkt.SubSeq, pkt.Payload) {
-					c.FECRecovered.Add(1)
-					c.sess.DeliverExternalDatagram(pkt.FlowID, rp.Seq, rp.Data)
-				}
-			}
-			c.sess.DeliverExternalDatagram(pkt.FlowID, pkt.SubSeq, pkt.Payload)
-		case pktDatagramFEC:
-			if recSeq, recPay, ok := c.fecDec.Recover(pkt.Payload); ok {
-				c.FECRecovered.Add(1)
-				c.sess.DeliverExternalDatagram(pkt.FlowID, recSeq, recPay)
-			}
-		case pktDatagramRLNC:
-			for _, rp := range c.rlncDec.AddCoded(pkt.Payload) {
+		}
+	case pktDatagram:
+		if len(pkt.Payload) <= maxFECSmallDgramBytes {
+			fe := c.flowFEC.getOrCreate(pkt.FlowID)
+			fe.fecDec.RecordData(pkt.SubSeq, pkt.Payload)
+			for _, rp := range fe.rlncDec.AddSource(pkt.SubSeq, pkt.Payload) {
 				c.FECRecovered.Add(1)
 				c.sess.DeliverExternalDatagram(pkt.FlowID, rp.Seq, rp.Data)
 			}
-		case pktBulkData, pktBulkACK, pktBulkFEC, pktBulkRLNC, pktBulkClose:
-			c.bulkMu.Lock()
-			st := c.bulks[pkt.FlowID]
-			c.bulkMu.Unlock()
-			if st != nil {
-				st.HandlePacket(pkt)
+		}
+		c.sess.DeliverExternalDatagram(pkt.FlowID, pkt.SubSeq, pkt.Payload)
+	case pktDatagramFEC:
+		fe := c.flowFEC.getOrCreate(pkt.FlowID)
+		if recSeq, recPay, ok := fe.fecDec.Recover(pkt.Payload); ok {
+			c.FECRecovered.Add(1)
+			c.sess.DeliverExternalDatagram(pkt.FlowID, recSeq, recPay)
+		}
+	case pktDatagramRLNC:
+		fe := c.flowFEC.getOrCreate(pkt.FlowID)
+		for _, rp := range fe.rlncDec.AddCoded(pkt.Payload) {
+			c.FECRecovered.Add(1)
+			c.sess.DeliverExternalDatagram(pkt.FlowID, rp.Seq, rp.Data)
+		}
+	case pktBulkData, pktBulkACK, pktBulkFEC, pktBulkRLNC, pktBulkClose:
+		c.bulkMu.Lock()
+		st := c.bulks[pkt.FlowID]
+		c.bulkMu.Unlock()
+		if st != nil {
+			st.HandlePacket(pkt)
+			if pkt.Type == pktBulkClose {
+				c.bulkMu.Lock()
+				if c.bulks != nil && c.bulks[pkt.FlowID] == st {
+					delete(c.bulks, pkt.FlowID)
+				}
+				c.bulkMu.Unlock()
 			}
 		}
 	}
@@ -724,11 +1192,15 @@ func (c *Client) Close() error {
 			err = c.conn.Close()
 		}
 		c.bulkMu.Lock()
+		streams := make([]*BulkStream, 0, len(c.bulks))
 		for _, st := range c.bulks {
-			_ = st.Close()
+			streams = append(streams, st)
 		}
 		c.bulks = nil
 		c.bulkMu.Unlock()
+		for _, st := range streams {
+			_ = st.Close()
+		}
 	})
 	return err
 }
