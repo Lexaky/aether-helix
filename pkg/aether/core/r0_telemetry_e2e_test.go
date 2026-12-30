@@ -131,6 +131,7 @@ func TestR0FieldTelemetryServerAndClientE2E(t *testing.T) {
 	eng.SetNetworkType("wifi", "test_init")
 
 	cfg := DefaultConfig("127.0.0.1", psk)
+	cfg.Carrier = "direct"
 	cfg.TCPPort = tcpPort
 	cfg.SNI = "github.com"
 	cfg.ServerStaticPub = srv.ServerStaticPubB64()
@@ -190,9 +191,10 @@ func TestR0FieldTelemetryServerAndClientE2E(t *testing.T) {
 		t.Fatalf("unexpected EngineStatus.Telemetry: %+v", engSt.Telemetry)
 	}
 
-	// Tear down cleanly so all open TapConns flush to disk
+	// Tear down cleanly so all open TapConns flush to disk before srv.Close() closes srv.Telemetry.
 	eng.Stop()
 	eng.CloseTelemetry()
+	time.Sleep(100 * time.Millisecond)
 	_ = srv.Close()
 
 	cliTraces := readTelemetryJSONL(t, cliTelDir, "traces_")

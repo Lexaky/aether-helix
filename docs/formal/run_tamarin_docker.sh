@@ -21,7 +21,7 @@ echo "[Aether-Helix Formal] Verifying ${MODEL}..."
 
 if command -v tamarin-prover >/dev/null 2>&1; then
   echo "[Aether-Helix Formal] Using local $(tamarin-prover --version | head -n 1)"
-  tamarin-prover --prove "${REPO_ROOT}/${MODEL}" | tee "${LOG_FILE}"
+  tamarin-prover +RTS -N2 -M5G -RTS --prove "${REPO_ROOT}/${MODEL}" | tee "${LOG_FILE}"
 elif command -v docker >/dev/null 2>&1; then
   echo "[Aether-Helix Formal] Using digest-pinned Docker image ${TAMARIN_IMAGE}"
   docker run --rm \
@@ -31,7 +31,7 @@ elif command -v docker >/dev/null 2>&1; then
     -v "${REPO_ROOT}:/work:ro" \
     -w /work \
     "${TAMARIN_IMAGE}" \
-    tamarin-prover --prove "${MODEL}" | tee "${LOG_FILE}"
+    tamarin-prover +RTS -N2 -M5G -RTS --prove "${MODEL}" | tee "${LOG_FILE}"
 else
   echo "ERROR: Neither 'tamarin-prover' nor 'docker' is installed on PATH." >&2
   echo "Install Tamarin 1.10+ or Docker and re-run: bash docs/formal/run_tamarin_docker.sh" >&2
