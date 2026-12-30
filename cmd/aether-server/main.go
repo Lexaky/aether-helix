@@ -510,6 +510,9 @@ func runServerMain(args []string, stdout io.Writer, sigCh, hupCh <-chan os.Signa
 			if strings.TrimSpace(*upstreamPSK) == "" {
 				return fmt.Errorf("Bridge mode requires explicit -upstream-psk (or AETHER_UPSTREAM_PSK) separate from -psk (CF-03 / R2-NC-03)")
 			}
+			if strings.TrimSpace(*upstreamPSK) == strings.TrimSpace(*psk) {
+				return fmt.Errorf("Bridge mode refuses reusing -psk as -upstream-psk: Hop-1 bridge and Hop-2 exit credentials must be distinct (CF-03 / R2-NC-03)")
+			}
 		}
 		var bSeed []byte
 		if *serverSeed != "" {

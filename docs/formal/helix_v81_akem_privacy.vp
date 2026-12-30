@@ -66,7 +66,7 @@ principal Alice[
 	wrap_key_c = HKDF(sec_a, HASH(ss_pq_c, ss_es_c, cli_nonce, akem_tag), dom_wrap)
 	c2s_key_c = HKDF(wrap_key_c, HASH(cli_nonce, akem_tag), dom_c2s)
 	enc_c2s_body = AEAD_ENC(c2s_key_c, cli_nonce, CONCAT(magic_hlxb, ek_sess, cli_hspad), akem_tag)
-	cli_auth = MAC(wrap_key_c, HASH(dom_auth, ss_pq_c, ss_es_c, HASH(cli_pub_x, spub, masked_uid, akem_tag, ek_sess, enc_c2s_body, cli_nonce)))
+	cli_auth = MAC(wrap_key_c, HASH(dom_auth, ss_pq_c, ss_es_c, HASH(HASH(cli_pub_x, spub, masked_uid, akem_tag), ek_sess, enc_c2s_body, cli_nonce)))
 ]
 
 Alice -> ExitServer: cli_nonce, cli_pub_x, ct_anon, masked_uid, akem_tag, enc_c2s_body, cli_auth
@@ -88,7 +88,7 @@ principal ExitServer[
 	dec_c2s_body = AEAD_DEC(c2s_key_s, cli_nonce, enc_c2s_body, akem_tag)?
 	dec_magic, dec_ek_sess, dec_hspad = SPLIT(dec_c2s_body)
 	_ = ASSERT(dec_magic, magic_hlxb)?
-	_ = ASSERT(cli_auth, MAC(wrap_key_s, HASH(dom_auth, ss_pq_s, ss_es_s, HASH(cli_pub_x, spub, masked_uid, akem_tag, dec_ek_sess, enc_c2s_body, cli_nonce))))?
+	_ = ASSERT(cli_auth, MAC(wrap_key_s, HASH(dom_auth, ss_pq_s, ss_es_s, HASH(HASH(cli_pub_x, spub, masked_uid, akem_tag), dec_ek_sess, enc_c2s_body, cli_nonce))))?
 
 	generates srv_x, r_sess, srv_nonce, srv_pad_len, op_attach_ok
 	srv_pub_x = PUBKEY[weak from phase 1](srv_x)
@@ -102,8 +102,8 @@ principal ExitServer[
 	enc_s2c_body = AEAD_ENC(s2c_mask_key_s, srv_nonce, CONCAT(srv_pub_x, ct_sess, op_attach_ok), enc_srv_padlen)
 
 	// Session key schedule binds ss_pq_s + ss_sess_s + ss_ee_s + ss_es_s
-	th_s = HASH(ss_pq_s, cli_nonce, srv_nonce, enc_c2s_body, enc_srv_padlen, enc_s2c_body)
-	master_s = HKDF(sec_a, HASH(ss_pq_s, ss_sess_s, ss_ee_s, ss_es_s, HASH(ct_sess, dec_ek_sess, cli_pub_x, srv_pub_x, spub, th_s)), dom_master)
+	th_s = HASH(HASH(ss_pq_s, cli_nonce, srv_nonce), enc_c2s_body, enc_srv_padlen, enc_s2c_body)
+	master_s = HKDF(sec_a, HASH(ss_pq_s, ss_sess_s, ss_ee_s, ss_es_s, HASH(HASH(ct_sess, dec_ek_sess, cli_pub_x), srv_pub_x, spub, th_s)), dom_master)
 	srv_confirm = MAC(master_s, HASH(dom_cmt, th_s))
 ]
 
@@ -118,8 +118,8 @@ principal Alice[
 
 	ss_ee_c = DH_KEX(dec_srv_pub_x, cli_x)
 	ss_sess_c = KEM_DECAP(dk_sess, dec_ct_sess)
-	th_c = HASH(ss_pq_c, cli_nonce, srv_nonce, enc_c2s_body, enc_srv_padlen, enc_s2c_body)
-	master_c = HKDF(sec_a, HASH(ss_pq_c, ss_sess_c, ss_ee_c, ss_es_c, HASH(dec_ct_sess, ek_sess, cli_pub_x, dec_srv_pub_x, spub, th_c)), dom_master)
+	th_c = HASH(HASH(ss_pq_c, cli_nonce, srv_nonce), enc_c2s_body, enc_srv_padlen, enc_s2c_body)
+	master_c = HKDF(sec_a, HASH(ss_pq_c, ss_sess_c, ss_ee_c, ss_es_c, HASH(HASH(dec_ct_sess, ek_sess, cli_pub_x), dec_srv_pub_x, spub, th_c)), dom_master)
 	_ = ASSERT(srv_confirm, MAC(master_c, HASH(dom_cmt, th_c)))?
 
 	enc_app = AEAD_ENC(master_c, cli_nonce, app_data_a, th_c)
