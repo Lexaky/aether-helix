@@ -8,7 +8,46 @@ import (
 	"time"
 )
 
+// carrierClass normalizes a leg's carrier name into its transport family so LW-MTS
+// only front-splits across homogeneous carriers (e.g., "direct" + "direct-tlsrec",
+// "anytls" + "anytls-leg2", or both empty in unit tests) and never front-splits a fast
+// direct/TCP leg onto a heterogeneous h2connect, xhttp, or mail leg.
+func carrierClass(name string) string {
+	switch {
+	case name == "":
+		return ""
+	case isHighLatencyMailCarrier(name) || name == "imap":
+		return "mail"
+	case name == "direct" || (len(name) > 7 && name[:7] == "direct-"):
+		return "direct"
+	case name == "anytls" || (len(name) > 7 && name[:7] == "anytls-"):
+		return "anytls"
+	case name == "h2connect" || (len(name) > 10 && name[:10] == "h2connect-"):
+		return "h2connect"
+	case name == "xhttp" || (len(name) > 6 && name[:6] == "xhttp-"):
+		return "xhttp"
+	case name == "huma" || (len(name) > 5 && name[:5] == "huma-"):
+		return "huma"
+	case name == "cronet" || (len(name) > 7 && name[:7] == "cronet-"):
+		return "cronet"
+	case name == "obscura" || (len(name) > 8 && name[:8] == "obscura-"):
+		return "obscura"
+	case name == "masque" || name == "quicstep" || (len(name) > 7 && name[:7] == "masque-"):
+		return "masque"
+	case name == "helix" || (len(name) > 6 && name[:6] == "helix-"):
+		return "helix"
+	case name == "ztb" || (len(name) > 4 && name[:4] == "ztb-"):
+		return "ztb"
+	default:
+		return name
+	}
+}
+
 func (s *Session) pickLegLWMTSSplitLocked(f muxFrame, minRTT int64) *activeLeg {
+	// P0-1b: Never split interactive stream openings (cmdSYN / cmdSYNData) onto a slower secondary leg.
+	if f.cmd == cmdSYN || f.cmd == cmdSYNData {
+		return nil
+	}
 	if s.cfg.FrontSplitFrames <= 0 || f.streamID == 0 || f.streamSeq == 0 || int(f.streamSeq) > s.cfg.FrontSplitFrames {
 		return nil
 	}
@@ -16,16 +55,41 @@ func (s *Session) pickLegLWMTSSplitLocked(f muxFrame, minRTT int64) *activeLeg {
 		return nil
 	}
 
+	// Identify the fastest healthy eligible leg so LW-MTS anchors both RTT ceiling and carrier class to it.
+	var fastestLeg *activeLeg
+	fastestRTT := int64(1 << 60)
+	for _, al := range s.legs {
+		if al.retiring.Load() || al.stalled.Load() || isUnconfirmedZeroRTT(al) || al.txQueueLen.Load() >= maxLegTxQueue-8 {
+			continue
+		}
+		rttUs := al.ewmaRTTUs.Load()
+		if rttUs <= 0 {
+			rttUs = 50_000
+		}
+		if rttUs < fastestRTT {
+			fastestRTT = rttUs
+			fastestLeg = al
+		}
+	}
+	if fastestLeg == nil {
+		return nil
+	}
+	baseRTT := fastestRTT
+	if baseRTT <= 0 {
+		baseRTT = minRTT
+	}
+	fastestClass := carrierClass(fastestLeg.carrier)
+
 	var elig [maxServerLegs]*activeLeg
 	var weights [maxServerLegs]float64
 	nElig := 0
 	sumW := 0.0
 
-	// Guard against truly stalled/dead legs (>4x minRTT AND >100ms slower) while keeping
-	// realistic heterogeneous pairs like 30ms vs 65ms (2.17x) fully eligible!
-	maxAllowedRTT := minRTT * 4
-	if minRTT+100_000 > maxAllowedRTT {
-		maxAllowedRTT = minRTT + 100_000
+	// P0-1b: Tightened RTT ceiling max(2.5*minRTT, minRTT+50ms) excludes slow asymmetric legs
+	// while keeping realistic homogeneous pairs like 30ms vs 65ms (<=80ms) cleanly in [30%..50%]!
+	maxAllowedRTT := baseRTT * 5 / 2
+	if baseRTT+50_000 > maxAllowedRTT {
+		maxAllowedRTT = baseRTT + 50_000
 	}
 
 	for _, al := range s.legs {
@@ -33,6 +97,10 @@ func (s *Session) pickLegLWMTSSplitLocked(f muxFrame, minRTT int64) *activeLeg {
 			break
 		}
 		if al.retiring.Load() || al.stalled.Load() || isUnconfirmedZeroRTT(al) || al.txQueueLen.Load() >= maxLegTxQueue-8 {
+			continue
+		}
+		// P0-1b: Gate LW-MTS OFF for heterogeneous carrier legs whose transport class differs from fastestLeg.
+		if carrierClass(al.carrier) != fastestClass {
 			continue
 		}
 		rttUs := al.ewmaRTTUs.Load()
@@ -419,6 +487,11 @@ func (s *Session) checkBulkCapacity() (ready bool, waitDur time.Duration, smallB
 				burstNs = int64(4 * time.Millisecond)
 			}
 			if nxt := al.pacingNextNs.Load(); nxt-nowNs > burstNs {
+				// Only mark pacing-limited outside BBRStartup (Startup paces at 2.77x probing above
+				// bottleneck and must still converge on genuine 3-round bandwidth plateaus).
+				if al.bbr.State() != BBRStartup {
+					al.bbr.MarkStall(nowNs)
+				}
 				w := time.Duration(nxt - nowNs - burstNs/2)
 				if w < time.Millisecond {
 					w = time.Millisecond
@@ -1203,6 +1276,69 @@ func (s *Session) processSACK(cumAck uint64, pay []byte) {
 	}
 }
 
+const (
+	b2StartupRxCutoff   = 2 * 1024 * 1024 // First 2 MiB received in startup gets fast ACK clocking
+	b2StartupAckBytes   = 64 * 1024       // 4 full frames during startup phase
+	b2SteadyAckBytes    = 256 * 1024      // 256 KiB steady-state ceiling (preserves B2 -18.3% overhead savings)
+	b2StartupAckTickMod = 2               // 30 ms (2 * 15ms tick) during startup phase
+	b2SteadyAckTickMod  = 6               // 90 ms (6 * 15ms tick) in steady state
+)
+
+// inStartupACKPhase reports lock-free (quic-go@374c9b8 pattern) whether the session is still
+// in its initial startup ACK-clocking phase: total session received bytes < 2 MiB AND at least
+// one healthy active leg is still in BBRStartup or has not yet measured bandwidth.
+func (s *Session) inStartupACKPhase() bool {
+	if s.rxTotalPayloadBytes.Load() >= b2StartupRxCutoff {
+		return false
+	}
+	sp := s.legsSnap.Load()
+	if sp == nil {
+		return false
+	}
+	for _, al := range *sp {
+		if al.retiring.Load() || al.stalled.Load() {
+			continue
+		}
+		if al.bbr.State() == BBRStartup || !al.bbr.BwMeasured() {
+			return true
+		}
+	}
+	return false
+}
+
+// ackByteThreshold returns the lock-free byte threshold for standalone cmdACK emission:
+// 64 KiB during startup ACK phase, or clamp(minCwnd/16, 64 KiB, 256 KiB) in steady state.
+func (s *Session) ackByteThreshold() int64 {
+	if s.inStartupACKPhase() {
+		return b2StartupAckBytes
+	}
+	sp := s.legsSnap.Load()
+	if sp == nil {
+		return b2SteadyAckBytes
+	}
+	var minCwnd int64
+	for _, al := range *sp {
+		if al.retiring.Load() || al.stalled.Load() {
+			continue
+		}
+		c := al.bbr.Cwnd()
+		if c > 0 && (minCwnd == 0 || c < minCwnd) {
+			minCwnd = c
+		}
+	}
+	if minCwnd == 0 {
+		return b2SteadyAckBytes
+	}
+	thresh := minCwnd / 16
+	if thresh < b2StartupAckBytes {
+		return b2StartupAckBytes
+	}
+	if thresh > b2SteadyAckBytes {
+		return b2SteadyAckBytes
+	}
+	return thresh
+}
+
 func (s *Session) emitAckNow() {
 	if !s.ackDirty.Swap(false) {
 		return
@@ -1246,13 +1382,18 @@ func (s *Session) ackTickerLoop() {
 			t.Reset(tickInt)
 			s.AckTickerWakeups.Add(1)
 			ticks++
-			// B2: Keep fast 15ms timer ACK when an out-of-order gap exists; on clean in-order flows
-			// piggyback ACKs on outbound frames and flush standalone timer ACKs every 90ms (6 ticks)
-			// to cut redundant outer TLS records by ~18% and save mobile battery!
+			// B2 + P0-1c (phase-aware quic-go@374c9b8 cadence):
+			// Keep fast 15ms timer ACK when an out-of-order gap exists; during startup ACK phase
+			// emit standalone timer ACKs every 30ms (2 ticks) for fast BBRStartup clocking; in
+			// steady state (>=2 MiB / post-startup) decimate to 90ms (6 ticks) for -18.3% overhead!
 			s.rxMu.Lock()
 			hasGap := len(s.rxSeen) > 0
 			s.rxMu.Unlock()
-			if hasGap || ticks%6 == 0 {
+			tickMod := b2SteadyAckTickMod
+			if s.inStartupACKPhase() {
+				tickMod = b2StartupAckTickMod
+			}
+			if hasGap || ticks%tickMod == 0 {
 				s.emitAckNow()
 			}
 			// CODE-P0-3: Reliable window synchronization without idle wire chatter!
@@ -1574,6 +1715,9 @@ func (s *Session) ingestReceivedFrame(f muxFrame, viaRLNC bool) {
 	hasGap = len(s.rxSeen) > 0
 	s.rxMu.Unlock()
 
+	if isNew && len(f.payload) > 0 {
+		s.rxTotalPayloadBytes.Add(int64(len(f.payload)))
+	}
 	if !s.ackDirty.Swap(true) {
 		s.wakeAckLoop()
 	}
@@ -1585,8 +1729,9 @@ func (s *Session) ingestReceivedFrame(f muxFrame, viaRLNC bool) {
 			s.emitAckNow()
 		}
 	} else {
-		// B2: Volume-based standalone ACK cadence on clean in-order downloads (256 KiB threshold).
-		if s.rxBytesSinceAck.Add(int64(len(f.payload))) >= 256*1024 {
+		// B2 + P0-1c: Phase-aware standalone ACK cadence on clean in-order downloads
+		// (64 KiB during startup ACK phase; clamp(minCwnd/16, 64 KiB, 256 KiB) in steady state).
+		if s.rxBytesSinceAck.Add(int64(len(f.payload))) >= s.ackByteThreshold() {
 			s.rxSinceAck.Store(0)
 			s.rxBytesSinceAck.Store(0)
 			s.emitAckNow()

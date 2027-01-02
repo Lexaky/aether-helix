@@ -358,7 +358,7 @@ func auditOneDonor(donorAddr, sni string, trials int, testDesync bool, outDir st
 			return nil, "", derr
 		}
 		alpn := ""
-		if uc, ok := c.(*utls.UConn); ok {
+		if uc, ok := c.(interface{ ConnectionState() utls.ConnectionState }); ok {
 			alpn = uc.ConnectionState().NegotiatedProtocol
 		} else if tc, ok := c.(*tls.Conn); ok {
 			alpn = tc.ConnectionState().NegotiatedProtocol
@@ -377,7 +377,7 @@ func auditOneDonor(donorAddr, sni string, trials int, testDesync bool, outDir st
 			return nil, "", derr
 		}
 		alpn := ""
-		if uc, ok := c.(*utls.UConn); ok {
+		if uc, ok := c.(interface{ ConnectionState() utls.ConnectionState }); ok {
 			alpn = uc.ConnectionState().NegotiatedProtocol
 		}
 		return c, alpn, nil
@@ -396,7 +396,7 @@ func auditOneDonor(donorAddr, sni string, trials int, testDesync bool, outDir st
 				return nil, "", derr
 			}
 			alpn := ""
-			if uc, ok := c.(*utls.UConn); ok {
+			if uc, ok := c.(interface{ ConnectionState() utls.ConnectionState }); ok {
 				alpn = uc.ConnectionState().NegotiatedProtocol
 			}
 			return c, alpn, nil
@@ -414,7 +414,7 @@ func auditOneDonor(donorAddr, sni string, trials int, testDesync bool, outDir st
 				return nil, "", derr
 			}
 			alpn := ""
-			if uc, ok := c.(*utls.UConn); ok {
+			if uc, ok := c.(interface{ ConnectionState() utls.ConnectionState }); ok {
 				alpn = uc.ConnectionState().NegotiatedProtocol
 			}
 			return c, alpn, nil

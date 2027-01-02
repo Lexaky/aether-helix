@@ -18,13 +18,19 @@ import (
 //   - KEMSuiteMLKEM768  (0x01, default): NIST FIPS 203 ML-KEM-768 (Level 3, lattice)
 //   - KEMSuiteMLKEM1024 (0x02):          NIST FIPS 203 ML-KEM-1024 (Level 5, lattice)
 //
-// Pluggable code-based backup slot (NIST Dec 2026 / FIPS 207 HQC-128):
-//   - KEMSuiteHQC128 (0x03): Fails closed with ErrKEMProviderNotRegistered until a
-//     verified constant-time FIPS 207 HQC-128 provider is registered via RegisterKEMProvider
-//     (strictly avoiding AUD-10-class non-constant-time custom code-based decoders!).
-//   - HybridPQKEMProvider combines any two independent KEM families (e.g. ML-KEM-768 + HQC-128
-//     or ML-KEM-768 + ML-KEM-1024) using an unambiguous length-prefixed PQLint-compliant
-//     combiner binding (suiteIDs, ss1, ss2, ct1, ct2, ek1, ek2).
+// Pluggable code-based backup slot (HARD-FROZEN pre-FIPS 207 — P1-4):
+//   - KEMSuiteHQC128 (0x03) and KEMSuiteHybridMLKEM768HQC128 (0x04) are strictly fail-closed
+//     by default (ErrKEMProviderNotRegistered) AND hard-frozen against production registration
+//     (HQCPreFIPS207Frozen = true / ErrHQCFrozenPreFIPS207) pending final NIST FIPS 207
+//     parameter publication and post-v5.1 DFR stability.
+//   - Week-52 cryptanalysis driving the pre-FIPS 207 freeze:
+//       * arXiv:2612.45071 — 99% DFR lower bounds 2^-121.38 (weak keys 2^-109.28), violating 2^-128
+//       * IACR ePrint 2026/3689 — cyclic Fourier noise correlations invalidating independence assumptions
+//       * arXiv:2612.32581 — >4.62x message-dependent DFR amplification
+//       * arXiv:2612.37141 — failover gateway collapse under high-DFR / mismatched code-based KEMs
+//   - HybridPQKEMProvider combines any two independent KEM families (e.g. built-in
+//     ML-KEM-768 + ML-KEM-1024, or future finalized FIPS 207 HQC) using an unambiguous
+//     length-prefixed PQLint-compliant combiner binding (suiteIDs, ss1, ss2, ct1, ct2, ek1, ek2).
 // =============================================================================
 
 // KEMSuiteID identifies a post-quantum KEM suite for SPQR / KEM agility.
@@ -34,11 +40,21 @@ const (
 	KEMSuiteDefault                 KEMSuiteID = 0x00 // Resolves to KEMSuiteMLKEM768
 	KEMSuiteMLKEM768                KEMSuiteID = 0x01 // FIPS 203 ML-KEM-768 (EK=1184, CT=1088, SS=32)
 	KEMSuiteMLKEM1024               KEMSuiteID = 0x02 // FIPS 203 ML-KEM-1024 (EK=1568, CT=1568, SS=32)
-	KEMSuiteHQC128                  KEMSuiteID = 0x03 // FIPS 207 HQC-128 code-based backup slot (EK=2249, CT=4481, SS=32)
-	KEMSuiteHybridMLKEM768HQC128    KEMSuiteID = 0x04 // Hybrid ML-KEM-768 + HQC-128
+	KEMSuiteHQC128                  KEMSuiteID = 0x03 // FROZEN pre-FIPS 207 HQC-128 backup slot (provisional EK=2249, CT=4481, SS=32)
+	KEMSuiteHybridMLKEM768HQC128    KEMSuiteID = 0x04 // FROZEN pre-FIPS 207 Hybrid ML-KEM-768 + HQC-128
 	KEMSuiteHybridMLKEM768MLKEM1024 KEMSuiteID = 0x05 // Built-in Dual-Lattice Hybrid ML-KEM-768 + ML-KEM-1024
 
-	// Standardized NIST FIPS 207 HQC-128 wire sizes (Round 4 / FIPS 207 draft).
+	// HQCPreFIPS207Frozen enforces a hard freeze on HQC-128 suites (0x03/0x04) in production
+	// until NIST publishes finalized FIPS 207 parameters resolving post-v5.1 DFR findings
+	// (arXiv:2612.45071, ePrint 2026/3689, arXiv:2612.32581, arXiv:2612.37141).
+	HQCPreFIPS207Frozen = true
+
+	// PROVISIONAL pre-FIPS 207 (HQC v5.1 / Round 4 draft) wire sizes — DO NOT treat as final
+	// wire-stable constants. Subject to NIST parameter revision following Week-52 DFR results:
+	//   - arXiv:2612.45071 (99% DFR lower bounds 2^-121.38 / weak keys 2^-109.28)
+	//   - ePrint 2026/3689 (cyclic Fourier noise correlations)
+	//   - arXiv:2612.32581 (>4.62x message-dependent DFR)
+	//   - arXiv:2612.37141 (failover gateway collapse)
 	HQC128EKSize = 2249
 	HQC128CTSize = 4481
 	HQC128SSSize = 32
@@ -46,8 +62,11 @@ const (
 
 var (
 	// ErrKEMProviderNotRegistered is returned fail-closed when a requested KEM suite (such as
-	// KEMSuiteHQC128) does not have a verified constant-time provider registered.
+	// KEMSuiteHQC128 or KEMSuiteHybridMLKEM768HQC128) has no verified constant-time provider registered.
 	ErrKEMProviderNotRegistered = errors.New("helix_crypto: PQ KEM provider not registered (fail-closed)")
+	// ErrHQCFrozenPreFIPS207 is returned fail-closed by RegisterKEMProvider while HQCPreFIPS207Frozen
+	// is true, blocking production activation of pre-FIPS 207 HQC-128 suites (0x03/0x04).
+	ErrHQCFrozenPreFIPS207 = errors.New("helix_crypto: HQC-128 suites (0x03/0x04) are hard-frozen pre-FIPS 207 (arXiv:2612.45071, ePrint 2026/3689, arXiv:2612.32581, arXiv:2612.37141)")
 	// ErrZeroSharedSecret is returned if any KEM/ECDH branch yields an all-zero shared secret (PQLint).
 	ErrZeroSharedSecret = errors.New("helix_crypto: all-zero shared secret rejected (PQLint)")
 )
@@ -402,9 +421,11 @@ func init() {
 	}
 }
 
-// RegisterKEMProvider registers a verified PQ KEM provider (e.g. FIPS 207 HQC-128).
-// When KEMSuiteHQC128 is registered, KEMSuiteHybridMLKEM768HQC128 is automatically wired too.
-func RegisterKEMProvider(p PQKEMProvider) error {
+func isFrozenHQCSuite(id KEMSuiteID) bool {
+	return HQCPreFIPS207Frozen && (id == KEMSuiteHQC128 || id == KEMSuiteHybridMLKEM768HQC128)
+}
+
+func registerKEMProviderInternal(p PQKEMProvider) error {
 	if p == nil {
 		return errors.New("helix_crypto: nil KEM provider")
 	}
@@ -428,6 +449,19 @@ func RegisterKEMProvider(p PQKEMProvider) error {
 		}
 	}
 	return nil
+}
+
+// RegisterKEMProvider registers a verified PQ KEM provider for production use.
+// While HQCPreFIPS207Frozen is true, KEMSuiteHQC128 (0x03) and KEMSuiteHybridMLKEM768HQC128 (0x04)
+// are rejected fail-closed with ErrHQCFrozenPreFIPS207.
+func RegisterKEMProvider(p PQKEMProvider) error {
+	if p == nil {
+		return errors.New("helix_crypto: nil KEM provider")
+	}
+	if isFrozenHQCSuite(p.SuiteID()) {
+		return fmt.Errorf("%w: suite=0x%02x", ErrHQCFrozenPreFIPS207, byte(p.SuiteID()))
+	}
+	return registerKEMProviderInternal(p)
 }
 
 // UnregisterKEMProvider removes a custom KEM provider (used in tests; refuses to remove built-in ML-KEM-768).
@@ -479,12 +513,26 @@ func ListKEMSuites() []KEMSuiteInfo {
 	if !seen[KEMSuiteHQC128] {
 		out = append(out, KEMSuiteInfo{
 			ID:         KEMSuiteHQC128,
-			Name:       "HQC-128 (NIST FIPS 207)",
+			Name:       "HQC-128 (FROZEN pre-FIPS 207)",
 			Family:     "code-based",
 			EKSize:     HQC128EKSize,
 			CTSize:     HQC128CTSize,
 			EKShards:   spqrShardCountForSize(HQC128EKSize),
 			CTShards:   spqrShardCountForSize(HQC128CTSize),
+			Registered: false,
+		})
+	}
+	if !seen[KEMSuiteHybridMLKEM768HQC128] {
+		hybEK := mlkem.EncapsulationKeySize768 + HQC128EKSize
+		hybCT := mlkem.CiphertextSize768 + HQC128CTSize
+		out = append(out, KEMSuiteInfo{
+			ID:         KEMSuiteHybridMLKEM768HQC128,
+			Name:       "ML-KEM-768+HQC-128 (FROZEN pre-FIPS 207)",
+			Family:     "lattice+code-based",
+			EKSize:     hybEK,
+			CTSize:     hybCT,
+			EKShards:   spqrShardCountForSize(hybEK),
+			CTShards:   spqrShardCountForSize(hybCT),
 			Registered: false,
 		})
 	}

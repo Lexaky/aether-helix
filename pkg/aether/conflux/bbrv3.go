@@ -64,7 +64,7 @@ const (
 	bbrv3ProbeDnGain       = 0.75
 	bbrv3MinCwnd           = 64 * 1024        // 64 KiB minimum cwnd
 	bbrv3InitCwnd          = 4 * 1024 * 1024  // 4 MiB generous initial cwnd (preserves loopback/LAN line rate)
-	bbrv3WANInitBulk       = 512 * 1024       // 512 KiB conservative client WAN initial bulk inflight (prevents 2MiB LTE startup bufferbloat)
+	bbrv3WANInitBulk       = 1024 * 1024      // 1 MiB client WAN initial bulk inflight (eliminates Round-1 2MB DL throttle while safe on LTE)
 	bbrv3MaxCwnd           = 64 * 1024 * 1024 // 64 MiB upper cwnd bound
 	bbrv3MinLegQueueBytes  = 128 * 1024       // M-05: 128 KiB per-leg data queue floor
 	bbrv3MaxLegQueueBytes  = 4 * 1024 * 1024  // M-05: 4 MiB per-leg data queue cap
@@ -77,16 +77,17 @@ const (
 type legBBRv3 struct {
 	mu sync.Mutex
 
-	state          BBRState
-	roundCount     uint64
-	bwWin          [bbrv3BWWindowSize]float64 // bytes/sec samples over last 10 rounds
-	bwWinIdx       int
-	btlBwBps       float64 // max delivery rate (bytes/sec)
-	bwMeasured     bool    // true once first real >=32KiB delivery sample replaces optimistic initial guess
-	minRTTUs       int64   // windowed min RTT (us)
-	minRTTSetNs    int64   // UnixNano when minRTT was refreshed
-	minRTTMeasured bool    // true once first real ACK RTT sample replaces synthetic placeholder
-	initMeasured   bool    // true when constructed with clean client handshake RTT (enables conservative LTE WAN start)
+	state            BBRState
+	roundCount       uint64
+	bwMeasuredRounds uint64                     // rounds completed since bwMeasured became true
+	bwWin            [bbrv3BWWindowSize]float64 // bytes/sec samples over last 10 rounds
+	bwWinIdx         int
+	btlBwBps         float64 // max delivery rate (bytes/sec)
+	bwMeasured       bool    // true once first genuine non-app-limited bulk sample replaces optimistic initial guess
+	minRTTUs         int64   // windowed min RTT (us)
+	minRTTSetNs      int64   // UnixNano when minRTT was refreshed
+	minRTTMeasured   bool    // true once first real ACK RTT sample replaces synthetic placeholder
+	initMeasured     bool    // true when constructed with clean client handshake RTT (enables conservative LTE WAN start)
 
 	// Round-level delivery/loss/ECN tracking:
 	roundStartNs       int64
@@ -107,6 +108,7 @@ type legBBRv3 struct {
 
 	// Fast-path lock-free round accumulators (avoids b.mu contention on every ACK!)
 	roundStartAtomic      atomic.Int64
+	lastStallNs           atomic.Int64 // P0-1a: lock-free timestamp of last pacing/txQueue stall in checkBulkCapacity()
 	pendingDelivered      atomic.Int64
 	cwndBytes             atomic.Int64
 	pacingBps             atomic.Int64
@@ -150,13 +152,28 @@ func newLegBBRv3WithMeasured(initRTTUs int64, measuredInit bool, nowNs int64) *l
 	b.legQueueCapAtomic.Store(b.computeLegQueueCapLocked())
 	initBulkCap := int64(bbrv3InitCwnd)
 	if measuredInit && initRTTUs >= 15_000 {
-		// On a measured WAN client leg, start conservative (512 KiB) so Round 1 never dumps
-		// a 2 MiB burst into a 10-20 Mbit/s LTE modem; BBRStartup ramps 2.77x/RTT on fast links!
+		// On a measured WAN client leg, start at 1 MiB so Round 1 never stalls a 2 MB download
+		// while still staying safe against LTE startup bufferbloat; BBRStartup ramps 2.77x/RTT!
 		initBulkCap = bbrv3WANInitBulk
 	}
 	b.bulkInflightCapAtomic.Store(initBulkCap)
 	b.stateAtomic.Store(uint32(BBRStartup))
 	return b
+}
+
+// MarkStall records lock-free that this leg was skipped by the bulk gate due to pacing or
+// txQueue throttling during the current round, preventing BBRStartup from treating a locally
+// throttled round as bottleneck saturation.
+func (b *legBBRv3) MarkStall(nowNs int64) {
+	if b == nil || nowNs <= 0 {
+		return
+	}
+	for {
+		cur := b.lastStallNs.Load()
+		if nowNs <= cur || b.lastStallNs.CompareAndSwap(cur, nowNs) {
+			return
+		}
+	}
 }
 
 // OnAck records delivered bytes and RTT/ECN feedback for this leg (lock-free between 5ms rounds!).
@@ -307,21 +324,39 @@ func (b *legBBRv3) finishRoundLocked(inflightBytes int64, nowNs int64) {
 	}
 	b.roundCount++
 
-	// Update windowed max delivery rate filter with app-limited protection:
-	// ignore tiny app-limited samples (e.g. a 60B ping or idle handshake round) so they never
-	// collapse btlBwBps, while allowing the first real >=32KiB bulk round to replace the 50MB/s guess!
+	stallNs := b.lastStallNs.Swap(0)
+	stallLimited := stallNs > 0 && stallNs >= b.roundStartNs
+	wasMeasured := b.bwMeasured
+
+	// Update windowed max delivery rate filter with app-limited & stall-limited protection:
+	// ignore small app-limited samples (e.g. a 32-64 KiB HTTP response with low inflight) and
+	// pacing/txQueue-stalled downward samples so they never collapse btlBwBps & curBdp to 64 KiB!
 	if b.roundDelivered > 0 {
 		sampleBw := float64(b.roundDelivered) / elapsedSec
 		curBdp := b.bdpBytesLocked()
 		accept := false
 		if !b.bwMeasured {
-			if b.roundDelivered >= 32*1024 || (b.roundDelivered >= 4096 && sampleBw >= b.btlBwBps) {
+			// Accept genuine bulk rounds:
+			//  - >= 256 KiB delivered in one RTT, OR
+			//  - >= 64 KiB delivered with >= 64 KiB still inflight, OR
+			//  - >= 8 KiB delivered with sustained >= 256 KiB inflight backlog (slow 2-10 Mbps LTE
+			//    links where 1-RTT BDP is < 64 KiB, preventing permanent unmeasured bufferbloat!).
+			// Small app-limited HTTP responses (e.g. 48 KiB with inflight < 64 KiB) are ignored.
+			genuineBulk := b.roundDelivered >= bbrv3MinBulkInflight ||
+				(b.roundDelivered >= 64*1024 && inflightBytes >= 64*1024) ||
+				(b.roundDelivered >= 8*1024 && inflightBytes >= bbrv3MinBulkInflight)
+			if ((!stallLimited || inflightBytes >= bbrv3MinBulkInflight/2) && genuineBulk) || (b.roundDelivered >= 4096 && sampleBw >= b.btlBwBps) {
 				b.bwMeasured = true
 				b.bwMeasuredAtomic.Store(true)
 				accept = true
 			}
 		} else {
-			appLimited := b.roundDelivered < 4096 || (b.roundDelivered < curBdp/2 && inflightBytes < curBdp/2 && sampleBw < b.btlBwBps)
+			// Only suppress downward samples on stallLimited when inflight is NOT saturating BDP;
+			// if inflight >= curBdp/2 (or BBRStartup probing), real bandwidth drops MUST converge!
+			appLimited := b.roundDelivered < 4096 ||
+				(inflightBytes < curBdp/2 && b.roundDelivered < bbrv3MinBulkInflight) ||
+				(b.roundDelivered < curBdp/2 && inflightBytes < curBdp/2) ||
+				(stallLimited && b.state != BBRStartup && inflightBytes < curBdp/2)
 			if !appLimited || sampleBw >= b.btlBwBps {
 				accept = true
 			}
@@ -389,23 +424,41 @@ func (b *legBBRv3) finishRoundLocked(inflightBytes int64, nowNs int64) {
 	case BBRStartup:
 		if congested || standingQueue {
 			b.state = BBRDrain
-		} else if b.prevRoundBw > 0 && b.btlBwBps < b.prevRoundBw*1.25 {
+		} else if !b.bwMeasured {
+			// Do not count startup plateau rounds before a real bulk bandwidth measurement exists.
+			b.fullBwCount = 0
+		} else if !wasMeasured {
+			// First genuine bulk round established measured baseline; start plateau tracking next round.
+			b.fullBwCount = 0
+			b.prevRoundBw = b.btlBwBps
+		} else {
 			curBdp := b.bdpBytesLocked()
-			if inflightBytes >= curBdp/2 || b.roundDelivered >= curBdp/2 {
-				b.fullBwCount++
-				if b.fullBwCount >= 3 {
-					// If no standing queue formed, enter Cruise directly instead of carving a 25% Drain hole!
-					if b.roundMinRTTUs == 0 || b.roundMinRTTUs <= b.minRTTUs+15_000 {
-						b.state = BBRProbeBWCruise
-					} else {
-						b.state = BBRDrain
+			appLimitedRound := inflightBytes < curBdp/2 && b.roundDelivered < bbrv3MinBulkInflight
+			if b.prevRoundBw > 0 && b.btlBwBps >= b.prevRoundBw*1.25 {
+				// Genuine >=25% bandwidth growth always resets fullBwCount.
+				b.fullBwCount = 0
+				b.prevRoundBw = b.btlBwBps
+			} else if appLimitedRound || (stallLimited && inflightBytes < curBdp/2) {
+				// Hold fullBwCount on app-limited or under-filled stalled rounds until a genuine
+				// bandwidth-probing round completes (saturated Startup rounds still converge!).
+			} else if b.prevRoundBw > 0 && b.btlBwBps < b.prevRoundBw*1.25 {
+				if inflightBytes >= curBdp/2 || b.roundDelivered >= curBdp/2 {
+					b.fullBwCount++
+					if b.fullBwCount >= 3 {
+						// If no standing queue formed, enter Cruise directly instead of carving a 25% Drain hole!
+						if b.roundMinRTTUs == 0 || b.roundMinRTTUs <= b.minRTTUs+15_000 {
+							b.state = BBRProbeBWCruise
+						} else {
+							b.state = BBRDrain
+						}
 					}
 				}
+				b.prevRoundBw = b.btlBwBps
+			} else {
+				b.fullBwCount = 0
+				b.prevRoundBw = b.btlBwBps
 			}
-		} else {
-			b.fullBwCount = 0
 		}
-		b.prevRoundBw = b.btlBwBps
 	case BBRDrain:
 		bdp := b.bdpBytesLocked()
 		queueDrained := b.roundMinRTTUs > 0 && b.roundMinRTTUs <= b.minRTTUs+15_000
@@ -445,6 +498,10 @@ func (b *legBBRv3) finishRoundLocked(inflightBytes int64, nowNs int64) {
 		}
 	case BBRProbeRTT:
 		b.state = BBRProbeBWCruise
+	}
+
+	if b.bwMeasured {
+		b.bwMeasuredRounds++
 	}
 
 	b.roundStartNs = nowNs
@@ -585,7 +642,15 @@ func (b *legBBRv3) recomputeWindowLocked() {
 			bulkCap = bbrv3LowRTTInflightMin
 		}
 	} else if !b.bwMeasured {
-		bulkCap = bbrv3WANInitBulk
+		// Server legs (!initMeasured) keep their 4 MiB Startup ceiling (bounded by peer StreamReceiveWindow)
+		// until a genuine bulk round measures bandwidth, so prior small HTTP responses never throttle a
+		// subsequent 2 MB download down to 1 MiB. Client WAN legs (initMeasured) stay at bbrv3WANInitBulk (1 MiB).
+		if !b.initMeasured && b.state == BBRStartup && b.inflightHi == 0 &&
+			(b.lastRoundMinRTTUs == 0 || b.lastRoundMinRTTUs <= b.minRTTUs+10_000) {
+			bulkCap = bbrv3InitCwnd
+		} else {
+			bulkCap = bbrv3WANInitBulk
+		}
 	} else {
 		rawBulk := float64(bdp) * bulkGain
 		if math.IsNaN(rawBulk) || math.IsInf(rawBulk, 0) || rawBulk >= float64(bbrv3MaxCwnd) {
@@ -605,10 +670,10 @@ func (b *legBBRv3) recomputeWindowLocked() {
 		if bulkCap < bbrv3MinBulkInflight {
 			bulkCap = bbrv3MinBulkInflight
 		}
-		// Never shrink a server leg's bulkCap below its initial 4 MiB Startup window during Round 1-2
-		// when there is strictly zero standing queue (<=10ms), preventing peer-window-bubble Round 1
-		// from stalling a 300 Mbit/s download mid-flight while letting congested LTE links drain cleanly!
-		if !b.initMeasured && b.state == BBRStartup && b.roundCount <= 2 && b.inflightHi == 0 &&
+		// Never shrink a server leg's bulkCap below its initial 4 MiB Startup window during the first
+		// 2 genuine bulk rounds when there is strictly zero standing queue (<=10ms), preventing
+		// peer-window-bubble Round 1 from stalling a 100-300 Mbit/s download mid-flight!
+		if !b.initMeasured && b.state == BBRStartup && b.bwMeasuredRounds <= 2 && b.inflightHi == 0 &&
 			(b.lastRoundMinRTTUs == 0 || b.lastRoundMinRTTUs <= b.minRTTUs+10_000) &&
 			bulkCap < bbrv3InitCwnd {
 			bulkCap = bbrv3InitCwnd

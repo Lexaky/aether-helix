@@ -54,7 +54,7 @@ public class MainActivity extends Activity {
 
     private static final String[] CARRIER_KEYS = {"auto", "mail", "helix", "xhttp"};
     private static final String[] CARRIER_LABELS = {
-            "AUTO — Aether-Helix v8.3.0 (Direct Reality + H2Connect, HLXA PQ-FS)",
+            "AUTO — Aether-Helix v8.4.0 (Direct Reality + H2Connect, HLXB PQ-FS)",
             "MAIL — БС-Почта (белые списки через черновики IMAP: Яндекс / Rambler / Mail.ru)",
             "HELIX — Direct + H2Connect + MultiPath + cmdDATAGRAM",
             "XHTTP — CDN-совместимый Split-HTTP (packet-up + stream-down)"
@@ -316,7 +316,7 @@ public class MainActivity extends Activity {
 
         // Title header
         TextView title = new TextView(this);
-        title.setText("Aether-Helix v8.3.0");
+        title.setText("Aether-Helix v8.4.0");
         title.setTextColor(Color.parseColor("#F8FAFC"));
         title.setTextSize(22);
         title.setTypeface(Typeface.DEFAULT_BOLD);

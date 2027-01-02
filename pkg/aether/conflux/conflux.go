@@ -66,8 +66,9 @@ const (
 	sackMagic     byte = 'K' // M-11: wire-compatible optional SACK payload inside cmdACK
 	maxSACKBlocks      = 4
 
-	defaultStreamReceiveWindow  = 2 * 1024 * 1024  // 2 MiB initial per stream (auto-tunes up to 16 MiB desktop / 8 MiB low-mem!)
-	defaultSessionReceiveWindow = 16 * 1024 * 1024 // 16 MiB initial desktop session (8 MiB initial low-mem)
+	defaultStreamReceiveWindow       = 4 * 1024 * 1024  // 4 MiB initial per desktop/server stream (auto-tunes up to 16 MiB!)
+	defaultStreamReceiveWindowLowMem = 2 * 1024 * 1024  // 2 MiB initial per LowMemoryMode stream (Android RSS neutral; auto-tunes up to 8 MiB!)
+	defaultSessionReceiveWindow      = 16 * 1024 * 1024 // 16 MiB initial desktop session (8 MiB initial low-mem)
 	defaultMaxSessionRxDesktop  = 32 * 1024 * 1024 // M-07: hard 32 MiB RX backing-slab cap on desktop/server
 	defaultMaxSessionRxLowMem   = 16 * 1024 * 1024 // M-07: hard 16 MiB RX backing-slab cap in LowMemoryMode
 	maxAutoTuneStreamDesktop    = 16 * 1024 * 1024 // M-04: desktop/server max auto-tuned stream window

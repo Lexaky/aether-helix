@@ -40,6 +40,14 @@ const (
 	defaultRxPipeSize int = int(ChromeInitialWindowSize)
 )
 
+// Chrome HTTP/2 parity timing thresholds (Xray-core@8f05446 / Chromium SpdySession).
+// Package-internal vars allow fast deterministic unit tests while preserving Chrome defaults.
+var (
+	chromeAtRiskOfLoss         = 10 * time.Second
+	chromeHungInterval         = 10 * time.Second
+	chromeMaxWindowUpdateDelay = 5 * time.Second
+)
+
 type h2ResponseHeaders struct {
 	status      int
 	contentType string
@@ -66,9 +74,23 @@ type chromeH2Stream struct {
 	closed             bool
 	writeErr           error
 
-	rxWinMu       sync.Mutex
-	rxConnUnacked int64
-	rxStrmUnacked int64
+	atRiskOfLoss         time.Duration
+	hungInterval         time.Duration
+	maxWindowUpdateDelay time.Duration
+
+	rxWinMu          sync.Mutex
+	rxConnUnacked    int64
+	rxStrmUnacked    int64
+	rxUnackedSinceNs int64
+	hasRxUnacked     atomic.Bool
+
+	lastReadNs   atomic.Int64
+	readFrameSeq atomic.Uint64
+	pingMu       sync.Mutex
+	pingSentNs   atomic.Int64
+	pingOpaque   [8]byte
+	pingTimer    *time.Timer
+	pingClosed   bool
 
 	enableDataPadding bool
 	writeFrameCnt     atomic.Int64
@@ -92,19 +114,23 @@ func openChromeH2Stream(ctx context.Context, conn net.Conn, sni, path string, he
 	fr.MaxHeaderListSize = ChromeMaxHeaderListSize
 
 	st := &chromeH2Stream{
-		conn:               conn,
-		bw:                 bw,
-		fr:                 fr,
-		rxPipe:             newBufferedPipe(defaultRxPipeSize),
-		connSendWin:        65535,
-		streamSendWin:      65535,
-		peerInitialWinSize: 65535,
-		peerMaxFrameSize:   16384,
-		enableDataPadding:  opts.EnableDataPadding,
-		rng:                mrand.New(mrand.NewSource(int64(binary.BigEndian.Uint64(sb[:])))),
-		headersCh:          make(chan h2ResponseHeaders, 1),
-		readDone:           make(chan struct{}),
+		conn:                 conn,
+		bw:                   bw,
+		fr:                   fr,
+		rxPipe:               newBufferedPipe(defaultRxPipeSize),
+		connSendWin:          65535,
+		streamSendWin:        65535,
+		peerInitialWinSize:   65535,
+		peerMaxFrameSize:     16384,
+		atRiskOfLoss:         chromeAtRiskOfLoss,
+		hungInterval:         chromeHungInterval,
+		maxWindowUpdateDelay: chromeMaxWindowUpdateDelay,
+		enableDataPadding:    opts.EnableDataPadding,
+		rng:                  mrand.New(mrand.NewSource(int64(binary.BigEndian.Uint64(sb[:])))),
+		headersCh:            make(chan h2ResponseHeaders, 1),
+		readDone:             make(chan struct{}),
 	}
+	st.lastReadNs.Store(time.Now().UnixNano())
 	st.fcCond = sync.NewCond(&st.fcMu)
 
 	// AUD-03, AUD-18, CODE-P0-4: Bound ONLY the initial H2 preface + header exchange to dial ctx
@@ -276,41 +302,154 @@ func (s *chromeH2Stream) sendClientPrefaceAndHeaders(sni, path string, headers h
 	return s.bw.Flush()
 }
 
+func (s *chromeH2Stream) takeRxWindowUpdatesLocked(nowNs int64) (cInc, sInc uint32) {
+	agedOut := s.rxUnackedSinceNs > 0 &&
+		s.maxWindowUpdateDelay > 0 &&
+		nowNs-s.rxUnackedSinceNs >= s.maxWindowUpdateDelay.Nanoseconds()
+
+	if s.rxConnUnacked >= chromeWindowRefillBatch || (agedOut && s.rxConnUnacked > 0) {
+		cInc = uint32(s.rxConnUnacked)
+		s.rxConnUnacked = 0
+	}
+	if s.rxStrmUnacked >= chromeWindowRefillBatch || (agedOut && s.rxStrmUnacked > 0) {
+		sInc = uint32(s.rxStrmUnacked)
+		s.rxStrmUnacked = 0
+	}
+	if s.rxConnUnacked == 0 && s.rxStrmUnacked == 0 {
+		s.rxUnackedSinceNs = 0
+		s.hasRxUnacked.Store(false)
+	} else {
+		s.hasRxUnacked.Store(true)
+		if cInc > 0 || sInc > 0 {
+			s.rxUnackedSinceNs = nowNs
+		}
+	}
+	return cInc, sInc
+}
+
+func (s *chromeH2Stream) takePendingDelayedWindowUpdates() (cInc, sInc uint32) {
+	if !s.hasRxUnacked.Load() {
+		return 0, 0
+	}
+	nowNs := time.Now().UnixNano()
+	s.rxWinMu.Lock()
+	if s.rxConnUnacked > 0 || s.rxStrmUnacked > 0 {
+		cInc, sInc = s.takeRxWindowUpdatesLocked(nowNs)
+	} else {
+		s.hasRxUnacked.Store(false)
+	}
+	s.rxWinMu.Unlock()
+	return cInc, sInc
+}
+
+func (s *chromeH2Stream) writeWindowUpdates(cInc, sInc uint32) {
+	if cInc == 0 && sInc == 0 {
+		return
+	}
+	s.fcMu.Lock()
+	isClosed := s.closed
+	s.fcMu.Unlock()
+	if isClosed {
+		return
+	}
+	s.wMu.Lock()
+	if cInc > 0 {
+		_ = s.fr.WriteWindowUpdate(0, cInc)
+	}
+	if sInc > 0 {
+		_ = s.fr.WriteWindowUpdate(chromeStreamID, sInc)
+	}
+	_ = s.bw.Flush()
+	s.wMu.Unlock()
+}
+
 func (s *chromeH2Stream) creditRxWindow(n int64) {
 	if n <= 0 {
 		return
 	}
+	nowNs := time.Now().UnixNano()
 	s.rxWinMu.Lock()
+	if s.rxConnUnacked == 0 && s.rxStrmUnacked == 0 {
+		s.rxUnackedSinceNs = nowNs
+	}
 	s.rxConnUnacked += n
 	s.rxStrmUnacked += n
-	var cInc, sInc uint32
-	if s.rxConnUnacked >= chromeWindowRefillBatch {
-		cInc = uint32(s.rxConnUnacked)
-		s.rxConnUnacked = 0
-	}
-	if s.rxStrmUnacked >= chromeWindowRefillBatch {
-		sInc = uint32(s.rxStrmUnacked)
-		s.rxStrmUnacked = 0
-	}
+	cInc, sInc := s.takeRxWindowUpdatesLocked(nowNs)
 	s.rxWinMu.Unlock()
 
 	if cInc > 0 || sInc > 0 {
-		s.fcMu.Lock()
-		isClosed := s.closed
-		s.fcMu.Unlock()
-		if isClosed {
-			return
-		}
-		s.wMu.Lock()
-		if cInc > 0 {
-			_ = s.fr.WriteWindowUpdate(0, cInc)
-		}
-		if sInc > 0 {
-			_ = s.fr.WriteWindowUpdate(chromeStreamID, sInc)
-		}
-		_ = s.bw.Flush()
-		s.wMu.Unlock()
+		s.writeWindowUpdates(cInc, sInc)
 	}
+}
+
+func (s *chromeH2Stream) clearPrefacePing() {
+	s.pingMu.Lock()
+	s.pingSentNs.Store(0)
+	if s.pingTimer != nil {
+		s.pingTimer.Stop()
+		s.pingTimer = nil
+	}
+	s.pingMu.Unlock()
+}
+
+func (s *chromeH2Stream) closePrefacePing() {
+	s.pingMu.Lock()
+	s.pingClosed = true
+	s.pingSentNs.Store(0)
+	if s.pingTimer != nil {
+		s.pingTimer.Stop()
+		s.pingTimer = nil
+	}
+	s.pingMu.Unlock()
+}
+
+// prefacePingLocked implements Chromium's SpdySession prefacePing (Xray-core@8f05446):
+// when Write() runs after >= atRiskOfLoss (10s) of read silence and no PING is already
+// in flight, it emits an 8-byte random PING frame right before DATA in the same wMu flush
+// and arms a one-shot hungInterval (10s) timer. Zero background periodic idle timers!
+func (s *chromeH2Stream) prefacePingLocked() error {
+	if s.atRiskOfLoss <= 0 || s.pingSentNs.Load() != 0 {
+		return nil
+	}
+	nowNs := time.Now().UnixNano()
+	if nowNs-s.lastReadNs.Load() < s.atRiskOfLoss.Nanoseconds() {
+		return nil
+	}
+
+	var opaque [8]byte
+	s.pingMu.Lock()
+	if s.pingClosed || s.pingSentNs.Load() != 0 {
+		s.pingMu.Unlock()
+		return nil
+	}
+	seqBefore := s.readFrameSeq.Load()
+	nowNs = time.Now().UnixNano()
+	if nowNs-s.lastReadNs.Load() < s.atRiskOfLoss.Nanoseconds() {
+		s.pingMu.Unlock()
+		return nil
+	}
+	_, _ = rand.Read(opaque[:])
+	s.pingOpaque = opaque
+	s.pingSentNs.Store(nowNs)
+	sentAt := nowNs
+	if s.hungInterval > 0 {
+		s.pingTimer = time.AfterFunc(s.hungInterval, func() {
+			s.pingMu.Lock()
+			if s.pingSentNs.Load() == sentAt {
+				s.pingSentNs.Store(0)
+				s.pingTimer = nil
+			}
+			stillHung := !s.pingClosed && s.readFrameSeq.Load() == seqBefore
+			s.pingMu.Unlock()
+			if stillHung && s.readFrameSeq.Load() == seqBefore {
+				s.markWriteClosed(errors.New("h2connect: connection hung (no response to preface ping)"))
+				_ = s.Close()
+			}
+		})
+	}
+	s.pingMu.Unlock()
+
+	return s.fr.WritePing(false, opaque)
 }
 
 func (s *chromeH2Stream) readLoop() {
@@ -323,6 +462,7 @@ func (s *chromeH2Stream) readLoop() {
 	}
 	// TR-08: Always guarantee headersCh is signaled/closed on any exit path.
 	defer func() {
+		s.closePrefacePing()
 		deliverHeader(h2ResponseHeaders{err: io.EOF})
 		close(s.headersCh)
 		close(s.readDone)
@@ -335,6 +475,11 @@ func (s *chromeH2Stream) readLoop() {
 			s.markWriteClosed(err)
 			_ = s.rxPipe.Close()
 			return
+		}
+		s.readFrameSeq.Add(1)
+		s.lastReadNs.Store(time.Now().UnixNano())
+		if s.pingSentNs.Load() != 0 {
+			s.clearPrefacePing()
 		}
 
 		switch fr := f.(type) {
@@ -549,19 +694,32 @@ func (s *chromeH2Stream) Write(p []byte) (int, error) {
 
 		chunk := p[:chunkLen]
 		s.wMu.Lock()
-		var werr error
-		if padLen > 0 {
-			// RFC 7540 §6.1: HTTP/2 DATA padding octets MUST be 0x00 (encrypted by outer TLS 1.3!).
-			pad := make([]byte, padLen)
-			werr = s.fr.WriteDataPadded(chromeStreamID, false, chunk, pad)
-		} else {
-			werr = s.fr.WriteData(chromeStreamID, false, chunk)
+		werr := s.prefacePingLocked()
+		if werr == nil {
+			if padLen > 0 {
+				// RFC 7540 §6.1: HTTP/2 DATA padding octets MUST be 0x00 (encrypted by outer TLS 1.3!).
+				pad := make([]byte, padLen)
+				werr = s.fr.WriteDataPadded(chromeStreamID, false, chunk, pad)
+			} else {
+				werr = s.fr.WriteData(chromeStreamID, false, chunk)
+			}
+		}
+		if werr == nil {
+			if cInc, sInc := s.takePendingDelayedWindowUpdates(); cInc > 0 || sInc > 0 {
+				if cInc > 0 {
+					werr = s.fr.WriteWindowUpdate(0, cInc)
+				}
+				if werr == nil && sInc > 0 {
+					werr = s.fr.WriteWindowUpdate(chromeStreamID, sInc)
+				}
+			}
 		}
 		if werr == nil {
 			werr = s.bw.Flush()
 		}
 		s.wMu.Unlock()
 		if werr != nil {
+			s.clearPrefacePing()
 			s.markWriteClosed(werr)
 			return total, werr
 		}
@@ -572,6 +730,9 @@ func (s *chromeH2Stream) Write(p []byte) (int, error) {
 }
 
 func (s *chromeH2Stream) Read(p []byte) (int, error) {
+	if cInc, sInc := s.takePendingDelayedWindowUpdates(); cInc > 0 || sInc > 0 {
+		s.writeWindowUpdates(cInc, sInc)
+	}
 	n, err := s.rxPipe.Read(p)
 	if n > 0 {
 		s.creditRxWindow(int64(n))
@@ -581,6 +742,7 @@ func (s *chromeH2Stream) Read(p []byte) (int, error) {
 
 func (s *chromeH2Stream) Close() error {
 	s.closeOnce.Do(func() {
+		s.closePrefacePing()
 		s.markWriteClosed(io.ErrClosedPipe)
 		_ = s.rxPipe.Close()
 		// MEM-P0-3 / CODE-P0-4: ALWAYS close underlying s.conn BEFORE any writer lock so

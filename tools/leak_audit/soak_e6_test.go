@@ -128,6 +128,9 @@ func runE6MultiSubsystemSoak(t *testing.T, dur time.Duration) e6SoakStats {
 		_, _ = io.Copy(st, st)
 	})
 	srvReg.SetIdleTimeouts(2*time.Second, 200*time.Millisecond)
+	// Unpaced single-user loopback soak creates >32 zero-leg sessions/sec (before 1s zero-leg GC);
+	// disable CF-15's default 32/user cap here to match uBase's maxConns=0 soak profile.
+	srvReg.SetMaxSessionsPerUser(0)
 	srvReg.SetUserCallbacks(store.TryAcquireSession, store.ReleaseSession)
 	var kickedTotal atomic.Int64
 	store.OnRevoke(func(uid [8]byte) {
@@ -161,7 +164,17 @@ func runE6MultiSubsystemSoak(t *testing.T, dur time.Duration) e6SoakStats {
 		revokeIters atomic.Int64
 		policyIters atomic.Int64
 		errCount    atomic.Int64
+		errSamplesM sync.Mutex
+		errSamples  []string
 	)
+	recordErr := func(worker string, err error) {
+		errCount.Add(1)
+		errSamplesM.Lock()
+		if len(errSamples) < 10 {
+			errSamples = append(errSamples, fmt.Sprintf("%s: %v", worker, err))
+		}
+		errSamplesM.Unlock()
+	}
 
 	pace := *e6SoakPace
 	reportEvery := *e6ReportEvery
@@ -208,7 +221,7 @@ func runE6MultiSubsystemSoak(t *testing.T, dur time.Duration) e6SoakStats {
 				return c1, "direct", nil
 			})
 			if err != nil {
-				errCount.Add(1)
+				recordErr("tcp-dial", err)
 				legWG.Wait()
 				if !sleepOrStop(pace, stopCh) {
 					return
@@ -228,11 +241,11 @@ func runE6MultiSubsystemSoak(t *testing.T, dur time.Duration) e6SoakStats {
 				if rerr == nil && bytes.Equal(buf, payload) {
 					tcpIters.Add(1)
 				} else {
-					errCount.Add(1)
+					recordErr("tcp-io", rerr)
 				}
 				_ = st.Close()
 			} else {
-				errCount.Add(1)
+				recordErr("tcp-open", err)
 			}
 			_ = sess.Close()
 			legWG.Wait()
@@ -288,7 +301,7 @@ func runE6MultiSubsystemSoak(t *testing.T, dur time.Duration) e6SoakStats {
 			if rerr == nil && bytes.Equal(buf, payload) {
 				udpIters.Add(1)
 			} else {
-				errCount.Add(1)
+				recordErr("udp-io", rerr)
 			}
 			cliPtr.Store(nil)
 			srvPtr.Store(nil)
@@ -332,21 +345,22 @@ func runE6MultiSubsystemSoak(t *testing.T, dur time.Duration) e6SoakStats {
 			})
 			cancel()
 			if err != nil {
-				errCount.Add(1)
+				recordErr("xhttp-dial", err)
 				continue
 			}
 			var rw sync.WaitGroup
 			rw.Add(1)
+			var werr error
 			go func() {
 				defer rw.Done()
-				_, _ = st.Write(payload)
+				_, werr = st.Write(payload)
 			}()
 			_, rerr := io.ReadFull(st, buf)
 			rw.Wait()
 			if rerr == nil && bytes.Equal(buf, payload) {
 				xhttpIters.Add(1)
 			} else {
-				errCount.Add(1)
+				recordErr("xhttp-io", fmt.Errorf("read=%v write=%v", rerr, werr))
 			}
 			_ = st.Close()
 			if !sleepOrStop(pace, stopCh) {
@@ -492,6 +506,9 @@ func runE6MultiSubsystemSoak(t *testing.T, dur time.Duration) e6SoakStats {
 	_ = store.Close()
 	ring.Close()
 
+	if len(errSamples) > 0 {
+		t.Logf("[E6 ERR SAMPLES] %s", strings.Join(errSamples, " | "))
+	}
 	return e6SoakStats{
 		midSnap:     mid,
 		tcpIters:    tcpIters.Load(),

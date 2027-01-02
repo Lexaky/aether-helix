@@ -46,9 +46,9 @@ if grep -q "analysis incomplete" "${LOG_FILE}"; then
   echo "ERROR: Tamarin proof analysis incomplete!" >&2
   exit 1
 fi
-VERIFIED_COUNT="$(grep -cE "^[[:space:]]+(Sanity_|L[1-7]_).*verified \(" "${LOG_FILE}" || true)"
-echo "[Aether-Helix Formal] Tamarin verified ${VERIFIED_COUNT}/8 target lemmas."
-if (( VERIFIED_COUNT < 8 )); then
-  echo "ERROR: expected at least 8 verified target lemmas in ${MODEL}, got ${VERIFIED_COUNT}" >&2
+VERIFIED_COUNT="$(grep -cE "^[[:space:]]+(Sanity_|L([1-9]|10)_).*verified \(" "${LOG_FILE}" || true)"
+echo "[Aether-Helix Formal] Tamarin verified ${VERIFIED_COUNT}/12 target lemmas."
+if (( VERIFIED_COUNT < 12 )); then
+  echo "ERROR: expected at least 12 verified target lemmas in ${MODEL}, got ${VERIFIED_COUNT}" >&2
   exit 1
 fi

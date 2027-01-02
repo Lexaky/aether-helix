@@ -32,7 +32,7 @@ type SessionConfig struct {
 	// Stage 1 (v7.1) & Stage 2 (v7.2) additions:
 	StealthProfile       string           // "balanced" (default, <=15% BWO, 0ms delay) or "daita-max" (~2.0-2.4x BWO)
 	FrontSplitFrames     int              // LW-MTS: probabilistically split first K=20..40 frames per stream (default 30; <0 disables)
-	StreamReceiveWindow  int              // AUD-05: per-stream credit receive window in bytes (default 2 MiB)
+	StreamReceiveWindow  int              // AUD-05: per-stream credit receive window in bytes (default 4 MiB desktop / 2 MiB LowMemoryMode)
 	SessionReceiveWindow int              // AUD-05: per-session aggregate receive window in bytes (default 16 MiB)
 	RTOMin               time.Duration    // AUD-05: minimum RTO retransmission timer (default 300ms)
 	PongTimeout          time.Duration    // AUD-05: PONG watchdog timeout working even for len(legs)==1 (default 8s)
@@ -72,7 +72,14 @@ func (c SessionConfig) withDefaults() SessionConfig {
 		c.FrontSplitFrames = 0
 	}
 	if c.StreamReceiveWindow <= 0 {
-		c.StreamReceiveWindow = defaultStreamReceiveWindow
+		if c.LowMemoryMode {
+			c.StreamReceiveWindow = defaultStreamReceiveWindowLowMem
+		} else {
+			c.StreamReceiveWindow = defaultStreamReceiveWindow
+		}
+	} else if c.LowMemoryMode && c.StreamReceiveWindow == defaultStreamReceiveWindow {
+		// Callers deriving from DefaultMultiPathConfig() and enabling LowMemoryMode keep 2 MiB initial stream window.
+		c.StreamReceiveWindow = defaultStreamReceiveWindowLowMem
 	} else if c.StreamReceiveWindow < minReceiveWindow {
 		c.StreamReceiveWindow = minReceiveWindow
 	}

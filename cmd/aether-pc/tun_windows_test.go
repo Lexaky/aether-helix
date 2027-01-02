@@ -1390,3 +1390,76 @@ func TestStartWinTunWithPolicyStrictModeKillSwitch(t *testing.T) {
 		t.Fatal("expected eff3.StrictRoute=true")
 	}
 }
+
+func TestWinTunExternalDLLDiagnosticsAndErrorFormatting(t *testing.T) {
+	// 1. Missing external wintun.dll emits an actionable non-fatal deprecation warning.
+	warnMissing := formatWintunEmbeddedDeprecationWarning("")
+	for _, needle := range []string{"wintun.dll", "aether-pc.exe", "memmod", "sing-tun > v0.9.6", "Defender/EDR"} {
+		if !strings.Contains(warnMissing, needle) {
+			t.Fatalf("expected deprecation warning to mention %q, got: %q", needle, warnMissing)
+		}
+	}
+	if warnFound := formatWintunEmbeddedDeprecationWarning(`C:\Aether\wintun.dll`); warnFound != "" {
+		t.Fatalf("expected empty warning when external wintun.dll is present, got: %q", warnFound)
+	}
+
+	// 2. formatWinTunStartError guides placing signed wintun.dll beside aether-pc.exe when missing,
+	//    preserves error wrapping, and reports the discovered path when present.
+	cause := errors.New("CreateAdapter failed: access denied")
+	errMissing := formatWinTunStartError("create wintun adapter", cause, "")
+	if !errors.Is(errMissing, cause) {
+		t.Fatalf("formatWinTunStartError lost wrapped error: %v", errMissing)
+	}
+	for _, needle := range []string{"Администратора", "подписанный wintun.dll", "aether-pc.exe", "sing-tun > v0.9.6", "memmod"} {
+		if !strings.Contains(errMissing.Error(), needle) {
+			t.Fatalf("expected missing-DLL start error to contain %q, got: %q", needle, errMissing.Error())
+		}
+	}
+	errFound := formatWinTunStartError("create wintun adapter", cause, `C:\Aether\wintun.dll`)
+	if !errors.Is(errFound, cause) {
+		t.Fatalf("formatWinTunStartError (found) lost wrapped error: %v", errFound)
+	}
+	if !strings.Contains(errFound.Error(), `wintun.dll найден: C:\Aether\wintun.dll`) {
+		t.Fatalf("expected found-DLL path in start error, got: %q", errFound.Error())
+	}
+
+	// 3. startWinTunWithPolicy logs the non-fatal deprecation warning only when dllPath == "".
+	baseOpts := tun.Options{
+		Name:         winTunName,
+		AutoRoute:    true,
+		StrictRoute:  true,
+		Inet4Address: []netip.Prefix{tunIPv4Prefix},
+	}
+	okFactory := winTunFactory{
+		newTun:   func(tun.Options) (tun.Tun, error) { return &fakeWinTun{}, nil },
+		newStack: func(string, tun.StackOptions) (tun.Stack, error) { return &fakeWinStack{}, nil },
+	}
+
+	var logsMissing []string
+	raw1, st1, _, err := startWinTunWithPolicy(
+		context.Background(), baseOpts, false, nil, nil, "", okFactory,
+		func(format string, args ...any) { logsMissing = append(logsMissing, fmt.Sprintf(format, args...)) },
+	)
+	if err != nil {
+		t.Fatalf("startWinTunWithPolicy with empty dllPath failed: %v", err)
+	}
+	_ = st1.Close()
+	_ = raw1.Close()
+	if len(logsMissing) != 1 || !strings.Contains(logsMissing[0], "memmod") || !strings.Contains(logsMissing[0], "wintun.dll") {
+		t.Fatalf("expected 1 non-fatal memmod deprecation warning log, got: %v", logsMissing)
+	}
+
+	var logsPresent []string
+	raw2, st2, _, err := startWinTunWithPolicy(
+		context.Background(), baseOpts, false, nil, nil, `C:\Aether\wintun.dll`, okFactory,
+		func(format string, args ...any) { logsPresent = append(logsPresent, fmt.Sprintf(format, args...)) },
+	)
+	if err != nil {
+		t.Fatalf("startWinTunWithPolicy with external dllPath failed: %v", err)
+	}
+	_ = st2.Close()
+	_ = raw2.Close()
+	if len(logsPresent) != 0 {
+		t.Fatalf("expected zero deprecation warnings when external wintun.dll is present, got: %v", logsPresent)
+	}
+}

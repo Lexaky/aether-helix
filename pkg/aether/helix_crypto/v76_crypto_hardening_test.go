@@ -510,10 +510,11 @@ func TestV76KEMAgilityMLKEM1024HybridAndHQC128HighKCauchy(t *testing.T) {
 		srv.Wipe()
 	}
 
-	// 3. Pluggable FIPS 207 HQC-128 (EK=2249B -> 36 shards, CT=4481B -> 71 shards > 63!):
-	//    Proves non-overflowing GF(2^8) Cauchy parity (y = 129+j) AND automatic Hybrid ML-KEM-768+HQC-128!
-	if err := RegisterKEMProvider(mockHQC128Provider{}); err != nil {
-		t.Fatalf("RegisterKEMProvider(HQC128): %v", err)
+	// 3. Pluggable pre-FIPS 207 HQC-128 mock (provisional EK=2249B -> 36 shards, CT=4481B -> 71 shards > 63!):
+	//    Uses unexported test-only registerKEMProviderForTesting (production RegisterKEMProvider is hard-frozen pre-FIPS 207)
+	//    to verify non-overflowing GF(2^8) Cauchy parity (y = 129+j) AND Hybrid ML-KEM-768+HQC-128 combiner plumbing.
+	if err := registerKEMProviderForTesting(t, mockHQC128Provider{}); err != nil {
+		t.Fatalf("registerKEMProviderForTesting(HQC128): %v", err)
 	}
 	defer UnregisterKEMProvider(KEMSuiteHQC128)
 

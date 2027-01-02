@@ -7,7 +7,6 @@ import (
 	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/subtle"
-	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -23,10 +22,10 @@ import (
 	"time"
 
 	utls "github.com/refraction-networking/utls"
-	"golang.org/x/net/http2"
 	"lukechampine.com/blake3"
 	"proto-lab/pkg/aether/helix_crypto"
 	"proto-lab/pkg/aether/netutil"
+	"proto-lab/pkg/aether/reality"
 	"proto-lab/pkg/fep"
 )
 
@@ -1228,6 +1227,8 @@ type trackedConn struct {
 	once    sync.Once
 }
 
+func (tc *trackedConn) NetConn() net.Conn { return tc.Conn }
+
 func (tc *trackedConn) Close() error {
 	err := tc.Conn.Close()
 	tc.once.Do(func() {
@@ -1308,14 +1309,14 @@ func makeChromeUTLSHTTPClient(opts DialOptions, sni string) (*http.Client, func(
 		return &http.Client{Transport: tr}, func() { closeTracked(tr.CloseIdleConnections) }
 	}
 
-	dialTLS := func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+	dialTLS := func(ctx context.Context, network, addr string) (net.Conn, string, error) {
 		target := dialAddr(addr)
 		if opts.InsecureSkipVerify && !isLoopbackHost(target) {
-			return nil, fmt.Errorf("xhttp: InsecureSkipVerify refused for non-loopback host %q", target)
+			return nil, "", fmt.Errorf("xhttp: InsecureSkipVerify refused for non-loopback host %q", target)
 		}
 		raw, err := dialBase(ctx, network, target)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		targetSNI := sni
 		if targetSNI == "" {
@@ -1323,28 +1324,28 @@ func makeChromeUTLSHTTPClient(opts DialOptions, sni string) (*http.Client, func(
 		}
 		// Chrome 133 uTLS over WebPKI (disable ECH for Russian ISP compatibility while matching Chrome JA4!).
 		uconn := utls.UClient(raw, &utls.Config{
-			ServerName:         targetSNI,
-			InsecureSkipVerify: opts.InsecureSkipVerify,
-			NextProtos:         []string{"h2", "http/1.1"},
+			ServerName:                  targetSNI,
+			InsecureSkipVerify:          opts.InsecureSkipVerify,
+			NextProtos:                  []string{"h2", "http/1.1"},
+			DynamicRecordSizingDisabled: true, // P0-2a: eliminates Go 1186*k+17 record-sizing fingerprint!
 		}, utls.HelloChrome_133)
 		if err := uconn.HandshakeContext(ctx); err != nil {
 			_ = raw.Close()
-			return nil, err
+			return nil, "", err
 		}
-		return track(uconn)
+		alpn := uconn.ConnectionState().NegotiatedProtocol
+		tracked, err := track(reality.WrapNoCloseNotify(uconn))
+		if err != nil {
+			return nil, "", err
+		}
+		return tracked, alpn, nil
 	}
 
-	tr := &http2.Transport{
-		DialTLSContext: dialTLS,
-		// E6 leak audit: keep ReadIdleTimeout=0 on per-session xhttp transports because x/net/http2's
-		// readIdleTimer (time.AfterFunc(ReadIdleTimeout, cc.healthCheck)) pins the closed ClientConn,
-		// uTLS UConn, ML-KEM-768 state, and HPACK/Framer buffers (~130 KB/conn) in Go's timer heap
-		// until ReadIdleTimeout expires. Liveness is already enforced by per-POST context timeouts,
-		// xmux connection rotation, and Conflux keepalives.
-		ReadIdleTimeout: 0,
-		PingTimeout:     0,
+	tr := newChromeH2RoundTripper(dialTLS)
+	return &http.Client{Transport: tr}, func() {
+		tr.CloseAll()
+		closeTracked(tr.CloseIdleConnections)
 	}
-	return &http.Client{Transport: tr}, func() { closeTracked(tr.CloseIdleConnections) }
 }
 
 type clientStream struct {
@@ -1366,6 +1367,7 @@ type clientStream struct {
 	xmuxMu      sync.Mutex
 	xmuxCreated time.Time
 	xmuxReqs    int
+	xmuxClosed  bool
 
 	seqMu   sync.Mutex
 	nextSeq uint64
@@ -1532,6 +1534,9 @@ func Dial(ctx context.Context, opts DialOptions) (io.ReadWriteCloser, error) {
 func (c *clientStream) getUploadClient() *http.Client {
 	c.xmuxMu.Lock()
 	defer c.xmuxMu.Unlock()
+	if c.xmuxClosed {
+		return nil
+	}
 	c.xmuxReqs++
 	if c.xmuxReqs >= defaultXMUXMaxReqs || time.Since(c.xmuxCreated) >= defaultXMUXMaxAge {
 		oldClose := c.upClose
@@ -1591,6 +1596,10 @@ func (c *clientStream) Write(p []byte) (int, error) {
 		buildAuthHeadersForAction(req.Header, "POST:u:"+strconv.FormatUint(seq, 10), c.sidHex, c.opts.PSK, c.opts.UserID, c.opts.MultiUserAuth, c.opts.ServerStaticPub, pqEp, pqEK)
 
 		cli := c.getUploadClient()
+		if cli == nil {
+			cancel()
+			return written, io.ErrClosedPipe
+		}
 		resp, err := cli.Do(req)
 		if err != nil {
 			cancel()
@@ -1621,7 +1630,9 @@ func (c *clientStream) Close() error {
 			_ = c.downBody.Close()
 		}
 		c.xmuxMu.Lock()
+		c.xmuxClosed = true
 		uc := c.upClose
+		c.upClose = nil
 		c.xmuxMu.Unlock()
 		if uc != nil {
 			uc()

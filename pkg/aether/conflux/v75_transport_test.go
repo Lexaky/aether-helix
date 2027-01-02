@@ -596,17 +596,18 @@ func TestV75M10CmdDatagramDeliveryAQMAnd2LegDup(t *testing.T) {
 }
 
 // TestV75M04DynamicReceiveWindowAutoTune verifies QUIC/quic-go dynamic receive-window auto-tuning:
-//   - Desktop mode grows stream rxWindow from 2 MiB -> 16 MiB (session up to 32 MiB).
-//   - LowMemoryMode caps strictly at 8 MiB stream / 16 MiB session.
+//   - Desktop mode grows stream rxWindow from 4 MiB -> 16 MiB (session up to 32 MiB).
+//   - LowMemoryMode starts at 2 MiB (Android RSS neutral) and caps strictly at 8 MiB stream / 16 MiB session.
 func TestV75M04DynamicReceiveWindowAutoTune(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		lowMem     bool
+		wantInit   uint32
 		wantStWin  uint32
 		wantSesWin uint32
 	}{
-		{name: "desktop_2_to_16MiB", lowMem: false, wantStWin: 16 * 1024 * 1024, wantSesWin: 32 * 1024 * 1024},
-		{name: "lowmem_2_to_8MiB", lowMem: true, wantStWin: 8 * 1024 * 1024, wantSesWin: 16 * 1024 * 1024},
+		{name: "desktop_4_to_16MiB", lowMem: false, wantInit: defaultStreamReceiveWindow, wantStWin: 16 * 1024 * 1024, wantSesWin: 32 * 1024 * 1024},
+		{name: "lowmem_2_to_8MiB", lowMem: true, wantInit: defaultStreamReceiveWindowLowMem, wantStWin: 8 * 1024 * 1024, wantSesWin: 16 * 1024 * 1024},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const psk = "v75-m04-autotune-psk"
@@ -664,8 +665,8 @@ func TestV75M04DynamicReceiveWindowAutoTune(t *testing.T) {
 			}
 			defer st.Close()
 
-			if initWin := st.RxWindow(); initWin != defaultStreamReceiveWindow {
-				t.Fatalf("initial RxWindow=%d, want %d", initWin, defaultStreamReceiveWindow)
+			if initWin := st.RxWindow(); initWin != tc.wantInit {
+				t.Fatalf("initial RxWindow=%d, want %d", initWin, tc.wantInit)
 			}
 
 			buf := make([]byte, 64*1024)
@@ -686,8 +687,8 @@ func TestV75M04DynamicReceiveWindowAutoTune(t *testing.T) {
 				t.Fatalf("M-04 (%s): final session RxSessionWindow=%d MiB, want %d MiB",
 					tc.name, gotSes>>20, tc.wantSesWin>>20)
 			}
-			t.Logf("PASS M-04 (%s): stream RxWindow 2 -> %d MiB, session RxWindow -> %d MiB",
-				tc.name, st.RxWindow()>>20, sess.RxSessionWindow()>>20)
+			t.Logf("PASS M-04 (%s): stream RxWindow %d -> %d MiB, session RxWindow -> %d MiB",
+				tc.name, tc.wantInit>>20, st.RxWindow()>>20, sess.RxSessionWindow()>>20)
 		})
 	}
 }

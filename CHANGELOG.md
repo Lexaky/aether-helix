@@ -4,6 +4,28 @@ All notable changes to Aether-Helix are documented in this file.
 
 ## [Unreleased]
 
+## [8.4.0] - 2027-01-02
+
+### Changed — Week-52 P0+P1 Closure, Chrome 133 H2/uTLS Parity & Specification Update (2026-12-31)
+Implemented all P0 + P1 engineering items from the Week-52 literature review (`24–31 Dec 2026`), audited the full diff with an independent adversarial verifier (`9/9 MUST_FIX` + `3/3` minor advisories + ZTB v2 `TierBridge` / `h2connect` `WrapNoCloseNotify` interface parity guards fixed and re-verified), and synchronized all normative specifications (`WIRE_FORMAT.md`, `THREAT_MODEL.md`, `TRACEABILITY.md`, `OPERATIONS.md`, `ROADMAP_NEXT.md`, `docs/formal/README.md`, `README.md`, `SUMMARY.md`):
+- **P0-1 — Conflux E1 WAN Throughput & TTFB Closure (`pkg/aether/conflux`):**
+  - Hardened `legBBRv3` against app-limited small-response and pacing-stall startup collapse (`bbrv3WANInitBulk = 1 MiB`, desktop `defaultStreamReceiveWindow = 4 MiB` / `LowMemoryMode = 2 MiB`, slow 2–10 Mbps LTE measurement guard, and 100→10 Mbps down-adaptation guard).
+  - Gated `LW-MTS` away from `cmdSYN`/`cmdSYNData` and heterogeneous carriers (`max(2.5*minRTT, minRTT+50ms)`), preventing first-byte TTFB stalls across mixed legs.
+  - Made `B2` ACK cadence phase-aware (`64 KiB`/`30 ms` in `BBRStartup` `< 2 MiB` -> `clamp(minCwnd/16, 64..256 KiB)`/`90 ms` in steady state) and added buffered `cmdDATA` coalescing in `pendingOut` with leak-free `PooledBuf` release (emulated 155 ms WAN closure test: `51.2 Mbps` DL in `328 ms`, `TTFB 156 ms`).
+- **P0-2 — uTLS `DynamicRecordSizingDisabled` & `alertCloseNotify` Suppression (`pkg/aether/reality`, `pkg/aether/xhttp_carrier`, `tools/dpi_adversary/capture/handshake.go`):**
+  - Enabled missing `DynamicRecordSizingDisabled: true` in `xhttp_carrier` TLS dialer (`xhttp.go:1330`).
+  - Added `reality.WrapNoCloseNotify` to close the raw TCP socket directly without emitting Go/uTLS's telltale `alertCloseNotify` record on teardown, while preserving `ExportKeyingMaterial`, `IsOuterPQConn`, `ConnectionState`, and keeping both `HelixChannelBinding` and `HelixOuterPQ` strictly opt-in via `WrapEKMConn` (matching raw `*utls.UConn` so ZTB v2 `TierBridge` never binds Hop-1 TLS EKM and `h2connect` stays symmetric on `HLX9`/`HLC9`).
+- **P1-1 — Chrome 133 HTTP/2 Wire Parity (`pkg/aether/h2connect`, `pkg/aether/xhttp_carrier`):**
+  - Replaced stock `x/net/http2.Transport` in `xhttp_carrier` with custom `chromeH2RoundTripper` (`SETTINGS 1:65536;2:0;4:6291456;6:262144`, `WINDOW_UPDATE 15663105`, standalone 87 B TLS preface record, `m,a,s,p` pseudo-header order, serialized strictly ascending `StreamID` allocation, non-final post-headers `HEADERS` rejection, post-`RST_STREAM` `DATA` suppression, `SETTINGS(MAX_CONCURRENT_STREAMS=0)` -> `doNotReuse`, bounded pipe cancel, HTTP/1.1 fallback).
+  - Added Chromium `5 s` small `WINDOW_UPDATE` holdback and one-shot `prefacePing()` (`10 s`/`10 s`, zero periodic idle PINGs preserving `DPI-P0-1`) to both `h2connect` and `xhttp_carrier`.
+- **P1-2 — Windows `wintun.dll` Packaging Readiness (`cmd/aether-pc`, `tools/package_windows.ps1`):**
+  - Added external signed `wintun.dll` lookup/diagnostics, `sing-tun > v0.9.6` (`memmod` removal) deprecation readiness, and Authenticode + SHA-256 packaging script `tools/package_windows.ps1` (`go.mod` remains pinned at latest tagged `v0.9.6`).
+- **P1-3 & P1-4 — PQC Spec Alignment & `HQC v5.1` Hard-Freeze (`pkg/aether/helix_crypto/kem_agility.go`, `docs/spec/*`, `docs/plans/ROADMAP_NEXT.md`):**
+  - Hard-froze `KEMSuiteHQC128 (0x03)` and `KEMSuiteHybridMLKEM768HQC128 (0x04)` (`HQCPreFIPS207Frozen = true`, `ErrHQCFrozenPreFIPS207`) pending finalized FIPS 207 (`arXiv:2612.45071`, `ePrint 2026/3689`).
+  - Updated `WIRE_FORMAT.md`, `THREAT_MODEL.md`, `TRACEABILITY.md`, `OPERATIONS.md`, and `ROADMAP_NEXT.md` for the `2026-12-30` NIST/ODNI/ONCD/NSA/CISA `<384`-bit ECC (`Ed25519`) deprecation / `2027-12-31` disallow deadline: pulled v9.0 composite `Ed25519 + ML-DSA` manifest migration to **2027 Q1–Q2**, rejected `Dovetail` (`~103–114 KB`) for `<= 16` witnesses, and documented Conflux's `12 KiB` `maxCtrlExtManifestPayload` / `15,750 B` `maxMuxPayload` cap (`CmdManifestChunk` vs `Sieve` 2.4–3.3 KB threshold FIPS 204 `ML-DSA`).
+- **P1-5 — Tamarin Multi-Epoch SPQR Model (`docs/formal/helix_v76.spthy`, `docs/formal/run_tamarin_docker.sh`, `docs/formal/README.md`):**
+  - Added bounded acyclic SPQR abort/retry + `ep2 -> ep3` continuity, `pqn://`-inspired lemmas `L8–L10` (`L8_SPQR_Unique_Key_Per_Epoch`, `L9_SPQR_Abandoned_Attempt_Never_Commits`, `L10_SPQR_Stolen_SkS_No_Active_Session_Hijack`), and `Sanity_Executable_SPQR_Retry_And_Epoch3` (`12` target lemmas + `Helper_LongTerm_Secrecy`, `run_tamarin_docker.sh` gate raised `11 -> 12`).
+
 ### Security — Full Two-Cycle Adversarial Audit & Remediation (2026-12-30)
 Completed two full independent audit -> remediation -> adversarial cross-verification cycles across all 312 repository files (**92 unique Cycle-1 findings + 63 new Cycle-2 findings = 155 unique security, cryptographic, concurrency, and ops issues closed; 100% PASS / 0 PARTIAL / 0 FAIL across independent cross-verifiers**):
 - **Cryptography & Wire Protocol (`pkg/aether/helix_crypto`, `pkg/fep`, `pkg/aether/users`):**

@@ -1,7 +1,7 @@
-# Aether-Helix v8.3 Wire Format & Cryptographic Specification
+# Aether-Helix v8.4 Wire Format & Cryptographic Specification
 
-Status: **Draft v8.3.0 (Wire-Compatible with v8.1/v8.2)**  
-Canonical implementation: `pkg/aether/helix_crypto`, `pkg/aether/reality`, `pkg/aether/conflux`  
+Status: **Draft v8.4.0 (Wire-Compatible with v8.1–v8.3)**  
+Canonical implementation: `pkg/aether/helix_crypto`, `pkg/aether/reality`, `pkg/aether/conflux`, `pkg/aether/h2connect`, `pkg/aether/xhttp_carrier`  
 Deterministic test vectors: [test_vectors.json](test_vectors.json) (verified by `pkg/aether/helix_crypto/spec_vectors_test.go`)
 
 ---
@@ -32,12 +32,12 @@ All multi-byte integers are **big-endian** unless explicitly noted.
 | :--- | :--- | :--- |
 | Hash / KDF / MAC / XOF | **BLAKE3** (256-bit keyed / XOF) | `lukechampine.com/blake3` |
 | Classical DH | **X25519** | Go stdlib `crypto/ecdh` |
-| Post-Quantum KEM | **ML-KEM-768** (FIPS 203) | Go stdlib `crypto/mlkem` |
+| Post-Quantum KEM | **ML-KEM-768** (FIPS 203, default) / **ML-KEM-1024** (`0x02`) | Go stdlib `crypto/mlkem` *(backup code-based `KEMSuiteHQC128 = 0x03` & `0x04` are **hard-frozen fail-closed** via `HQCPreFIPS207Frozen = true` / `ErrHQCFrozenPreFIPS207` pending finalized FIPS 207 fixes for DFR/weak-key breaks in `arXiv:2612.45071`, `ePrint 2026/3689`, `arXiv:2612.32581`, `arXiv:2612.37141`)* |
 | PQ EK Obfuscation | **Kemeleon-768** (uniform 1184B) | `pkg/aether/helix_crypto/kemeleon.go` |
 | Stream AEAD | **AES-256-GCM** (HW AES) or **ChaCha20-Poly1305** or **XChaCha20-Poly1305** | Go stdlib / `golang.org/x/crypto` |
-| Per-Frame Key Commitment | **256-bit Bellare-Hoang CTX** (`CMT-4`) | `BLAKE3(deriveCTXKey(K), AAD \|\| nonce[12:] \|\| aeadTag)` |
+| Per-Frame Key Commitment | **256-bit Bellare-Hoang CTX** (`CMT-4`, **strictly unconditional**) | `BLAKE3(deriveCTXKey(K), AAD \|\| nonce[12:] \|\| aeadTag)` *(mandatory even on AES-256-GCM per `arXiv:2612.46496` practical $2^{36}$ chosen-key rebound)* |
 | Length Header Protection | **AES-256-ECB** (`RFC 9001`-style HP) | `AES_Enc(deriveHPKey(K), epoch \|\| seq \|\| 0x00000000)[0:2]` |
-| Manifest Signature | **Ed25519** | Go stdlib `crypto/ed25519` |
+| Manifest Signature | **Ed25519** *(v8.x; migrating to composite `Ed25519 + ML-DSA` in 2027 Q1–Q2 ahead of NIST's `2027-12-31` `<384`-bit ECC disallow date)* | Go stdlib `crypto/ed25519` |
 
 ### 2.1 Unambiguous Length-Prefixed Keyed BLAKE3 (`BLAKE3-LP`)
 
@@ -65,12 +65,15 @@ In per-user multi-account mode (`pkg/aether/users`), each user has an independen
 
 ## 3. Layer 1: Outer Reality TLS 1.3 Transport & Channel Binding
 
-1. **ClientHello:** Emits a Chrome 133 `uTLS` fingerprint (`ALPS 0x44cd`, `h2` ALPN). By default (`OuterPQ = false`, v8.2.7+), the outer ClientHello omits `X25519MLKEM768` so the entire ClientHello fits inside a single TCP segment (`525 B <= 1440 B` MSS, avoiding middlebox drops of multi-segment ClientHellos) while inner Layer-2 `HLX9`/`HLXA` + `SPQR v2` unconditionally provide full FIPS 203 `ML-KEM-768` PQ confidentiality. When opted in (`outer_pq=1`), the ClientHello includes `X25519MLKEM768` (`0x11ec`, `1715 B`, 2 TCP segments).
+1. **ClientHello & TLS Record Hygiene (`v8.4`):** Emits a Chrome 133 `uTLS` fingerprint (`ALPS 0x44cd`, `h2` ALPN) with **`DynamicRecordSizingDisabled: true`** across **both** `pkg/aether/reality/dialer.go` and `pkg/aether/xhttp_carrier/xhttp.go` (eliminating Go's `1186*k+17` initial record-sizing stair-step). Client teardown uses `reality.WrapNoCloseNotify` (`pkg/aether/reality/close_suppress.go`), closing the underlying `NetConn()` directly to suppress Go/uTLS's `alertCloseNotify` alert record (`Xray-core@881d5ab` `#7661`) while preserving `ExportKeyingMaterial` and `IsOuterPQConn`. By default (`OuterPQ = false`, v8.2.7+), the outer ClientHello omits `X25519MLKEM768` so the entire ClientHello fits inside a single TCP segment (`525 B <= 1440 B` MSS, avoiding middlebox drops of multi-segment ClientHellos) while inner Layer-2 `HLX9`/`HLXB` + `SPQR v2` unconditionally provide full FIPS 203 `ML-KEM-768` PQ confidentiality. When opted in (`outer_pq=1`), the ClientHello includes `X25519MLKEM768` (`0x11ec`, `1715 B`, 2 TCP segments).
 2. **Authentication:** The 32-byte TLS `SessionID` carries an ECDH-bound authenticator derived from `X25519(client_ephem, server_static_pub)` and either legacy PSK or O(1) masked `UserID`.
 3. **Zero-Parse Fallback Splice:** Any connection whose `SessionID` fails authentication is raw-spliced at the TCP level to the live Reality donor (e.g., `github.com:443`) with zero local TLS alerts and 0-byte `ServerHello` / `JA4S` discrepancy.
 4. **Channel Binding (`cb`) & Outer PQ Gate (`outerPQ`):**
    - `cb = TLS13_ExportKeyingMaterial("EXPORTER-aether-helix-v72-ekm", "", 32)` (RFC 5705).
    - `outerPQ = true` **only** if the outer TLS 1.3 handshake negotiated a PQ key exchange (`X25519MLKEM768`, `0x11ec`). Otherwise `outerPQ` fails closed to `false`.
+5. **Chrome 133 HTTP/2 Wire Parity (`h2connect/chrome_h2.go` & `xhttp_carrier/chrome_h2_client.go`, v8.4):**
+   - Both HTTP/2 carriers abandon Go's stock `golang.org/x/net/http2.Transport` wire fingerprint (`1 GiB` initial window, Go `SETTINGS` order, immediate small `WINDOW_UPDATE`) in favor of exact Chrome Desktop 133 framing: standalone `70 B` plaintext (`87 B` TLS 1.3) preface record carrying `SETTINGS (1:65536; 2:0; 4:6291456; 6:262144)` + `WINDOW_UPDATE(stream=0, 15663105)`, pseudo-header order `:method, :authority, :scheme, :path` (`m,a,s,p`), `6 MiB` stream / `15 MiB` connection receive windows with `5 s` small `WINDOW_UPDATE` buffering (`kDefaultTimeToBufferSmallWindowUpdates`), and Chromium `prefacePing()` (`10 s` read silence → piggyback 8B random `PING` on next `HEADERS`/`DATA`, closing if silent `10 s` later, with **zero** periodic idle timers — preserving `DPI-P0-1` and avoiding E6 timer-heap leaks).
+   - `chromeH2ClientConn` enforces strict RFC 9113 §5.1.1 ascending `StreamID` `HEADERS` serialization (`wMu -> mu`), RFC 9113 §8.1 rejection (`RST_STREAM(PROTOCOL_ERROR)`) of repeated non-`END_STREAM` trailing `HEADERS`, atomic `rstSent` gating against post-`RST_STREAM` `DATA` writes, and `doNotReuse` eviction on `GOAWAY` or `SETTINGS(MAX_CONCURRENT_STREAMS=0)`.
 
 ---
 
@@ -285,6 +288,12 @@ Plaintext (plainLen = 3 + len(payload) + padLen):
 
 ## 6. Layer 4: Conflux Control & Companion Wire Formats
 
+- **Conflux v8.4 Transport & Flow-Control Behavior (`pkg/aether/conflux`, wire-compatible):**
+  - Initial stream receive window: `4 MiB` on desktop/server (`2 MiB` in `LowMemoryMode`, auto-tuning up to `16 MiB` / `8 MiB`); client WAN `legBBRv3` initial bulk inflight cap: `1 MiB` (`bbrv3WANInitBulk`).
+  - `legBBRv3` excludes small app-limited HTTP responses (`< 64 KiB` with low inflight) and under-filled pacing stalls from prematurely locking `bwMeasured` or exiting `BBRStartup`, while accepting sustained low-BDP cellular bulk rounds (`>= 8 KiB` delivered with `>= 256 KiB` inflight) and adapting downward cleanly on saturated bandwidth drops.
+  - `LW-MTS` front-burst splitting (`defaultFrontSplitFrames = 30`) excludes interactive stream openings (`cmdSYN`/`cmdSYNData`), gates strictly on homogeneous carrier classes, and caps secondary leg RTT at `max(2.5*minRTT, minRTT+50ms)`.
+  - Phase-aware `B2` ACK cadence (`quic-go@374c9b8` pattern): emits standalone ACKs every `64 KiB` / `30 ms` while any healthy leg is in `BBRStartup` and session RX `< 2 MiB`, then transitions to `clamp(minCwnd/16, 64 KiB, 256 KiB)` / `90 ms` in steady state (preserving `0` idle wakeups / `DPI-P0-1`).
+  - Buffered unsent `cmdDATA` frames for the same stream in `pendingOut` coalesce up to `maxMuxPayload = 15,750 B` without `streamSeq` gaps when not yet dispatched (`legID == 0 && !requeued`).
 - **Secondary-Leg Attach (`opAttachV2`):** Folded into `HLX9`/`HLC9` `HandshakePayload`. Authenticates attachment to an existing session via:
   ```text
   attachTag = BLAKE3-LP(sessionMaster, "helix-conflux-attach-v75", sessionID, attachNonce, cb)
@@ -296,7 +305,13 @@ Plaintext (plainLen = 3 + len(payload) + padLen):
   - Offline-safe multi-epoch jumps (`Epoch > LastEpoch + 1`, CR-05): Under strict `RequireHashChain`, arbitrary unlinked 32B `prev_hash` values are rejected (`ErrManifestChainBroken`) unless bridged by contiguous signed intermediate `chain_links` (`ManifestChainLink{epoch, prev_hash, pay_hash, sig}`, capped at `<= 64`) linking `LastPayloadHash -> prev_hash`, OR verified by a configured trusted witness quorum (`MinWitnessQuorum >= 1`).
   - Optional independent witness co-signatures (`witnesses`, capped at `<= 16`, deduplicated by 32B `WitnessPub`): `CoSignManifestWitness` / `CoSignManifestWitnessV2` verify the statement's primary Ed25519 signature BEFORE co-signing; v1 signs `"helix-manifest-witness-v82:" || SignerPub(32B) || Payload`, v2 signs length-prefixed `"helix-manifest-witness-v83:" || u32be(32) || SignerPub || u32be(32) || PayloadHash || u32be(|Payload|) || Payload`.
   - Same-epoch conflicting payload triggers `ErrManifestEquivocation`; broken `prev_hash` triggers `ErrManifestChainBroken`; golden vector: `signed_manifest_chain` in `docs/spec/test_vectors.json`; fuzzed by `FuzzUnmarshalSignedStatement`.
-  - **v9.0 PQ Witness Aggregation Roadmap (`Dovetail`, IACR ePrint 2026/3543):** Ed25519 witness co-signatures remain the production v8.x authentication layer (short-lived manifest authenticity does not suffer from HNDL confidentiality loss, and PQLint forbids hand-rolling lattice signature schemes). For v9.0, once audited Go stdlib / `x/crypto` FIPS 204 `ML-DSA` + witness aggregation support ships, `ServerManifest.WitnessSigs` will gain a versioned `alg: "mldsa-dovetail"` path to compress `<= 16` PQ witness proofs into a single compact aggregate witness without breaking v8.x manifest parsing.
+  - **v9.0 Composite `Ed25519 + ML-DSA` Manifest Migration (Pulled Forward to 2027 Q1–Q2):**
+    - On `2026-12-30`, NIST/ODNI/ONCD/NSA/CISA deprecated all `<384`-bit elliptic curves (explicitly including `Ed25519`) and scheduled them **disallowed after `2027-12-31`** (calibrated by `arXiv:2612.44965`). Ed25519 remains the v8.x signature algorithm until an audited Go stdlib / `x/crypto` FIPS 204 `ML-DSA` implementation ships, with composite `Ed25519 + ML-DSA` manifest migration pulled forward to **2027 Q1–Q2** (using `draft-ietf-tls-composite-mldsa-01` and `draft-ietf-sshm-composite-sigs-04` as wire/domain-separation templates).
+    - **Why SNARK Witness Aggregation (`Dovetail`, `ePrint 2026/3543`) Is Rejected for Helix:** `Dovetail` targets massive committees (32,768 signatures -> `~114 KB` proof; `~103 KB` even for 16 signers), exceeding both `maxSignedStatementWire = 20 KiB` (`5.7×`) and Conflux's hard single-cell `maxCtrlExtManifestPayload = 12 KiB` (`conflux.go:57`, `maxMuxPayload = 15,750 B`; payloads `> 12 KiB` are silently dropped at `session_io.go:1644-1651`) while being `3×–11×` *larger* than `3–16` raw `ML-DSA-44/65` co-signatures. Falcon/FN-DSA is likewise rejected (`ePrint 2026/3703` 100% single-trace fixed-point FFT recovery).
+    - **Reconciled v9.0 Wire Architecture (Two Valid Paths Under Conflux's `12 KiB` Cell Limit):**
+      1. *Path A — Non-Interactive Composite Co-Signers (`3–5` of `<= 16` witnesses):* Add chunked `CmdManifestChunk` reassembly (`<= 64 KiB` reassembled statement cap, never exceeding `maxMuxPayload = 15,750 B` per cell) carrying plain composite `Ed25519 + ML-DSA-44/65` co-signatures (`~10–17 KiB`).
+      2. *Path B — Single-Signature Constant Wire Budget (`<= 12 KiB`, zero chunking required):* Unmodified FIPS 204 threshold `ML-DSA` (`Sieve`, `ePrint 2026/3562`, `2.4–3.3 KB` standard FIPS 204 signature verified by an unmodified verifier) or 2-party operator+VPS signing (`Waltz`, `ePrint 2026/3576`), fitting directly inside the existing `12 KiB` `CmdManifest` frame.
+    - **Mandatory v9.0 Invariants:** (i) keep intermediate `ChainLinks` (`<= 64`) as unsigned BLAKE3 hash commitments anchored under a single signed head (`arXiv:2612.48789`, avoiding `64 × 3.3 KB = 211 KB` link bloat); (ii) mandate constant-time **hedged randomized** FIPS 204 `ML-DSA` signing (`ePrint 2026/3504`); (iii) retire legacy non-length-prefixed `manifestWitnessMessage` v1 in favor of `v2` (`ePrint 2026/3488`); (iv) keep `Helix-XHTTP` `Authorization: Bearer r4.<b64>` strictly KEM-based (`1,546 B <= 4,096 B` WAF/cookie ceiling per `arXiv:2612.40065`); and (v) optionally evaluate $\mathsf{SPCA}^+$ (`ePrint 2026/3686`, `+32–64 B` key-committing AEAD) for post-seizure VPS accountability.
 - **Per-User / Per-Epoch k-Anonymous SNI Subsets (`R7 Block-A-Mole`, `arXiv:2606.08886`, v8.2.6):**
   - In multi-user mode (`ShortID != 0`), `reality.DeriveUserSNISubset(pool, userID, manifestEpoch, k=8)` and `reality.OrderUserSNIsWithFallback` compute a deterministic keyed Fisher-Yates permutation over the deduplicated donor SNI pool using `permKey = BLAKE3_256("helix-r7-sni-subset-v826" || userID[8] || u64be(epoch))` and per-step `BLAKE3_keyed_256(permKey, u32be(i))`.
   - Enforces a strict `k >= 8` (`MinUserSNISubsetSize = 8`) anonymity floor so every SNI is shared by a broad user anonymity set while limiting single-user enumeration exposure to `8/28` (`28.6%`) per epoch, with smooth fallback across the remaining pool and automatic rotation whenever `SignedServerStatement.Epoch` advances.

@@ -7,10 +7,11 @@
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
   go build -trimpath -ldflags="-s -w" -o dist/aether-server-linux ./cmd/aether-server
 
-# Windows amd64 TUI client
-CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
-  go build -trimpath -ldflags="-s -w" -o dist/aether-pc.exe ./cmd/aether-pc
+# Windows amd64 TUI client (packages aether-pc.exe + verified signed wintun.dll + SHA256SUMS.txt)
+powershell -ExecutionPolicy Bypass -File tools/package_windows.ps1 -WintunDll path\to\wintun.dll
 ```
+
+> **Windows `wintun.dll` packaging note (`v8.4` / `sing-tun > v0.9.6` readiness):** Upstream `sing-tun@5db8792` removes embedded in-memory `memmod` DLL loading. Place an official signed `wintun.dll` (from `https://www.wintun.net/`) beside `aether-pc.exe` (which also eliminates AV/EDR in-memory DLL heuristics on `v0.9.6`). `aether-pc` logs a deprecation warning if it falls back to embedded `memmod`.
 
 Android APK (auto-detects `JAVA_HOME` / `ANDROID_HOME` / `ANDROID_SDK_ROOT`):
 ```powershell
@@ -109,9 +110,10 @@ aether-server user delete -users-file /etc/aether/users.json -name alice
 
 | Client Version | Server Version | Compatibility |
 | :--- | :--- | :--- |
-| `v8.2.0 – v8.2.8` | `v8.2.0 – v8.2.8` | Full compatibility (`HLX9`/`HLXA`/`HLC9`/`HLR6`, R4 PQ Bearer, R5 hash-chain manifest, R7 subsets) |
-| `v8.1.x` | `v8.2.x` | Compatible (`HLX9`/`HLC9`/`HLR6` + legacy Reality `SessionID`; R4/R5 extensions negotiated via manifest) |
-| `<= v7.x` (`HLX5..8`) | `v8.2.x` | **Rejected fail-closed** (`ErrLegacyHandshakeDisabled`) |
+| `v8.3.0 – v8.4.x` | `v8.3.0 – v8.4.x` | Full compatibility (`HLXB`/`HLR7` canonical + `HLXA`/`HLR6` grace, R4 PQ Bearer, R5 hash-chain manifest, R7 subsets, Chrome 133 H2 & `WrapNoCloseNotify`, Conflux v8.4 BBRv3/B2/coalescing) |
+| `v8.2.0 – v8.2.8` | `v8.3.0 – v8.4.x` | Compatible via server `HLXA`/`HLR6` rolling-upgrade grace (disableable via `DisableLegacyHLXAGrace`/`DisableLegacyHLR6Grace`) |
+| `v8.1.x` | `v8.2.x – v8.4.x` | Compatible (`HLX9`/`HLC9`/`HLR6` + legacy Reality `SessionID`; R4/R5 extensions negotiated via manifest) |
+| `<= v7.x` (`HLX5..8`) | `v8.2.x – v8.4.x` | **Rejected fail-closed** (`ErrLegacyHandshakeDisabled`) |
 
 **Tested Server Rollback Procedure:**
 1. Before upgrading, copy the running binary and unit file:
@@ -162,6 +164,10 @@ location /api/v2/xhttp {
 
 ## 5. Troubleshooting
 
+- **Donor SNI & VPS IP hygiene (anti-probe / anti-correlation, `net4people/bbs#671`, `arXiv:2612.42476`):**
+  - Never pair a foreign VPS IP with a strictly-domestic Russian-ASN donor SNI (extreme ASN/SNI mismatch + foreign cert probe triggers delayed cross-network IP bans).
+  - Never firewall-block Russian active-prober IPs on Reality `:443/tcp` (dropping probes while accepting your home IP turns the server into an active-probing oracle; let Reality zero-parse splice answer probes cleanly).
+  - Avoid sharing historical DNS/PTR records or tight `/24` blocks across unrelated Helix exit VPSes and CDN origin domains (`DNSMiner` recursive DNS expansion).
 - **Donor SNI blocked by ISP:** Pass `-reality-donor <working-host>:443 -sni <working-host>` or enable `-donor-auto`. The server also pushes alternate verified SNIs to connected clients via signed `CmdManifest` (`0x0E`).
 - **Stalls or sudden disconnects:** Check `journalctl -u aether-helix -n 100`. Verify UDP `:443` isn't blocked if using `UDP-Sidecar`, and confirm clock skew between client and server is `< 60s` (`HLX9`/`HLC9`/`HLR6` reject skew > 60s).
 - **Diagnostic bundles:** All recorded error strings and sensitive detail keys (`psk`, `secret`, `token`, `aether://` URIs, 64-hex strings) are automatically redacted by `pkg/aether/diag.RedactSecrets` before logging or export.

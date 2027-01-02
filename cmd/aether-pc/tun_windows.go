@@ -48,8 +48,13 @@ func windowsSystem32Dir() string {
 }
 
 // findWintunDLL checks whether an external wintun.dll exists next to the executable or in System32.
-// Note: sing-tun v0.9.6 also embeds wintun.dll in memory via memmod, so an external DLL is only
-// required if in-memory loading is blocked by host security policy.
+//
+// Packaging note (P1-2 / sing-tun@5db8792):
+//   - sing-tun > v0.9.6 removes in-memory memmod DLL loading and strictly requires a signed external
+//     wintun.dll beside aether-pc.exe (or in System32).
+//   - While go.mod stays pinned at v0.9.6 until v0.9.7 is tagged, shipping a signed external
+//     wintun.dll beside aether-pc.exe is strongly recommended now because embedded memmod fallback
+//     is deprecated and external DLL loading avoids Defender/EDR in-memory DLL heuristics.
 func findWintunDLL(exeDir, system32Dir string) string {
 	candidates := []string{}
 	if exeDir != "" {
@@ -66,6 +71,15 @@ func findWintunDLL(exeDir, system32Dir string) string {
 	return ""
 }
 
+// formatWintunEmbeddedDeprecationWarning returns an actionable non-fatal startup warning when no
+// external wintun.dll is found beside aether-pc.exe or in System32.
+func formatWintunEmbeddedDeprecationWarning(externalDLL string) string {
+	if externalDLL != "" {
+		return ""
+	}
+	return "WARN: external wintun.dll not found beside aether-pc.exe or in System32; using deprecated sing-tun v0.9.6 embedded memmod fallback (sing-tun > v0.9.6 removes memmod and requires signed wintun.dll beside aether-pc.exe; shipping external wintun.dll also avoids Windows Defender/EDR in-memory DLL heuristics — package with tools/package_windows.ps1)"
+}
+
 func checkWinTunPrereqs(elevated bool) error {
 	if !elevated {
 		return errors.New(errMsgWinTunAdmin)
@@ -78,7 +92,7 @@ func formatWinTunStartError(stage string, err error, externalDLL string) error {
 		return nil
 	}
 	if externalDLL == "" {
-		return fmt.Errorf("%s [%s: %w]", errMsgWinTunAdmin, stage, err)
+		return fmt.Errorf("%s (внешний wintun.dll не найден — поместите подписанный wintun.dll рядом с aether-pc.exe; sing-tun > v0.9.6 удаляет встроенный memmod) [%s: %w]", errMsgWinTunAdmin, stage, err)
 	}
 	return fmt.Errorf("%s (wintun.dll найден: %s) [%s: %w]", errMsgWinTunAdmin, externalDLL, stage, err)
 }
@@ -179,6 +193,9 @@ func startWinTunWithPolicy(
 	}
 	if factory.newStack == nil {
 		factory.newStack = tun.NewStack
+	}
+	if warn := formatWintunEmbeddedDeprecationWarning(dllPath); warn != "" && logf != nil {
+		logf("%s", warn)
 	}
 	tryOnce := func(opts tun.Options) (tun.Tun, tun.Stack, string, error) {
 		rawTun, nerr := factory.newTun(opts)
@@ -584,7 +601,7 @@ func (m *tunManager) Start(cfg core.Config) error {
 		if name, idx, _, ok := m.defaultPhysicalInterface(); ok {
 			physName = fmt.Sprintf("%s#%d", name, idx)
 		}
-		dllNote := "embedded"
+		dllNote := "embedded-memmod (deprecated)"
 		if dllPath != "" {
 			dllNote = dllPath
 		}

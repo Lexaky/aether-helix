@@ -10,8 +10,11 @@
  *   5. Stateful SPQR v2 PQ KEM epoch braid with epoch-MAC chaining + SessionMaster &
  *      ResumptionSecret ratcheting + monotonic epoch guard (M-20 / CCS 2026 audit)
  *   6. Conflux secondary-leg ComputeAttachTag authentication (M-19 / OC-04)
+ *   7. Multi-epoch SPQR attempt abort/retry, ep2 -> ep3 continuity, and pqn://-inspired
+ *      uniqueness & anti-hijack lemmas L8–L10 (arXiv:2612.42945 / P1-5; strictly acyclic)
  *
- * Run: tamarin-prover --prove docs/formal/helix_v76.spthy
+ * Run: bash docs/formal/run_tamarin_docker.sh
+ *      (or local: tamarin-prover --prove docs/formal/helix_v76.spthy)
  * ============================================================================= */
 
 theory HelixV76
@@ -168,6 +171,7 @@ rule Client_HLC9_Confirm:
       In(<srvNonce, srvPub, confirm>),
       Fr(~legC) ]
   --[ ClientConfirmHS('HLC9', '1', th, k_c2s, k_s2c, cb),
+      ClientLegEstablished(~legC, 'HLC9', '1', conn, k_c2s),
       SessionKey('HLC9', '1', conn, k_c2s),
       SessionKey('HLC9', '1', conn, k_s2c) ]->
     [ ClientLegState(~legC, 'ep0', k_c2s, k_s2c, master, resSec, chain0),
@@ -233,6 +237,7 @@ rule Client_HLX9_Confirm:
       In(<srvNonce, srvPub, ctPQ, confirm>),
       Fr(~legC) ]
   --[ ClientConfirmHS('HLX9', pq, th, k_c2s, k_s2c, cb),
+      ClientLegEstablished(~legC, 'HLX9', pq, conn, k_c2s),
       SessionKey('HLX9', pq, conn, k_c2s),
       SessionKey('HLX9', pq, conn, k_s2c) ]->
     [ ClientLegState(~legC, 'ep0', k_c2s, k_s2c, master, resSec, chain0),
@@ -292,7 +297,42 @@ rule SPQR_Epoch_Heal_Client_Ratchet:
     in
     [ ClientSPQRWait(~legC, ~dk_ep1, k_c2s, k_s2c, master, resSec, chain0),
       In(ct1) ]
-  --[ SPQREpoch2Healed(~legC, ct1, k_c2s_2, master_2, resSec_2) ]->
+  --[ SPQREpoch2Healed(~legC, ct1, k_c2s_2, master_2, resSec_2),
+      SPQRCommitEpoch(~legC, 'ep1', ek1, k_c2s_2),
+      Once(<'spqr_commit', ~legC, 'ep1'>) ]->
+    [ ClientLegHealed(~legC, 'ep2', k_c2s_2, k_s2c, master_2, resSec_2, chain1),
+      Out(<'flagRatchet', 'ep1', epMac1>) ]
+
+/* Bounded SPQR attempt abort/retry on ep1 (arXiv:2612.42945 pqn:// semantics, strictly acyclic):
+ * Consumes ClientSPQRWait, wipes ~dk_ep1, tags SPQRAbandonedAttempt, and transitions cleanly
+ * through ClientSPQRAborted -> ClientSPQRRetryWait -> ClientLegHealed with a fresh ~dk_ep1_retry. */
+rule SPQR_Epoch_Heal_Client_Abort:
+    [ ClientSPQRWait(~legC, ~dk_ep1, k_c2s, k_s2c, master, resSec, chain0) ]
+  --[ SPQRAbandonedAttempt(~legC, 'ep1', kem_pk(~dk_ep1)) ]->
+    [ ClientSPQRAborted(~legC, k_c2s, k_s2c, master, resSec, chain0) ]
+
+rule SPQR_Epoch_Heal_Client_Retry_Init:
+    [ ClientSPQRAborted(~legC, k_c2s, k_s2c, master, resSec, chain0),
+      Fr(~dk_ep1_retry) ]
+  --[ SPQRClientStart(~legC, kem_pk(~dk_ep1_retry)) ]->
+    [ ClientSPQRRetryWait(~legC, ~dk_ep1_retry, k_c2s, k_s2c, master, resSec, chain0),
+      Out(kem_pk(~dk_ep1_retry)) ]
+
+rule SPQR_Epoch_Heal_Client_Retry_Ratchet:
+    let
+        ek1      = kem_pk(~dk_ep1_retry)
+        ss1      = kdf('mlkem768_ss', <ek1, kem_decap(~dk_ep1_retry, ct1)>)
+        epMac1   = kdf5(chain0, 'spqr_epoch_mac', 'ep1', h(ek1), <h(ct1), ss1>)
+        chain1   = kdf4(chain0, 'spqr_epoch_chain', 'ep1', <epMac1, ss1>)
+        k_c2s_2  = kdf4(k_c2s, 'ratchet_spqr_v75', ss1, epMac1)
+        master_2 = kdf3(master, 'spqr_master_v75', ss1)
+        resSec_2 = kdf3(resSec, 'spqr_resume_v75', ss1)
+    in
+    [ ClientSPQRRetryWait(~legC, ~dk_ep1_retry, k_c2s, k_s2c, master, resSec, chain0),
+      In(ct1) ]
+  --[ SPQREpoch2Healed(~legC, ct1, k_c2s_2, master_2, resSec_2),
+      SPQRCommitEpoch(~legC, 'ep1', ek1, k_c2s_2),
+      Once(<'spqr_commit', ~legC, 'ep1'>) ]->
     [ ClientLegHealed(~legC, 'ep2', k_c2s_2, k_s2c, master_2, resSec_2, chain1),
       Out(<'flagRatchet', 'ep1', epMac1>) ]
 
@@ -307,7 +347,57 @@ rule SPQR_Epoch_Heal_Server_Ratchet:
   --[ SPQRServerHealed(~legS, k_c2s_2, master_2, resSec_2) ]->
     [ ServerLegHealed(~legS, 'ep2', k_c2s_2, k_s2c, master_2, resSec_2, chain1) ]
 
-/* ---- 7. Reuse Helper Lemmas (accelerate Tamarin backward search) + Mandatory 7 Security Lemmas ---- */
+/* Second consecutive SPQR epoch transition (ep2 -> ep3, strictly acyclic multi-epoch continuity). */
+rule SPQR_Epoch3_Client_Init:
+    [ ClientLegHealed(~legC, 'ep2', k_c2s_2, k_s2c, master_2, resSec_2, chain1),
+      Fr(~dk_ep2) ]
+  --[ SPQRClientStartEp3(~legC, kem_pk(~dk_ep2)) ]->
+    [ ClientSPQREp3Wait(~legC, ~dk_ep2, k_c2s_2, k_s2c, master_2, resSec_2, chain1),
+      Out(kem_pk(~dk_ep2)) ]
+
+rule SPQR_Epoch3_Server_Encap:
+    let
+        ct2    = kem_encap(ek2, ~r_ep2)
+        ss2    = kdf('mlkem768_ss', <ek2, ~r_ep2>)
+        epMac2 = kdf5(chain1, 'spqr_epoch_mac', 'ep2', h(ek2), <h(ct2), ss2>)
+        chain2 = kdf4(chain1, 'spqr_epoch_chain', 'ep2', <epMac2, ss2>)
+    in
+    [ ServerLegHealed(~legS, 'ep2', k_c2s_2, k_s2c, master_2, resSec_2, chain1),
+      In(ek2), Fr(~r_ep2) ]
+  --[ SPQRServerEncapEp3(~legS, ek2, ct2) ]->
+    [ ServerSPQREp3Pending(~legS, k_c2s_2, k_s2c, master_2, resSec_2, ss2, epMac2, chain2),
+      Out(ct2) ]
+
+rule SPQR_Epoch3_Client_Ratchet:
+    let
+        ek2      = kem_pk(~dk_ep2)
+        ss2      = kdf('mlkem768_ss', <ek2, kem_decap(~dk_ep2, ct2)>)
+        epMac2   = kdf5(chain1, 'spqr_epoch_mac', 'ep2', h(ek2), <h(ct2), ss2>)
+        chain2   = kdf4(chain1, 'spqr_epoch_chain', 'ep2', <epMac2, ss2>)
+        k_c2s_3  = kdf4(k_c2s_2, 'ratchet_spqr_v75', ss2, epMac2)
+        master_3 = kdf3(master_2, 'spqr_master_v75', ss2)
+        resSec_3 = kdf3(resSec_2, 'spqr_resume_v75', ss2)
+    in
+    [ ClientSPQREp3Wait(~legC, ~dk_ep2, k_c2s_2, k_s2c, master_2, resSec_2, chain1),
+      In(ct2) ]
+  --[ SPQREpoch3Healed(~legC, ct2, k_c2s_3, master_3, resSec_3),
+      SPQRCommitEpoch(~legC, 'ep2', ek2, k_c2s_3),
+      Once(<'spqr_commit', ~legC, 'ep2'>) ]->
+    [ ClientLegEpoch3(~legC, 'ep3', k_c2s_3, k_s2c, master_3, resSec_3, chain2),
+      Out(<'flagRatchet', 'ep2', epMac2>) ]
+
+rule SPQR_Epoch3_Server_Ratchet:
+    let
+        k_c2s_3  = kdf4(k_c2s_2, 'ratchet_spqr_v75', ss2, epMac2)
+        master_3 = kdf3(master_2, 'spqr_master_v75', ss2)
+        resSec_3 = kdf3(resSec_2, 'spqr_resume_v75', ss2)
+    in
+    [ ServerSPQREp3Pending(~legS, k_c2s_2, k_s2c, master_2, resSec_2, ss2, epMac2, chain2),
+      In(<'flagRatchet', 'ep2', epMac2>) ]
+  --[ SPQRServerEpoch3(~legS, k_c2s_3, master_3, resSec_3) ]->
+    [ ServerLegEpoch3(~legS, 'ep3', k_c2s_3, k_s2c, master_3, resSec_3, chain2) ]
+
+/* ---- 7. Reuse Helper Lemmas (accelerate Tamarin backward search) + Mandatory 10 Security Lemmas ---- */
 lemma Helper_LongTerm_Secrecy [reuse]:
     "(All psk skS spub #i #j. SetupDone(psk, skS, spub) @ i & K(psk) @ j ==> Ex #r. RevealPSK() @ r & #r < #j)
    & (All psk skS spub #i #j. SetupDone(psk, skS, spub) @ i & K(skS) @ j ==> Ex #r. RevealSkS() @ r & #r < #j)
@@ -319,6 +409,17 @@ lemma Sanity_Executable_HLC9_And_HLX9:
     "Ex th1 kc1 ks1 cb1 th2 kc2 ks2 cb2 #i #j.
         ClientConfirmHS('HLC9', '1', th1, kc1, ks1, cb1) @ i
       & ClientConfirmHS('HLX9', '0', th2, kc2, ks2, cb2) @ j
+      & not (Ex #r. RevealPSK() @ r)
+      & not (Ex #r. RevealSkS() @ r)"
+
+lemma Sanity_Executable_SPQR_Retry_And_Epoch3:
+    exists-trace
+    "Ex legC legS ekA ek1 k2 ek2 k3 m3 r3 #i #j #k #l.
+        SPQRAbandonedAttempt(legC, 'ep1', ekA) @ i
+      & SPQRCommitEpoch(legC, 'ep1', ek1, k2) @ j
+      & SPQRCommitEpoch(legC, 'ep2', ek2, k3) @ k
+      & SPQRServerEpoch3(legS, k3, m3, r3) @ l
+      & #i < #j & #j < #k & #k < #l
       & not (Ex #r. RevealPSK() @ r)
       & not (Ex #r. RevealSkS() @ r)"
 
@@ -337,7 +438,7 @@ lemma L2_Injective_Agreement_Client_Server:
           | (Ex #r. RevealSkS() @ r)
           | (Ex conn #q. QuantumBreak(conn) @ q)"
 
-lemma L3_Forward_Secrecy:
+lemma L3_Forward_Secrecy [reuse]:
     "All mode pq conn k #i #j.
         SessionKey(mode, pq, conn, k) @ i & K(k) @ j
         & (All #r. RevealSkS() @ r ==> #i < #r)
@@ -375,5 +476,29 @@ lemma L7_Reality_AuthedCert_KeyShare_Binding:
         & not (Ex #r. RevealSkS() @ r)
         & not (Ex c #q. QuantumBreak(c) @ q)
         ==> (Ex #j. ClientRealityHello(cli_ks, ch_rand) @ j & #j < #i)"
+
+/* ---- 8. Multi-Epoch SPQR pqn://-Inspired Lemmas (arXiv:2612.42945 / P1-5) ---- */
+lemma L8_SPQR_Unique_Key_Per_Epoch:
+    "All leg ep ek1 ek2 k1 k2 #i #j.
+        SPQRCommitEpoch(leg, ep, ek1, k1) @ i
+      & SPQRCommitEpoch(leg, ep, ek2, k2) @ j
+        ==> ek1 = ek2 & k1 = k2 & #i = #j"
+
+lemma L9_SPQR_Abandoned_Attempt_Never_Commits:
+    "All leg ep ek k #i #j.
+        SPQRAbandonedAttempt(leg, ep, ek) @ i
+      & SPQRCommitEpoch(leg, ep, ek, k) @ j
+        ==> F"
+
+lemma L10_SPQR_Stolen_SkS_No_Active_Session_Hijack:
+    "All legC mode pq conn th k_c2s k_s2c cb ep ek k_ep #h #c #a.
+        ClientConfirmHS(mode, pq, th, k_c2s, k_s2c, cb) @ h
+      & ClientLegEstablished(legC, mode, pq, conn, k_c2s) @ h
+      & SPQRCommitEpoch(legC, ep, ek, k_ep) @ c
+      & K(k_ep) @ a
+      & (All #r. RevealSkS() @ r ==> #h < #r)
+      & (All #q. QuantumBreak(conn) @ q ==> F)
+      & not (Ex leg2 ep2 #s. RevealState(leg2, ep2) @ s)
+        ==> F"
 
 end

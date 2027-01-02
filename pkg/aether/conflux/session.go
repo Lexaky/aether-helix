@@ -57,6 +57,7 @@ type Session struct {
 	// Active physical legs (protected by legMu)
 	legMu                sync.Mutex
 	legs                 []*activeLeg
+	legsSnap             atomic.Pointer[[]*activeLeg] // P0-1c: lock-free snapshot for phase-aware ACK cadence
 	legsClosed           bool // MEM-P0-2: guarded under legMu so registerLeg() NEVER adds legs after Close()!
 	nextLegID            uint64
 	totalLegsEver        uint64
@@ -149,14 +150,15 @@ type Session struct {
 	maybenot   *MaybenotEngine
 	coverReqCh chan coverReq
 
-	rxMu              sync.Mutex
-	rxNext            uint64        // highest contiguous session seq received
-	rxNextAtomic      atomic.Uint64 // lock-free mirror of rxNext-1
-	rxSeen            map[uint64]struct{}
-	rxSinceAck        atomic.Int32
-	rxBytesSinceAck   atomic.Int64
-	ackDirty          atomic.Bool
-	lastUserTrafficNs atomic.Int64
+	rxMu                sync.Mutex
+	rxNext              uint64        // highest contiguous session seq received
+	rxNextAtomic        atomic.Uint64 // lock-free mirror of rxNext-1
+	rxSeen              map[uint64]struct{}
+	rxSinceAck          atomic.Int32
+	rxBytesSinceAck     atomic.Int64
+	rxTotalPayloadBytes atomic.Int64 // P0-1c: cumulative received payload bytes for phase-aware B2 ACK cadence
+	ackDirty            atomic.Bool
+	lastUserTrafficNs   atomic.Int64
 
 	// M-11: Battery-saving idle wake channels for 15ms ackTickerLoop & 100ms rtoWatchdogLoop
 	ackWakeCh chan struct{}
@@ -250,8 +252,12 @@ func newSession(id [16]byte, isServer bool, psk string, opts helix_crypto.Option
 	}
 
 	maxRxCap := cfg.MaxSessionRxBytes
+	defaultInitStWin := defaultStreamReceiveWindow
+	if cfg.LowMemoryMode {
+		defaultInitStWin = defaultStreamReceiveWindowLowMem
+	}
 	var maxStWin, maxSeWin uint32
-	if cfg.StreamReceiveWindow < defaultStreamReceiveWindow {
+	if cfg.StreamReceiveWindow < defaultInitStWin {
 		// Explicit small custom window (e.g. tight backpressure tests): honor configured cap strictly!
 		maxStWin = uint32(cfg.StreamReceiveWindow)
 		maxSeWin = uint32(cfg.SessionReceiveWindow)
@@ -540,6 +546,7 @@ func (s *Session) Close() error {
 		s.legsClosed = true
 		oldLegs := s.legs
 		s.legs = nil
+		s.publishLegsSnapLocked()
 		clear(s.resSecret[:])
 		for i := range s.resSecretRing {
 			clear(s.resSecretRing[i][:])
@@ -1320,7 +1327,7 @@ func (s *Session) broadcastAllWindowUpdates() bool {
 	var snaps []winSnap
 	for _, st := range s.streams {
 		st.rxMu.Lock()
-		if !st.rxClosed && (st.rxConsumed > 0 || st.rxWindow != defaultStreamReceiveWindow) {
+		if !st.rxClosed && (st.rxConsumed > 0 || st.rxWindow != defaultStreamReceiveWindow || st.rxWindow != uint32(s.cfg.StreamReceiveWindow)) {
 			snaps = append(snaps, winSnap{st: st, id: st.id, consumed: st.rxConsumed, win: st.rxWindow})
 		}
 		st.rxMu.Unlock()

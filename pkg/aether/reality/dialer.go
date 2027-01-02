@@ -340,5 +340,5 @@ func dialRealitySpec(ctx context.Context, addr, sni, psk string, direct bool, sp
 		}
 		return nil, &DialPhaseError{Phase: phase, Err: err}
 	}
-	return uconn, nil
+	return WrapNoCloseNotify(uconn), nil
 }

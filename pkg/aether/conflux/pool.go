@@ -169,6 +169,19 @@ type frameRing struct {
 func (r *frameRing) len() int { return r.count }
 func (r *frameRing) cap() int { return len(r.buf) }
 
+// tailPtr returns a pointer to the most recently pushed frame in the ring, or nil if empty.
+// Caller MUST hold the lock guarding this ring and MUST NOT retain the pointer across push/pop.
+func (r *frameRing) tailPtr() *muxFrame {
+	if r.count == 0 {
+		return nil
+	}
+	idx := r.tail - 1
+	if idx < 0 {
+		idx = len(r.buf) - 1
+	}
+	return &r.buf[idx]
+}
+
 func (r *frameRing) push(f muxFrame) {
 	if r.count == len(r.buf) {
 		newCap := len(r.buf) * 2
@@ -283,6 +296,7 @@ type unackedEntry struct {
 	retransmits uint8  // RTO/RACK retransmission count
 	sacked      bool   // M-11: selectively acknowledged via SACK block (skip during RTO/RACK!)
 	tlpSent     bool   // M-11: Tail Loss Probe already sent once for this entry
+	requeued    bool   // P1-1c: true once requeueUnackedLocked touched this entry (never coalesce!)
 }
 
 // unackedRing is a circular FIFO buffer of contiguous-seq unackedEntry items (AUD-26: zero backing-array shift!).

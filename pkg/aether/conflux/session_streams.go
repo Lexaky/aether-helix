@@ -358,6 +358,64 @@ func (s *Session) enqueueReliableForStreamOpt(st *Stream, cmd byte, payload []by
 		pb.release()
 		return io.ErrClosedPipe
 	}
+	// P1-1c (quic-go@ce43eb1): Coalesce plain unsent partial cmdDATA frames buffered at the tail
+	// of pendingOut for the same stream while keeping st.txNextSeq & s.nextSeq contiguous.
+	if cmd == cmdDATA && !earlyFlush && decoyPadSize == 0 && len(payload) > 0 && st.txNextSeq > 1 {
+		if tail := s.pendingOut.tailPtr(); tail != nil &&
+			tail.cmd == cmdDATA &&
+			!tail.earlyFlush &&
+			tail.decoyPadSize == 0 &&
+			tail.avoidLegID == 0 &&
+			tail.streamID == st.id &&
+			tail.streamSeq == st.txNextSeq-1 &&
+			tail.seq != 0 &&
+			len(tail.payload) > 0 &&
+			len(tail.payload)+len(payload) <= maxMuxPayload {
+			if e := s.unacked.bySeq(tail.seq); e != nil &&
+				e.legID == 0 &&
+				e.sentAtNs == 0 &&
+				e.firstSentNs == 0 &&
+				e.retransmits == 0 &&
+				!e.sacked &&
+				!e.requeued &&
+				e.frame.pb == tail.pb &&
+				len(e.frame.payload) == len(tail.payload) {
+				oldLen := len(tail.payload)
+				mergedLen := oldLen + len(payload)
+				var relPB1, relPB2, relPB3 *pooledBuf
+				if tail.pb != nil && tail.pb.bp != nil && tail.pb.refs.Load() == 2 &&
+					muxHdrSize+mergedLen <= len(*tail.pb.bp) &&
+					&tail.payload[0] == &(*tail.pb.bp)[muxHdrSize] {
+					// Fast in-place extension inside existing pooled slab tier (0 alloc, 0 prefix copy).
+					mergedPay := (*tail.pb.bp)[muxHdrSize : muxHdrSize+mergedLen]
+					copy(mergedPay[oldLen:], payload)
+					tail.payload = mergedPay
+					e.frame.payload = mergedPay
+					relPB1 = pb
+				} else {
+					mergedPay, mergedPB := allocPooledPayload(mergedLen)
+					copy(mergedPay, tail.payload)
+					copy(mergedPay[oldLen:], payload)
+					mergedPB.retain() // 2 refs: unacked + pendingOut
+					relPB1 = tail.pb
+					relPB2 = e.frame.pb
+					relPB3 = pb
+					tail.payload = mergedPay
+					tail.pb = mergedPB
+					e.frame.payload = mergedPay
+					e.frame.pb = mergedPB
+				}
+				st.txMu.Unlock()
+				s.lastUserTrafficNs.Store(time.Now().UnixNano())
+				s.recentBytes.Add(int64(len(payload)))
+				s.txMu.Unlock()
+				relPB1.release()
+				relPB2.release()
+				relPB3.release()
+				return nil
+			}
+		}
+	}
 	sseq := st.txNextSeq
 	st.txNextSeq++
 	st.txSeqHint.Store(st.txNextSeq)
@@ -676,6 +734,7 @@ func (s *Session) requeueUnackedLocked() {
 	s.pendingOut.clearRelease()
 	for i := 0; i < s.unacked.len(); i++ {
 		e := s.unacked.at(i)
+		e.requeued = true
 		f := e.frame
 		f.avoidLegID = 0
 		f.retain()

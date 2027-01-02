@@ -135,19 +135,32 @@
 
 ---
 
-## Этап 8 (P3 / Pre-Release). Подготовка к независимому внешнему криптоаудиту (v9.0 Freeze) — **PRE-AUDIT ПОДГОТОВЛЕН (2026-12-26)**
+## Этап 8 (P3 / Pre-Release). Подготовка к независимому внешнему криптоаудиту (v9.0 Freeze) — **PRE-AUDIT ПОДГОТОВЛЕН И ОБНОВЛЁН (2026-12-31)**
 
-> **Статус (2026-12-26):** Подготовлены 1-к-1 матрица трассируемости [docs/spec/TRACEABILITY.md](../spec/TRACEABILITY.md), воспроизводимый Docker-скрипт Tamarin [docs/formal/run_tamarin_docker.sh](../formal/run_tamarin_docker.sh) и конфигурируемый многоподсистемный soak-тест утечек `tools/leak_audit/soak_e6_test.go` (`-e6-soak=24h`, [E6-2026-12-26.md](../research/experiments/E6-2026-12-26.md)). Заморозка v9.0, внешний криптоаудит и переход подписей манифеста на FIPS 204 `ML-DSA` (Dovetail) остаются на релизный этап v9.0.
+> **Статус (2026-12-31):** Подготовлены 1-к-1 матрица трассируемости [docs/spec/TRACEABILITY.md](../spec/TRACEABILITY.md), воспроизводимый Docker-скрипт Tamarin [docs/formal/run_tamarin_docker.sh](../formal/run_tamarin_docker.sh) (подключён в CI `.github/workflows/formal-verify.yml`; расширен до `12` целевых лемм с многоэпоховыми `L8–L10` и `Sanity_Executable_SPQR_Retry_And_Epoch3` по `arXiv:2612.42945`) и суточный soak-аудит утечек `tools/leak_audit/soak_e6_test.go` (`-e6-soak=24h`, `1.42M` сессий, `deltaG=+0`, `deltaHeap=+0.20 MiB`, [E6-2026-12-26.md](../research/experiments/E6-2026-12-26.md)).
+> - **Обновление плана v9.0 по итогам Week-52 research (24–31 дек 2026):** из-за решения NIST/ODNI/ONCD/NSA/CISA (`2026-12-30`) о немедленной депрекации `<384`-бит ECC (`Ed25519`) с запретом после **`2027-12-31`**, миграция `SignedServerStatement` на композитные **`Ed25519 + ML-DSA`** перенесена на **2027 Q1–Q2**. SNARK-агрегация **`Dovetail` (`ePrint 2026/3543`, ~103–114 KB) отклонена** для кворума `<= 16` свидетелей (превышает лимит `maxCtrlExtManifestPayload = 12 KiB` в `conflux.go:57`); целевые варианты v9.0 — чанкованный `CmdManifestChunk` для 3–5 композитных подписей (`draft-ietf-sshm-composite-sigs-04`) или одноподписной стандартный пороговый FIPS 204 `ML-DSA` (`Sieve`, `ePrint 2026/3562`, `2.4–3.3 KB`, влезает в `12 KiB`), с unsigned hash-only `ChainLinks` под подписанной головой (`arXiv:2612.48789`), hedged-подписью (`ePrint 2026/3504`) и жёсткой заморозкой `HQC v5.1` (`HQCPreFIPS207Frozen = true`).
 
 **Цель:** перевести проект из статуса «личный исследовательский протокол» в состояние, пригодное для сторонней профессиональной проверки безопасности.
 
 **Объём работ:**
-1. Заморозить wire-формат v9.0 (убрать оставшиеся legacy-совместимости, если они больше не нужны в проде, либо явно изолировать их за версионными флагами).
+1. Заморозить wire-формат v9.0 (убрать оставшиеся legacy-совместимости `HLXA`/`HLR6` grace и `manifestWitnessMessage` v1, если они больше не нужны в проде, либо явно изолировать их за версионными флагами).
 2. Проверить 100% трассируемость: каждый криптопримитив в `docs/spec/WIRE_FORMAT.md` ↔ конкретная функция в Go ↔ тест-вектор в `docs/spec/test_vectors.json` ↔ запрос в Verifpal/ProVerif/Tamarin.
-3. Оценить переход подписей `SignedServerStatement` / `WitnessSig` с классического Ed25519 на постквантовую агрегацию свидетелей (ориентир: **Dovetail** ML-DSA witness aggregation, `IACR ePrint 2026/3543`, см. §6 в `docs/spec/WIRE_FORMAT.md`) после стабилизации stdlib/аудированной реализации.
-4. Подключить Tamarin (`helix_v76.spthy`) в воспроизводимый Docker-скрипт аудита.
-5. Провести длительный стресс-тест памяти/горутин (`24h` под смешанной нагрузкой TCP+UDP+XHTTP+ротация эпох `AnonPQKeyRing`+ревокация пользователей) с профилями `pprof` и `tools/leak_audit`.
-6. Опубликовать reproducibility-пакет (версия Go, Python, Verifpal, ProVerif, чек-суммы артефактов, список открытых допущений в `THREAT_MODEL.md`).
+3. Перевести подписи `SignedServerStatement` / `WitnessSig` с чистого Ed25519 на композитные `Ed25519 + ML-DSA` (**2027 Q1–Q2**, до дедлайна NIST `2027-12-31`): либо чанкованный `CmdManifest` (`<= 64 KiB`) для 3–5 ко-подписантов, либо пороговый немодифицированный FIPS 204 `ML-DSA` (`Sieve`, `2.4–3.3 KB` в пределах `12 KiB`, см. `WIRE_FORMAT.md` §6). Falcon/FN-DSA (`ePrint 2026/3703`) и `HQC v5.1` (`arXiv:2612.45071`, `ePrint 2026/3689`) остаются под явным запретом.
+4. Держать Tamarin (`helix_v76.spthy`, `12` лемм, включая `L8–L10`) в CI (`formal-verify.yml`) и опционально добавить вычислительное доказательство CryptoVerif (`arXiv:2612.41413`) для комбайнера `HLX9`/`HLXB` + `CTX`.
+5. Провести длительный стресс-тест памяти/горутин (`24h` — **выполнено в E6 2026-12-26/30**, повторить перед релизным замораживанием v9.0).
+6. Опубликовать reproducibility-пакет (версия Go, Python, Verifpal, ProVerif, Tamarin digest, чек-суммы артефактов, список открытых допущений в `THREAT_MODEL.md`).
+
+---
+
+## Этап 9 (P0 + P1 / v8.4). Закрытие лага E1, Chrome 133 H2/uTLS паритет и Week-52 Hardening — **ВЫПОЛНЕНО И ПРОШЛО АУДИТ (2026-12-31)**
+
+> **Статус (2026-12-31):** Реализованы все пункты P0 + P1 по итогам недельного исследования 24–31 декабря 2026, проведена независимая адверсарная верификация (`ver-p0p1`) и закрыты все 9 найденных замечаний (`MF-1..MF-9`):
+> - **P0-1 (`pkg/aether/conflux`):** защита `legBBRv3` от app-limited малых ответов и подпороговых пауз пейсинга при сохранении измерения на медленных 2–10 Mbps LTE (`MF-1`) и адаптации вниз при падении канала 100→10 Mbps (`MF-2`); `bbrv3WANInitBulk = 1 MiB`, desktop `defaultStreamReceiveWindow = 4 MiB` (`LowMemoryMode = 2 MiB`); исключение `cmdSYN`/`cmdSYNData` и разнородных носителей из `LW-MTS` (`max(2.5*minRTT, minRTT+50ms)`); фазозависимый `B2` ACK (`64 KiB`/`30 ms` в `BBRStartup` → `clamp(minCwnd/16, 64..256 KiB)`/`90 ms` в steady state); склейка буферизованных `cmdDATA` в `pendingOut` без утечек `PooledBuf`.
+> - **P0-2 (`pkg/aether/reality`, `pkg/aether/xhttp_carrier`, `tools/dpi_adversary/capture/handshake.go`):** включён пропущенный `DynamicRecordSizingDisabled: true` в `xhttp.go:1330`; добавлена обёртка `reality.WrapNoCloseNotify` (подавление `alertCloseNotify` на закрытии uTLS-соединений с сохранением `EKM`/`IsOuterPQConn`/`ConnectionState`).
+> - **P1-1 (`pkg/aether/h2connect`, `pkg/aether/xhttp_carrier`):** кастомный `chromeH2RoundTripper` в `xhttp_carrier` (Chrome 133 `SETTINGS 1:65536;2:0;4:6291456;6:262144`, `WINDOW_UPDATE 15663105`, отдельный 87B TLS-префейс, порядок `m,a,s,p`, строгая сериализация возрастающих `StreamID`, защита от non-final `HEADERS` DoS и post-`RST_STREAM` `DATA`), плюс Chromium `5 s` буферизация малых `WINDOW_UPDATE` и `prefacePing()` (`10 s`/`10 s`, `0` idle-PING) в обоих H2-носителях.
+> - **P1-2 (`cmd/aether-pc`, `tools/package_windows.ps1`):** диагностика внешнего `wintun.dll` + deprecation-предупреждение встроенного `memmod` + скрипт пакетирования с проверкой Authenticode и SHA-256 перед переходом на `sing-tun > v0.9.6`.
+> - **P1-4 (`pkg/aether/helix_crypto/kem_agility.go`):** жёсткая заморозка `HQCPreFIPS207Frozen = true` (`ErrHQCFrozenPreFIPS207`) в продакшн-коде без экспортируемых обходных хелперов (`MF-8`).
+> - **P1-5 (`docs/formal/helix_v76.spthy`, `run_tamarin_docker.sh`, `README.md`):** ациклические переходы SPQR abort/retry и `ep2 → ep3`, `L8–L10` (`pqn://`) + `Sanity_Executable_SPQR_Retry_And_Epoch3` (`MF-9`, `12` лемм в CI).
 
 ---
 

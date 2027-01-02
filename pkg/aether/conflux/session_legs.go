@@ -553,6 +553,16 @@ func (s *Session) registerLegWithPendingRes(hs *helix_crypto.Stream, carrierName
 	return al.done
 }
 
+func (s *Session) publishLegsSnapLocked() {
+	if len(s.legs) == 0 {
+		s.legsSnap.Store(nil)
+		return
+	}
+	cp := make([]*activeLeg, len(s.legs))
+	copy(cp, s.legs)
+	s.legsSnap.Store(&cp)
+}
+
 func (s *Session) refreshHasLossyLocked() {
 	lossy := false
 	for _, al := range s.legs {
@@ -562,6 +572,7 @@ func (s *Session) refreshHasLossyLocked() {
 		}
 	}
 	s.hasLossyLeg.Store(lossy)
+	s.publishLegsSnapLocked()
 }
 
 func (s *Session) maxLossyLegLossRate() float64 {
