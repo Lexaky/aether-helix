@@ -21,6 +21,7 @@ import (
 	"proto-lab/pkg/aether/core"
 	"proto-lab/pkg/aether/diag"
 	"proto-lab/pkg/aether/mail_carrier"
+	"proto-lab/pkg/aether/netutil"
 	"proto-lab/pkg/aether/reality"
 	"proto-lab/pkg/aether/users"
 	"proto-lab/pkg/aether/ztb"
@@ -484,8 +485,12 @@ func runServerMain(args []string, stdout io.Writer, sigCh, hupCh <-chan os.Signa
 	videoPPF := fs.Int("video-ppf", 5, "Obscura-FEC packets per 33ms video frame (5 = ~135 KB/s)")
 	diagLog := fs.String("diag-log", "", "Optional rotating JSONL diagnostics log path (empty = disabled by default)")
 	telemetryDir := fs.String("telemetry-dir", defaultTelemetryDir(), "Optional Stage-3 R0 rotating JSONL field telemetry directory (empty = disabled by default)")
+	ssrfAllowEndpoints := fs.String("ssrf-allow-endpoints", os.Getenv("AETHER_SSRF_ALLOW_ENDPOINTS"), "Optional comma-separated exact ip:port endpoints exempted from SSRF filter (e.g. 203.0.113.10:9443)")
 	analyzeFile := fs.String("analyze", "", "Offline analyzer mode: parse a server/client JSONL log file and print diagnostic summary")
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := netutil.SetAllowedEndpoints(*ssrfAllowEndpoints); err != nil {
 		return err
 	}
 

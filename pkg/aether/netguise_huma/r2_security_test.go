@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sync"
 	"testing"
 	"time"
 )
@@ -108,9 +109,10 @@ func TestR2NC22PostCloseRejectEofEvictAndReadDeadline(t *testing.T) {
 	// 3. Closing server stream -> next poll emits eofFlag==1 and evicts session from srv.sessions immediately!
 	const psk = "r2-nc-22-huma-eof-evict-psk"
 	streamClosed := make(chan struct{})
+	var closeOnce sync.Once
 	srv := NewServerWithOptions(psk, ServerOptions{}, func(st io.ReadWriteCloser) {
 		_ = st.Close()
-		close(streamClosed)
+		closeOnce.Do(func() { close(streamClosed) })
 	})
 	defer srv.Close()
 

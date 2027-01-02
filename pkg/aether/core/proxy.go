@@ -275,6 +275,9 @@ func SafeDialControl(allowPrivate bool) func(network, address string, c syscall.
 		}
 		var addr netip.Addr
 		if ap, err := netip.ParseAddrPort(address); err == nil {
+			if netutil.IsAllowedEndpoint(ap) {
+				return nil
+			}
 			addr = ap.Addr()
 		} else {
 			host, _, splitErr := net.SplitHostPort(address)

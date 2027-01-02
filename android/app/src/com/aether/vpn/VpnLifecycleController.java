@@ -1,6 +1,12 @@
 package com.aether.vpn;
 
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
@@ -577,5 +583,133 @@ public final class VpnLifecycleController {
             }
         }
         return false;
+    }
+
+    public static final String APP_FILTER_BLACKLIST = "blacklist";
+    public static final String APP_FILTER_WHITELIST = "whitelist";
+    public static final int MAX_APP_FILTER_PACKAGES = 2048;
+
+    public static final class AppFilterPlan {
+        public final boolean useAllowedList;
+        public final List<String> packages;
+        public final String error;
+
+        public AppFilterPlan(boolean useAllowedList, List<String> packages, String error) {
+            this.useAllowedList = useAllowedList;
+            this.packages = packages != null ? Collections.unmodifiableList(packages) : Collections.emptyList();
+            this.error = error;
+        }
+    }
+
+    public static String normalizeAppFilterMode(String raw) {
+        if (raw == null) {
+            return APP_FILTER_BLACKLIST;
+        }
+        String s = raw.trim().toLowerCase(Locale.US);
+        if (APP_FILTER_WHITELIST.equals(s) || "allow".equals(s) || "only".equals(s)) {
+            return APP_FILTER_WHITELIST;
+        }
+        return APP_FILTER_BLACKLIST;
+    }
+
+    public static boolean isValidPackageName(String raw) {
+        if (raw == null) {
+            return false;
+        }
+        String s = raw.trim();
+        if (s.length() < 3 || s.length() > 255) {
+            return false;
+        }
+        if (s.charAt(0) == '.' || s.charAt(s.length() - 1) == '.' || s.indexOf('.') < 0 || s.contains("..")) {
+            return false;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z')
+                    || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9')
+                    || c == '.' || c == '_' || c == '-';
+            if (!ok) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Resolves Android VpnService.Builder per-app routing into a strictly mutually exclusive plan:
+     * either ONLY addAllowedApplication() (useAllowedList=true) OR ONLY addDisallowedApplication()
+     * (useAllowedList=false), preventing Android's UnsupportedOperationException and guaranteeing:
+     *  - selfPackage NEVER enters addAllowedApplication (no TUN routing loop)
+     *  - strictMode=true disables ALL per-app & built-in bypasses (R2-CO-03)
+     *  - empty whitelist fails closed with a clear error message.
+     */
+    public static AppFilterPlan resolveAppFilterPlan(
+            String mode,
+            Collection<String> userPackages,
+            String selfPackage,
+            boolean splitTunnel,
+            boolean strictMode,
+            String[] builtinBypassPackages
+    ) {
+        String self = selfPackage != null ? selfPackage.trim() : "";
+        if (strictMode) {
+            List<String> onlySelf = new ArrayList<>(1);
+            if (isValidPackageName(self)) {
+                onlySelf.add(self);
+            }
+            return new AppFilterPlan(false, onlySelf, null);
+        }
+
+        String normMode = normalizeAppFilterMode(mode);
+        if (APP_FILTER_WHITELIST.equals(normMode)) {
+            Set<String> allowed = new LinkedHashSet<>();
+            if (userPackages != null) {
+                for (String raw : userPackages) {
+                    if (allowed.size() >= MAX_APP_FILTER_PACKAGES) {
+                        break;
+                    }
+                    if (!isValidPackageName(raw)) {
+                        continue;
+                    }
+                    String pkg = raw.trim();
+                    if (!self.isEmpty() && self.equals(pkg)) {
+                        continue; // Never route our own outer VPN daemon through tun0!
+                    }
+                    allowed.add(pkg);
+                }
+            }
+            if (allowed.isEmpty()) {
+                return new AppFilterPlan(
+                        true,
+                        Collections.emptyList(),
+                        "Режим Whitelist: выберите хотя бы одно приложение на вкладке «Приложения»"
+                );
+            }
+            return new AppFilterPlan(true, new ArrayList<>(allowed), null);
+        }
+
+        Set<String> disallowed = new LinkedHashSet<>();
+        if (isValidPackageName(self)) {
+            disallowed.add(self);
+        }
+        if (splitTunnel && builtinBypassPackages != null) {
+            for (String raw : builtinBypassPackages) {
+                if (isValidPackageName(raw)) {
+                    disallowed.add(raw.trim());
+                }
+            }
+        }
+        if (userPackages != null) {
+            for (String raw : userPackages) {
+                if (disallowed.size() >= MAX_APP_FILTER_PACKAGES + 64) {
+                    break;
+                }
+                if (isValidPackageName(raw)) {
+                    disallowed.add(raw.trim());
+                }
+            }
+        }
+        return new AppFilterPlan(false, new ArrayList<>(disallowed), null);
     }
 }

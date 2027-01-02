@@ -1,5 +1,7 @@
 package com.aether.vpn;
 
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -248,6 +250,59 @@ public final class VpnLifecycleControllerTest {
         passed++;
     }
 
+    private static void testPerAppFilterPlanBlacklistWhitelistAndStrictMode() {
+        String self = "com.aether.vpn";
+        String[] builtinRu = new String[]{"ru.sberbankmobile", "ru.ozon.app.android"};
+
+        // 1. Default blacklist with 0 user apps + splitTunnel=true includes self + built-in RU packages.
+        VpnLifecycleController.AppFilterPlan p1 = VpnLifecycleController.resolveAppFilterPlan(
+                null, Collections.emptyList(), self, true, false, builtinRu
+        );
+        check(!p1.useAllowedList, "default mode uses disallowed list");
+        check(p1.error == null, "default blacklist has no error");
+        check(p1.packages.contains(self), "self excluded from VPN");
+        check(p1.packages.contains("ru.sberbankmobile"), "built-in RU included when splitTunnel=true");
+        checkEq(3, p1.packages.size(), "exact count in default blacklist");
+
+        // 2. Blacklist with user apps + splitTunnel=false excludes ONLY self + user apps (not built-in RU).
+        VpnLifecycleController.AppFilterPlan p2 = VpnLifecycleController.resolveAppFilterPlan(
+                "blacklist", Arrays.asList("org.telegram.messenger", "bad pkg", "", "com.aether.vpn"), self, false, false, builtinRu
+        );
+        check(!p2.useAllowedList, "blacklist uses disallowed list");
+        check(p2.error == null, "blacklist with user apps valid");
+        check(p2.packages.contains(self), "self present");
+        check(p2.packages.contains("org.telegram.messenger"), "user app excluded");
+        check(!p2.packages.contains("ru.sberbankmobile"), "built-in RU omitted when splitTunnel=false");
+        checkEq(2, p2.packages.size(), "invalid/duplicate entries stripped");
+
+        // 3. Whitelist uses ONLY addAllowedApplication and STRICTLY strips selfPackage (prevents VPN loop).
+        VpnLifecycleController.AppFilterPlan p3 = VpnLifecycleController.resolveAppFilterPlan(
+                "whitelist", Arrays.asList("com.google.android.youtube", self, "com.android.chrome"), self, true, false, builtinRu
+        );
+        check(p3.useAllowedList, "whitelist switches to allowed list");
+        check(p3.error == null, "non-empty whitelist valid");
+        check(!p3.packages.contains(self), "whitelist MUST NEVER contain selfPackage");
+        check(p3.packages.contains("com.google.android.youtube"), "youtube allowed");
+        check(p3.packages.contains("com.android.chrome"), "chrome allowed");
+        checkEq(2, p3.packages.size(), "only valid non-self apps allowed");
+
+        // 4. Empty whitelist (or whitelist containing only self) fails closed with clear error.
+        VpnLifecycleController.AppFilterPlan p4 = VpnLifecycleController.resolveAppFilterPlan(
+                "whitelist", Collections.singletonList(self), self, true, false, builtinRu
+        );
+        check(p4.useAllowedList, "empty whitelist still flags allowed mode");
+        check(p4.error != null && !p4.error.isEmpty(), "empty whitelist must fail closed with error");
+
+        // 5. StrictMode overrides BOTH blacklist and whitelist -> ONLY selfPackage disallowed (R2-CO-03).
+        VpnLifecycleController.AppFilterPlan p5 = VpnLifecycleController.resolveAppFilterPlan(
+                "whitelist", Collections.singletonList("com.google.android.youtube"), self, true, true, builtinRu
+        );
+        check(!p5.useAllowedList, "strictMode forces disallowed-only mode");
+        check(p5.error == null, "strictMode never fails on whitelist");
+        checkEq(Collections.singletonList(self), p5.packages, "strictMode allows ZERO bypass apps");
+        passed++;
+    }
+
     public static void main(String[] args) {
         testStartupConnectAndDisconnectSerialization();
         testVpnPermissionRevoke();
@@ -257,6 +312,7 @@ public final class VpnLifecycleControllerTest {
         testBroadDirectDomainValidation();
         testSupersededByConnectPreservesAtomicTunSwap();
         testExternalImportMailCredentialClearing();
-        System.out.println("VpnLifecycleControllerTest: " + passed + "/8 PASS");
+        testPerAppFilterPlanBlacklistWhitelistAndStrictMode();
+        System.out.println("VpnLifecycleControllerTest: " + passed + "/9 PASS");
     }
 }

@@ -33,6 +33,7 @@ import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Spinner;
@@ -108,6 +109,10 @@ public class MainActivity extends Activity {
 
     private TextView tvStatusBadge, tvCarrierBadge, tvStats, tvNoticeBanner, tvProbeResult, tvLogs;
     private Button btnConnect, btnProbe, btnMailProbe, btnQuickTile, btnBattery, btnKillSwitch;
+    private Button btnTabVpn, btnTabApps;
+    private View tabVpnView, tabAppsView;
+    private boolean showingAppsTab = false;
+    private AppFilterTabController appFilterTab;
     private EditText etUri, etHost, etTcpPort, etQuicPort, etRtcPort, etPsk, etSni, etQuicSni, etVideoPpf;
     private EditText etServerStaticPub, etCertPin;
     private EditText etMailUser, etMailPass, etMailImapAddr, etMailFolder, etMailChannel;
@@ -193,6 +198,9 @@ public class MainActivity extends Activity {
         }
         buildUi();
         loadSavedConfig();
+        if (appFilterTab != null) {
+            appFilterTab.loadSavedPrefsAsync();
+        }
         // AUD-28: Cronet HttpEngine is initialized exclusively inside :vpn AetherVpnService, never in UI!
         handleIncomingIntent(getIntent());
     }
@@ -274,6 +282,9 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         uiHandler.removeCallbacksAndMessages(null);
+        if (appFilterTab != null) {
+            appFilterTab.onDestroy();
+        }
         storeExec.shutdownNow();
         pollExec.shutdownNow();
         super.onDestroy();
@@ -304,30 +315,120 @@ public class MainActivity extends Activity {
         return d;
     }
 
+    private void selectTab(boolean showApps) {
+        showingAppsTab = showApps;
+        if (tabVpnView != null) {
+            tabVpnView.setVisibility(showApps ? View.GONE : View.VISIBLE);
+        }
+        if (tabAppsView != null) {
+            tabAppsView.setVisibility(showApps ? View.VISIBLE : View.GONE);
+        }
+        if (btnTabVpn != null && btnTabApps != null) {
+            if (showApps) {
+                btnTabVpn.setBackground(cardBg(Color.TRANSPARENT, 9, 0));
+                btnTabVpn.setTextColor(Color.parseColor("#94A3B8"));
+                btnTabApps.setBackground(cardBg(Color.parseColor("#0D9488"), 9, Color.parseColor("#14B8A6")));
+                btnTabApps.setTextColor(Color.parseColor("#FFFFFF"));
+            } else {
+                btnTabVpn.setBackground(cardBg(Color.parseColor("#0D9488"), 9, Color.parseColor("#14B8A6")));
+                btnTabVpn.setTextColor(Color.parseColor("#FFFFFF"));
+                btnTabApps.setBackground(cardBg(Color.TRANSPARENT, 9, 0));
+                btnTabApps.setTextColor(Color.parseColor("#94A3B8"));
+            }
+        }
+        if (showApps && appFilterTab != null) {
+            appFilterTab.onTabOpened();
+        }
+    }
+
+    private void updateAppsTabBadge(String mode, int selectedCount) {
+        if (btnTabApps == null) return;
+        if (AetherConfigStore.APP_FILTER_WHITELIST.equals(mode)) {
+            btnTabApps.setText("Приложения (WL: " + selectedCount + ")");
+        } else if (selectedCount > 0) {
+            btnTabApps.setText("Приложения (BL: " + selectedCount + ")");
+        } else {
+            btnTabApps.setText("Приложения");
+        }
+    }
+
+    private void reconnectForAppFilter() {
+        if (currentlyRunning || currentlyConnecting) {
+            saveConfigAsync(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                Intent perm = VpnService.prepare(this);
+                if (perm != null) {
+                    pendingConnectAfterVpn = true;
+                    startActivityForResult(perm, REQ_VPN);
+                } else {
+                    if (appFilterTab != null) {
+                        appFilterTab.markReconnectApplied();
+                    }
+                    selectTab(false);
+                    launchVpnService();
+                    Toast.makeText(this, "Применяем новый фильтр приложений...", Toast.LENGTH_SHORT).show();
+                }
+            }, () -> Toast.makeText(this, "Не удалось сохранить конфигурацию в Keystore", Toast.LENGTH_LONG).show());
+        }
+    }
+
     private void buildUi() {
+        LinearLayout shell = new LinearLayout(this);
+        shell.setOrientation(LinearLayout.VERTICAL);
+        shell.setBackgroundColor(Color.parseColor("#0B1120"));
+
+        // Fixed top header + 2-tab segmented navigation (VPN | Приложения)
+        LinearLayout headerWrap = new LinearLayout(this);
+        headerWrap.setOrientation(LinearLayout.VERTICAL);
+        headerWrap.setPadding(dp(16), dp(16), dp(16), dp(8));
+
+        TextView title = new TextView(this);
+        title.setText("Aether-Helix v8.4.0");
+        title.setTextColor(Color.parseColor("#F8FAFC"));
+        title.setTextSize(21);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        headerWrap.addView(title);
+
+        TextView sub = new TextView(this);
+        sub.setText("gVisor User-Space TUN • HLX9/NoMPTCP • Chrome 133+ • Keystore • Unix IPC");
+        sub.setTextColor(Color.parseColor("#94A3B8"));
+        sub.setTextSize(11);
+        sub.setPadding(0, dp(2), 0, dp(10));
+        headerWrap.addView(sub);
+
+        LinearLayout tabBar = new LinearLayout(this);
+        tabBar.setOrientation(LinearLayout.HORIZONTAL);
+        tabBar.setBackground(cardBg(Color.parseColor("#111827"), 12, Color.parseColor("#1F2937")));
+        tabBar.setPadding(dp(4), dp(4), dp(4), dp(4));
+
+        btnTabVpn = makeButton("VPN", "#0D9488", "#FFFFFF");
+        btnTabVpn.setPadding(dp(10), dp(9), dp(10), dp(9));
+        btnTabVpn.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        btnTabVpn.setOnClickListener(v -> selectTab(false));
+
+        btnTabApps = makeButton("Приложения", "#111827", "#94A3B8");
+        btnTabApps.setPadding(dp(10), dp(9), dp(10), dp(9));
+        btnTabApps.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f));
+        btnTabApps.setOnClickListener(v -> selectTab(true));
+
+        tabBar.addView(btnTabVpn);
+        tabBar.addView(btnTabApps);
+        headerWrap.addView(tabBar);
+        shell.addView(headerWrap);
+
+        FrameLayout contentFrame = new FrameLayout(this);
+        contentFrame.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        shell.addView(contentFrame);
+
         ScrollView sv = new ScrollView(this);
         sv.setBackgroundColor(Color.parseColor("#0B1120"));
         sv.setFillViewport(true);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(16), dp(20), dp(16), dp(28));
+        root.setPadding(dp(16), dp(6), dp(16), dp(28));
         sv.addView(root);
-
-        // Title header
-        TextView title = new TextView(this);
-        title.setText("Aether-Helix v8.4.0");
-        title.setTextColor(Color.parseColor("#F8FAFC"));
-        title.setTextSize(22);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        root.addView(title);
-
-        TextView sub = new TextView(this);
-        sub.setText("gVisor User-Space TUN • HLX9/NoMPTCP • Chrome 133+ • Keystore • Unix IPC");
-        sub.setTextColor(Color.parseColor("#94A3B8"));
-        sub.setTextSize(12);
-        sub.setPadding(0, dp(2), 0, dp(14));
-        root.addView(sub);
 
         // Status Card
         LinearLayout statusCard = makeCard();
@@ -601,6 +702,10 @@ public class MainActivity extends Activity {
                 setSplitSwitch(false);
                 return;
             }
+            if (appFilterTab != null) {
+                boolean strict = savedBaseConfig != null && savedBaseConfig.optBoolean("strict_mode", false);
+                appFilterTab.updatePolicyContext(strict, isChecked);
+            }
             final android.content.Context appCtx = getApplicationContext();
             storeExec.execute(() -> AetherConfigStore.setSplitTunnelEnabled(appCtx, isChecked));
         });
@@ -683,7 +788,27 @@ public class MainActivity extends Activity {
         logCard.addView(tvLogs);
         root.addView(logCard);
 
-        setContentView(sv);
+        tabVpnView = sv;
+        contentFrame.addView(tabVpnView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        appFilterTab = new AppFilterTabController(this, uiHandler, storeExec, new AppFilterTabController.HostCallbacks() {
+            @Override
+            public void onAppFilterSummaryChanged(String mode, int selectedCount) {
+                updateAppsTabBadge(mode, selectedCount);
+            }
+
+            @Override
+            public void onRequestReconnectToApplyAppFilter() {
+                reconnectForAppFilter();
+            }
+        });
+        tabAppsView = appFilterTab.buildView();
+        contentFrame.addView(tabAppsView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        selectTab(false);
+        setContentView(shell);
     }
 
     private LinearLayout makeCard() {
@@ -964,6 +1089,7 @@ public class MainActivity extends Activity {
                     selectDesyncSpinner(fallbackDesync);
                     setSplitSwitch(fallbackSplit);
                     if (swSplitTunnel != null) swSplitTunnel.setEnabled(true);
+                    if (appFilterTab != null) appFilterTab.updatePolicyContext(false, fallbackSplit);
                     setUdpSwitch(fallbackUdp);
                     configLoaded = true;
                     dispatchPendingExternalImportIfAny();
@@ -976,6 +1102,7 @@ public class MainActivity extends Activity {
                     selectDesyncSpinner(fallbackDesync);
                     setSplitSwitch(fallbackSplit);
                     if (swSplitTunnel != null) swSplitTunnel.setEnabled(true);
+                    if (appFilterTab != null) appFilterTab.updatePolicyContext(false, fallbackSplit);
                     setUdpSwitch(fallbackUdp);
                 }
                 configLoaded = true;
@@ -1213,6 +1340,9 @@ public class MainActivity extends Activity {
         setSplitSwitch(splitVal);
         if (swSplitTunnel != null) {
             swSplitTunnel.setEnabled(!strictMode);
+        }
+        if (appFilterTab != null) {
+            appFilterTab.updatePolicyContext(strictMode, splitVal);
         }
         boolean udpVal = c.has("udp_relay") ? c.optBoolean("udp_relay", fallbackUdp) : fallbackUdp;
         setUdpSwitch(udpVal);
@@ -1670,6 +1800,12 @@ public class MainActivity extends Activity {
             Toast.makeText(this, "Заполните Сервер и PSK (или импортируйте aether:// URI)", Toast.LENGTH_LONG).show();
             return;
         }
+        boolean strictMode = savedBaseConfig != null && savedBaseConfig.optBoolean("strict_mode", false);
+        if (!strictMode && appFilterTab != null && appFilterTab.isEmptyWhitelist()) {
+            Toast.makeText(this, "Режим Whitelist: выберите хотя бы одно приложение на вкладке «Приложения»", Toast.LENGTH_LONG).show();
+            selectTab(true);
+            return;
+        }
         // CODE-P2-10 & CODE-P3-03: Persist encrypted config off the UI thread BEFORE starting :vpn service
         // without passing plaintext PSK inside Intent extras!
         saveConfigAsync(() -> {
@@ -1766,6 +1902,9 @@ public class MainActivity extends Activity {
         );
         currentlyRunning = running;
         currentlyConnecting = connecting;
+        if (appFilterTab != null) {
+            appFilterTab.updateVpnActiveState(running || connecting);
+        }
         if (running || !connecting) {
             connectRequestedMs = 0L;
         }

@@ -28,6 +28,7 @@ import org.json.JSONObject;
 
 import java.net.InetAddress;
 import java.util.List;
+import java.util.Set;
 
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -398,23 +399,53 @@ public class AetherVpnService extends VpnService {
                 ipv6Disabled = true;
                 Log.w(TAG, "IPv6 TUN route failed (enabling Go AAAA/HTTPS/SVCB suppression): " + e.getMessage());
             }
-            // Exclude our own package (UI + :vpn + libaether_core.so) so outer tunnel and Split-Tunnel direct sockets never loop.
-            try {
-                b.addDisallowedApplication(getPackageName());
-            } catch (Exception e) {
-                Log.w(TAG, "addDisallowedApplication warning: " + e.getMessage());
+            // Per-app Blacklist/Whitelist + built-in Split Tunneling + R2-CO-03 StrictMode enforcement.
+            // VpnLifecycleController.resolveAppFilterPlan guarantees mutually exclusive addAllowedApplication
+            // vs addDisallowedApplication calls (never mixed) and excludes our own package from TUN loops.
+            String appFilterMode = AetherConfigStore.getAppFilterMode(this);
+            Set<String> userFilterApps = AetherConfigStore.getAppFilterPackages(this, appFilterMode);
+            VpnLifecycleController.AppFilterPlan appPlan = VpnLifecycleController.resolveAppFilterPlan(
+                    appFilterMode,
+                    userFilterApps,
+                    getPackageName(),
+                    splitTunnel,
+                    strictMode,
+                    BYPASS_RU_PACKAGES
+            );
+            if (appPlan.error != null) {
+                throw new Exception(appPlan.error);
             }
-            // CL-10 + R2-CO-03: Gate LAN/link-local/multicast route exclusions AND BYPASS_RU_PACKAGES
-            // strictly on (splitTunnel && !strictMode)!
-            if (splitTunnel && !strictMode) {
-                if (Build.VERSION.SDK_INT >= 33) {
-                    Api33RouteHelper.excludeLocalSubnets(b);
-                }
-                for (String pkg : BYPASS_RU_PACKAGES) {
+            if (splitTunnel && !strictMode && Build.VERSION.SDK_INT >= 33) {
+                Api33RouteHelper.excludeLocalSubnets(b);
+            }
+            String appFilterBadge = "";
+            if (appPlan.useAllowedList) {
+                int appliedAllowed = 0;
+                for (String pkg : appPlan.packages) {
                     try {
-                        b.addDisallowedApplication(pkg);
+                        b.addAllowedApplication(pkg);
+                        appliedAllowed++;
                     } catch (Exception ignored) {}
                 }
+                if (appliedAllowed == 0) {
+                    throw new Exception("Режим Whitelist: ни одно из выбранных приложений не найдено — выберите приложения на вкладке «Приложения»");
+                }
+                appFilterBadge = " • WL:" + appliedAllowed;
+                Log.i(TAG, "Per-app VPN filter: WHITELIST (" + appliedAllowed + "/" + appPlan.packages.size() + " apps routed via VPN)");
+            } else {
+                for (String pkg : appPlan.packages) {
+                    try {
+                        b.addDisallowedApplication(pkg);
+                    } catch (Exception e) {
+                        if (getPackageName().equals(pkg)) {
+                            Log.w(TAG, "addDisallowedApplication self warning: " + e.getMessage());
+                        }
+                    }
+                }
+                if (!strictMode && !userFilterApps.isEmpty()) {
+                    appFilterBadge = " • BL:" + userFilterApps.size();
+                }
+                Log.i(TAG, "Per-app VPN filter: BLACKLIST (user=" + userFilterApps.size() + ", totalDisallowed=" + appPlan.packages.size() + ", split=" + splitTunnel + ", strict=" + strictMode + ")");
             }
 
             localVpn = b.establish();
@@ -490,7 +521,7 @@ public class AetherVpnService extends VpnService {
                 return;
             }
             AetherConfigStore.saveState(this, true, true, carrier, host, "");
-            final String notifText = "Подключено [" + carrier.toUpperCase() + "] • " + host;
+            final String notifText = "Подключено [" + carrier.toUpperCase() + "] • " + host + appFilterBadge;
             mainHandler.post(() -> {
                 if (!isStaleGen(myGen)) {
                     startForegroundCompat(notifText);

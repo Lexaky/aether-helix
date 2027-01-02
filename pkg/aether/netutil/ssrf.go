@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -137,6 +138,51 @@ func IsBlockedUpstreamIP(addr netip.Addr) bool {
 	return false
 }
 
+var allowedUpstreamEndpoints = struct {
+	mu  sync.RWMutex
+	set map[netip.AddrPort]struct{}
+}{}
+
+// SetAllowedEndpoints configures an explicit comma-separated allowlist of exact ip:port
+// endpoints (e.g. "203.0.113.10:9443") exempted from SSRF blocking while keeping all
+// other local/private/metadata IPs and ports strictly blocked.
+func SetAllowedEndpoints(csv string) error {
+	raw := strings.TrimSpace(csv)
+	if raw == "" {
+		allowedUpstreamEndpoints.mu.Lock()
+		allowedUpstreamEndpoints.set = nil
+		allowedUpstreamEndpoints.mu.Unlock()
+		return nil
+	}
+	next := make(map[netip.AddrPort]struct{})
+	for _, part := range strings.Split(raw, ",") {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			continue
+		}
+		ap, err := netip.ParseAddrPort(p)
+		if err != nil || !ap.IsValid() || ap.Addr().Zone() != "" || ap.Addr().Is4In6() || ap.Port() == 0 {
+			return fmt.Errorf("invalid ssrf-allow-endpoint %q (expected exact ip:port)", p)
+		}
+		next[ap] = struct{}{}
+	}
+	allowedUpstreamEndpoints.mu.Lock()
+	allowedUpstreamEndpoints.set = next
+	allowedUpstreamEndpoints.mu.Unlock()
+	return nil
+}
+
+// IsAllowedEndpoint reports whether exact addr:port is in the explicit SSRF allowlist.
+func IsAllowedEndpoint(ap netip.AddrPort) bool {
+	if !ap.IsValid() || ap.Addr().Zone() != "" || ap.Addr().Is4In6() {
+		return false
+	}
+	allowedUpstreamEndpoints.mu.RLock()
+	_, ok := allowedUpstreamEndpoints.set[ap]
+	allowedUpstreamEndpoints.mu.RUnlock()
+	return ok
+}
+
 // SafeDialControl returns a net.Dialer.Control callback that validates the post-DNS
 // resolved IP immediately prior to connect(2), blocking SSRF and DNS-rebinding attacks.
 // When allowPrivate or AllowPrivateForTest is true, private/loopback IPs are permitted
@@ -148,6 +194,9 @@ func SafeDialControl(allowPrivate bool) func(network, address string, c syscall.
 		}
 		var addr netip.Addr
 		if ap, err := netip.ParseAddrPort(address); err == nil {
+			if IsAllowedEndpoint(ap) {
+				return nil
+			}
 			addr = ap.Addr()
 		} else {
 			host, _, splitErr := net.SplitHostPort(address)

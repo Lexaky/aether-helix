@@ -329,3 +329,25 @@ func TestR2CR14SecureDNSFailoverOnRCODEAndStrictValidation(t *testing.T) {
 		t.Fatalf("R2-CR-14 FAILURE: ParseDNSResponseIPs accepted AAAA on Type A query: got=%v err=%v", got, perr)
 	}
 }
+
+func TestSSRFExplicitEndpointAllowlistStrict(t *testing.T) {
+	defer func() { _ = SetAllowedEndpoints("") }()
+	if err := SetAllowedEndpoints("127.0.0.1:9443"); err != nil {
+		t.Fatalf("SetAllowedEndpoints failed: %v", err)
+	}
+	ctrl := SafeDialControl(false)
+	if err := ctrl("tcp4", "127.0.0.1:9443", nil); err != nil {
+		t.Fatalf("expected explicit allowlisted endpoint to pass, got: %v", err)
+	}
+	for _, blocked := range []string{
+		"127.0.0.1:22",
+		"127.0.0.1:8080",
+		"169.254.169.254:80",
+		"[::ffff:127.0.0.1]:9443",
+		"[::1]:9443",
+	} {
+		if err := ctrl("tcp", blocked, nil); !errors.Is(err, ErrSSRFBlocked) {
+			t.Fatalf("expected %s to remain SSRF-blocked, got err=%v", blocked, err)
+		}
+	}
+}

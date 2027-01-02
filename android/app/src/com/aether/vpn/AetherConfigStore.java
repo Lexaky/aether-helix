@@ -9,6 +9,7 @@ import android.system.Os;
 import android.util.Base64;
 import android.util.Log;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
@@ -19,6 +20,12 @@ import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.security.KeyStoreException;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -58,6 +65,9 @@ public final class AetherConfigStore {
     public static final String MAIL_PROVIDER_CUSTOM = "custom";
     public static final boolean DEFAULT_SPLIT_TUNNEL = true;
     public static final boolean DEFAULT_UDP_RELAY = true;
+    public static final String APP_FILTER_BLACKLIST = VpnLifecycleController.APP_FILTER_BLACKLIST;
+    public static final String APP_FILTER_WHITELIST = VpnLifecycleController.APP_FILTER_WHITELIST;
+    private static final Object UI_PREFS_LOCK = new Object();
 
     private AetherConfigStore() {}
 
@@ -472,14 +482,89 @@ public final class AetherConfigStore {
     }
 
     private static void saveUiPrefs(Context ctx, String profile, boolean splitTunnel, String desyncMode, boolean udpRelay) {
-        try {
-            JSONObject o = readUiPrefs(ctx);
-            o.put("stealth_profile", normalizeStealthProfile(profile));
-            o.put("split_tunnel", splitTunnel);
-            o.put("desync_mode", normalizeDesyncMode(desyncMode));
-            o.put("udp_relay", udpRelay);
-            writeAtomic(new File(ctx.getNoBackupFilesDir(), UI_PREFS_FILE), o.toString());
-        } catch (Exception ignored) {}
+        synchronized (UI_PREFS_LOCK) {
+            try {
+                JSONObject o = readUiPrefs(ctx);
+                o.put("stealth_profile", normalizeStealthProfile(profile));
+                o.put("split_tunnel", splitTunnel);
+                o.put("desync_mode", normalizeDesyncMode(desyncMode));
+                o.put("udp_relay", udpRelay);
+                writeAtomic(new File(ctx.getNoBackupFilesDir(), UI_PREFS_FILE), o.toString());
+            } catch (Exception ignored) {}
+        }
+    }
+
+    public static String getAppFilterMode(Context ctx) {
+        synchronized (UI_PREFS_LOCK) {
+            return VpnLifecycleController.normalizeAppFilterMode(
+                    readUiPrefs(ctx).optString("app_filter_mode", APP_FILTER_BLACKLIST)
+            );
+        }
+    }
+
+    public static void setAppFilterMode(Context ctx, String mode) {
+        String norm = VpnLifecycleController.normalizeAppFilterMode(mode);
+        synchronized (UI_PREFS_LOCK) {
+            try {
+                JSONObject o = readUiPrefs(ctx);
+                o.put("app_filter_mode", norm);
+                writeAtomic(new File(ctx.getNoBackupFilesDir(), UI_PREFS_FILE), o.toString());
+            } catch (Exception ignored) {}
+        }
+    }
+
+    private static String appFilterPackagesKey(String mode) {
+        return APP_FILTER_WHITELIST.equals(VpnLifecycleController.normalizeAppFilterMode(mode))
+                ? "app_whitelist"
+                : "app_blacklist";
+    }
+
+    public static Set<String> getAppFilterPackages(Context ctx, String mode) {
+        String key = appFilterPackagesKey(mode);
+        Set<String> out = new LinkedHashSet<>();
+        synchronized (UI_PREFS_LOCK) {
+            try {
+                JSONArray arr = readUiPrefs(ctx).optJSONArray(key);
+                if (arr != null) {
+                    int n = Math.min(arr.length(), VpnLifecycleController.MAX_APP_FILTER_PACKAGES);
+                    for (int i = 0; i < n; i++) {
+                        String pkg = arr.optString(i, "").trim();
+                        if (VpnLifecycleController.isValidPackageName(pkg)) {
+                            out.add(pkg);
+                        }
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+        return out;
+    }
+
+    public static void setAppFilterPackages(Context ctx, String mode, Collection<String> packages) {
+        String key = appFilterPackagesKey(mode);
+        Set<String> clean = new LinkedHashSet<>();
+        if (packages != null) {
+            for (String raw : packages) {
+                if (clean.size() >= VpnLifecycleController.MAX_APP_FILTER_PACKAGES) {
+                    break;
+                }
+                if (VpnLifecycleController.isValidPackageName(raw)) {
+                    clean.add(raw.trim());
+                }
+            }
+        }
+        List<String> sorted = new ArrayList<>(clean);
+        Collections.sort(sorted);
+        synchronized (UI_PREFS_LOCK) {
+            try {
+                JSONObject o = readUiPrefs(ctx);
+                JSONArray arr = new JSONArray();
+                for (String pkg : sorted) {
+                    arr.put(pkg);
+                }
+                o.put(key, arr);
+                writeAtomic(new File(ctx.getNoBackupFilesDir(), UI_PREFS_FILE), o.toString());
+            } catch (Exception ignored) {}
+        }
     }
 
     public static void setStealthProfile(Context ctx, String profile) {
